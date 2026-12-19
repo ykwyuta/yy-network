@@ -1,0 +1,465 @@
+use crate::app::{Selection, Tool, YyApp};
+use crate::lock;
+use crate::util;
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind};
+use netsim_core::device::{Device, DeviceId, DeviceType};
+use netsim_core::network::TraceStatus;
+use std::collections::HashSet;
+
+const R: f32 = 26.0;
+
+pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
+    let rect = ui.max_rect();
+    let resp = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(248, 249, 252));
+
+    let origin = rect.min.to_vec2();
+    let zoom = app.zoom;
+    let pan = app.pan;
+    let to_screen = move |p: [f32; 2]| pos2(p[0], p[1]) * zoom + pan + origin;
+    let to_world = move |p: Pos2| {
+        let w = (p - origin - pan) / zoom;
+        [w.x, w.y]
+    };
+
+    // grid
+    let step = 40.0 * zoom;
+    if step > 8.0 {
+        let off = vec2(pan.x.rem_euclid(step), pan.y.rem_euclid(step));
+        let mut x = rect.left() + off.x;
+        while x < rect.right() {
+            let mut y = rect.top() + off.y;
+            while y < rect.bottom() {
+                painter.circle_filled(pos2(x, y), 1.0, Color32::from_gray(215));
+                y += step;
+            }
+            x += step;
+        }
+    }
+
+    // zoom with wheel
+    if resp.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        let zd = ui.input(|i| i.zoom_delta());
+        let factor = zd * (1.0 + scroll * 0.0015);
+        if (factor - 1.0).abs() > 1e-4 {
+            if let Some(mp) = ui.input(|i| i.pointer.hover_pos()) {
+                let before = to_world(mp);
+                app.zoom = (app.zoom * factor).clamp(0.3, 3.0);
+                app.pan = mp.to_vec2() - origin - vec2(before[0], before[1]) * app.zoom;
+            }
+        }
+    }
+
+    let mut s = lock(&app.shared);
+    let net = &mut s.net;
+    let now = net.rt.now;
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+
+    // highlight path of the selected trace
+    let mut path_links = HashSet::new();
+    if let Some(t) = app.selected_trace {
+        for id in net.trace_path(t) {
+            if let Some(r) = net.trace_get(id) {
+                path_links.insert(r.link);
+            }
+        }
+    }
+
+    // ---------------- hit testing ----------------
+    let hit_device = |p: Pos2, devs: &std::collections::BTreeMap<DeviceId, Device>| -> Option<DeviceId> {
+        devs.values().rev().find(|d| to_screen(d.pos).distance(p) < R * zoom + 4.0).map(|d| d.id)
+    };
+    let hovered_dev = pointer.and_then(|p| hit_device(p, &net.devices));
+    let hovered_link = if hovered_dev.is_none() {
+        pointer.and_then(|p| {
+            net.links.values().find_map(|l| {
+                let a = to_screen(net.devices.get(&l.a.0)?.pos);
+                let b = to_screen(net.devices.get(&l.b.0)?.pos);
+                (dist_to_segment(p, a, b) < 6.0).then_some(l.id)
+            })
+        })
+    } else {
+        None
+    };
+
+    // packets (computed before drawing so they can be clicked)
+    let mut packets = Vec::new();
+    for t in net.in_flight() {
+        let (Some(a), Some(b)) = (net.devices.get(&t.from.0), net.devices.get(&t.to.0)) else { continue };
+        let span = (t.t_end.saturating_sub(t.t_start)).max(1) as f32;
+        let frac = (now.saturating_sub(t.t_start) as f32 / span).clamp(0.0, 1.0);
+        let pa = to_screen(a.pos);
+        let pb = to_screen(b.pos);
+        let dir = (pb - pa).normalized();
+        let start = pa + dir * R * zoom;
+        let end = pb - dir * R * zoom;
+        let p = start + (end - start) * frac;
+        packets.push((t.id, p, t.frame.class(), t.frame.summary()));
+    }
+    let hovered_packet = pointer.and_then(|p| packets.iter().find(|(_, pp, _, _)| pp.distance(p) < 9.0).map(|x| x.0));
+
+    // ---------------- interaction ----------------
+    if resp.drag_started() {
+        if let (Tool::Select, Some(d)) = (app.tool, hovered_dev) {
+            app.dragging = Some(d);
+            app.selected = Selection::Device(d);
+        }
+    }
+    if resp.dragged() {
+        let delta = resp.drag_delta();
+        match app.dragging {
+            Some(d) => {
+                if let Some(dev) = net.devices.get_mut(&d) {
+                    dev.pos[0] += delta.x / zoom;
+                    dev.pos[1] += delta.y / zoom;
+                }
+            }
+            None => app.pan += delta,
+        }
+    }
+    if resp.drag_stopped() {
+        app.dragging = None;
+    }
+    if resp.clicked() {
+        match app.tool {
+            Tool::Place(t) => {
+                if let Some(p) = pointer {
+                    let id = net.add_device(t, to_world(p));
+                    app.selected = Selection::Device(id);
+                    app.status = format!("{} を追加しました。右のパネルで設定できます。", net.devices[&id].name);
+                    app.edits.clear();
+                }
+                app.tool = Tool::Select;
+            }
+            Tool::Connect => {
+                if let Some(d) = hovered_dev {
+                    match app.connect_from {
+                        None => app.connect_from = Some(d),
+                        Some(a) if a == d => app.connect_from = None,
+                        Some(a) => {
+                            match net.auto_connect(a, d) {
+                                Ok(l) => {
+                                    let link = &net.links[&l];
+                                    app.status = format!(
+                                        "接続: {} {} ⇄ {} {}",
+                                        net.devices[&link.a.0].name,
+                                        net.devices[&link.a.0].ports[link.a.1].name,
+                                        net.devices[&link.b.0].name,
+                                        net.devices[&link.b.0].ports[link.b.1].name
+                                    );
+                                }
+                                Err(e) => app.status = e,
+                            }
+                            app.connect_from = None;
+                            app.edits.clear();
+                        }
+                    }
+                } else {
+                    app.connect_from = None;
+                }
+            }
+            Tool::Delete => {
+                if let Some(d) = hovered_dev {
+                    net.remove_device(d);
+                    app.selected = Selection::None;
+                } else if let Some(l) = hovered_link {
+                    net.remove_link(l);
+                    app.selected = Selection::None;
+                }
+                app.edits.clear();
+            }
+            Tool::Select => {
+                if let Some(pk) = hovered_packet {
+                    app.selected_trace = Some(pk);
+                    app.bottom_tab = crate::app::BottomTab::Packets;
+                } else if let Some(d) = hovered_dev {
+                    if app.selected != Selection::Device(d) {
+                        app.edits.clear();
+                    }
+                    app.selected = Selection::Device(d);
+                } else if let Some(l) = hovered_link {
+                    app.selected = Selection::Link(l);
+                    app.edits.clear();
+                } else {
+                    app.selected = Selection::None;
+                }
+            }
+        }
+    }
+    if resp.secondary_clicked() {
+        app.tool = Tool::Select;
+        app.connect_from = None;
+    }
+
+    // ---------------- drawing ----------------
+    for l in net.links.values() {
+        let (Some(da), Some(db)) = (net.devices.get(&l.a.0), net.devices.get(&l.b.0)) else { continue };
+        let a = to_screen(da.pos);
+        let b = to_screen(db.pos);
+        let selected = app.selected == Selection::Link(l.id);
+        let on_path = path_links.contains(&l.id);
+        let color = if !l.up {
+            Color32::from_rgb(220, 80, 80)
+        } else if on_path {
+            Color32::from_rgb(255, 150, 30)
+        } else if selected || hovered_link == Some(l.id) {
+            Color32::from_rgb(40, 110, 220)
+        } else {
+            Color32::from_gray(140)
+        };
+        let width = if selected || on_path { 3.5 } else { 2.0 };
+        if l.up {
+            painter.line_segment([a, b], Stroke::new(width, color));
+        } else {
+            painter.extend(Shape::dashed_line(&[a, b], Stroke::new(width, color), 8.0, 6.0));
+        }
+        // port labels
+        if app.show_labels && zoom > 0.6 {
+            let dir = (b - a).normalized();
+            let n = vec2(-dir.y, dir.x) * 9.0;
+            let pa = a + dir * (R * zoom + 18.0) + n;
+            let pb = b - dir * (R * zoom + 18.0) + n;
+            let f = FontId::proportional(10.0);
+            let pc = Color32::from_gray(90);
+            painter.text(pa, Align2::CENTER_CENTER, &da.ports[l.a.1].name, f.clone(), pc);
+            painter.text(pb, Align2::CENTER_CENTER, &db.ports[l.b.1].name, f, pc);
+            // port state dots
+            for (pt, dev, port) in [(a + dir * R * zoom, da, l.a.1), (b - dir * R * zoom, db, l.b.1)] {
+                let up = dev.ports[port].enabled && l.up;
+                painter.circle_filled(pt, 3.5, if up { Color32::from_rgb(40, 180, 80) } else { Color32::from_rgb(220, 60, 60) });
+            }
+        }
+    }
+
+    // connect rubber band
+    if let (Tool::Connect, Some(a), Some(p)) = (app.tool, app.connect_from, pointer) {
+        if let Some(d) = net.devices.get(&a) {
+            painter.line_segment([to_screen(d.pos), p], Stroke::new(2.0, Color32::from_rgb(40, 110, 220)));
+        }
+    }
+
+    for d in net.devices.values() {
+        let c = to_screen(d.pos);
+        let sel = app.selected == Selection::Device(d.id) || app.connect_from == Some(d.id);
+        let hov = hovered_dev == Some(d.id);
+        draw_device(&painter, c, R * zoom, d.dtype, sel, hov);
+        painter.text(
+            c + vec2(0.0, R * zoom + 4.0),
+            Align2::CENTER_TOP,
+            &d.name,
+            FontId::proportional(13.0 * zoom.clamp(0.7, 1.3)),
+            Color32::from_gray(30),
+        );
+        if app.show_labels && zoom > 0.6 {
+            if let Some(ip) = &d.ip {
+                let mut y = R * zoom + 20.0 * zoom.clamp(0.7, 1.3);
+                let mut shown = 0;
+                for i in &ip.ifaces {
+                    if shown >= 3 {
+                        break;
+                    }
+                    let txt = match (i.addr, i.dhcp_client) {
+                        (Some(a), _) => a.to_string(),
+                        (None, true) => "DHCP…".into(),
+                        _ => continue,
+                    };
+                    painter.text(
+                        c + vec2(0.0, y),
+                        Align2::CENTER_TOP,
+                        txt,
+                        FontId::monospace(10.5),
+                        Color32::from_rgb(40, 90, 160),
+                    );
+                    y += 13.0;
+                    shown += 1;
+                }
+            }
+        }
+    }
+
+    // packets on top
+    for (id, p, class, _) in &packets {
+        let col = util::proto_color(*class);
+        let sel = app.selected_trace == Some(*id);
+        let r = if sel { 8.5 } else { 6.5 };
+        painter.circle_filled(*p, r, col);
+        painter.circle_stroke(*p, r, Stroke::new(if sel { 2.5 } else { 1.2 }, if sel { Color32::BLACK } else { Color32::WHITE }));
+        if zoom > 0.8 {
+            painter.text(
+                *p + vec2(0.0, -r - 2.0),
+                Align2::CENTER_BOTTOM,
+                util::proto_label(*class),
+                FontId::proportional(9.5),
+                col.gamma_multiply(0.9),
+            );
+        }
+    }
+
+    // tooltip
+    if let Some(pk) = hovered_packet {
+        if let Some((_, _, _, summary)) = packets.iter().find(|x| x.0 == pk) {
+            let txt = summary.clone();
+            resp.clone().on_hover_ui_at_pointer(|ui| {
+                ui.label(egui::RichText::new(txt).monospace());
+                ui.label(egui::RichText::new("クリックで詳細").small().weak());
+            });
+        }
+    } else if let Some(d) = hovered_dev {
+        let dev = &net.devices[&d];
+        let txt = format!("{} ({})  ポート {}", dev.name, dev.dtype.label(), dev.ports.len());
+        resp.clone().on_hover_text_at_pointer(txt);
+    }
+
+    // dropped frames recently: small red X at the receiving end
+    let recent: Vec<_> = net
+        .rt
+        .trace
+        .iter()
+        .rev()
+        .take(200)
+        .filter(|t| matches!(t.status, TraceStatus::Dropped(_)) && now.saturating_sub(t.t_end) < 2_000)
+        .filter_map(|t| net.devices.get(&t.to.0).map(|d| to_screen(d.pos)))
+        .collect();
+    for p in recent {
+        painter.text(p + vec2(R * zoom, -R * zoom), Align2::CENTER_CENTER, "✖", FontId::proportional(14.0), Color32::RED);
+    }
+
+    // hint overlay
+    let hint = match app.tool {
+        Tool::Place(t) => Some(format!("クリックした位置に {} を配置 (右クリック/Escでキャンセル)", t.label())),
+        Tool::Connect => Some(match app.connect_from {
+            None => "接続元の機器をクリック".to_string(),
+            Some(a) => format!("{} の接続先をクリック", net.devices.get(&a).map(|d| d.name.as_str()).unwrap_or("?")),
+        }),
+        Tool::Delete => Some("削除する機器/ケーブルをクリック".into()),
+        Tool::Select => None,
+    };
+    if let Some(h) = hint {
+        let r = painter.text(rect.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, &h, FontId::proportional(14.0), Color32::from_rgb(30, 80, 160));
+        let _ = r;
+    }
+    if net.devices.is_empty() {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "左のパネルから機器を追加するか、メニュー「サンプル」を開いてください",
+            FontId::proportional(16.0),
+            Color32::from_gray(120),
+        );
+    }
+    if !s.running {
+        painter.text(rect.right_top() + vec2(-12.0, 10.0), Align2::RIGHT_TOP, "⏸ 一時停止中", FontId::proportional(15.0), Color32::from_rgb(200, 80, 40));
+    }
+}
+
+fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let t = ((p - a).dot(ab) / ab.length_sq().max(1e-3)).clamp(0.0, 1.0);
+    (a + ab * t).distance(p)
+}
+
+pub fn device_color(t: DeviceType) -> Color32 {
+    match t {
+        DeviceType::Pc => Color32::from_rgb(90, 140, 210),
+        DeviceType::Server => Color32::from_rgb(70, 100, 160),
+        DeviceType::Router => Color32::from_rgb(40, 150, 120),
+        DeviceType::Firewall => Color32::from_rgb(200, 80, 60),
+        DeviceType::L3Switch => Color32::from_rgb(110, 90, 190),
+        DeviceType::Switch => Color32::from_rgb(60, 120, 180),
+        DeviceType::Hub => Color32::from_rgb(140, 140, 140),
+        DeviceType::Internet => Color32::from_rgb(120, 170, 220),
+    }
+}
+
+fn draw_device(p: &egui::Painter, c: Pos2, r: f32, t: DeviceType, selected: bool, hovered: bool) {
+    let col = device_color(t);
+    let white = Color32::WHITE;
+    let outline = if selected {
+        Stroke::new(3.0, Color32::from_rgb(255, 150, 30))
+    } else if hovered {
+        Stroke::new(2.0, Color32::from_rgb(40, 110, 220))
+    } else {
+        Stroke::new(1.0, col.gamma_multiply(0.6))
+    };
+    let thin = Stroke::new(1.6 * (r / R).max(0.5), white);
+    match t {
+        DeviceType::Internet => {
+            let parts = [(-0.45, 0.15, 0.5), (0.0, -0.15, 0.62), (0.45, 0.12, 0.5), (0.0, 0.28, 0.5)];
+            for (dx, dy, rr) in parts {
+                p.circle_filled(c + vec2(dx * r, dy * r), rr * r, col);
+            }
+            if selected || hovered {
+                for (dx, dy, rr) in parts {
+                    p.circle_stroke(c + vec2(dx * r, dy * r), rr * r, outline);
+                }
+                for (dx, dy, rr) in parts {
+                    p.circle_filled(c + vec2(dx * r, dy * r), rr * r - 1.5, col);
+                }
+            }
+            p.text(c + vec2(0.0, 0.05 * r), Align2::CENTER_CENTER, "WAN", FontId::proportional(0.45 * r), white);
+        }
+        DeviceType::Router | DeviceType::L3Switch => {
+            p.circle_filled(c, r, col);
+            p.circle_stroke(c, r, outline);
+            // four arrows
+            let a = r * 0.55;
+            for (d, inward) in [(vec2(1.0, 0.0), false), (vec2(-1.0, 0.0), true), (vec2(0.0, 1.0), false), (vec2(0.0, -1.0), true)] {
+                let (s, e) = if inward { (c + d * a, c + d * 0.15 * r) } else { (c + d * 0.15 * r, c + d * a) };
+                p.arrow(s, e - s, thin);
+            }
+            if t == DeviceType::L3Switch {
+                p.text(c + vec2(0.0, r * 0.62), Align2::CENTER_CENTER, "L3", FontId::proportional(0.32 * r), white);
+            }
+        }
+        DeviceType::Switch | DeviceType::Hub => {
+            let rect = Rect::from_center_size(c, vec2(2.0 * r, 1.2 * r));
+            p.rect_filled(rect, 5.0, col);
+            p.rect_stroke(rect, 5.0, outline, StrokeKind::Outside);
+            if t == DeviceType::Switch {
+                let a = r * 0.6;
+                p.arrow(c + vec2(-a, -0.22 * r), vec2(2.0 * a, 0.0), thin);
+                p.arrow(c + vec2(a, 0.22 * r), vec2(-2.0 * a, 0.0), thin);
+            } else {
+                p.text(c, Align2::CENTER_CENTER, "HUB", FontId::proportional(0.45 * r), white);
+            }
+        }
+        DeviceType::Firewall => {
+            let rect = Rect::from_center_size(c, vec2(1.8 * r, 1.6 * r));
+            p.rect_filled(rect, 3.0, col);
+            p.rect_stroke(rect, 3.0, outline, StrokeKind::Outside);
+            let rows = 4;
+            for i in 1..rows {
+                let y = rect.top() + rect.height() * i as f32 / rows as f32;
+                p.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], thin);
+            }
+            for i in 0..rows {
+                let y0 = rect.top() + rect.height() * i as f32 / rows as f32;
+                let y1 = y0 + rect.height() / rows as f32;
+                let off = if i % 2 == 0 { 0.33 } else { 0.66 };
+                let x = rect.left() + rect.width() * off;
+                p.line_segment([pos2(x, y0), pos2(x, y1)], thin);
+            }
+        }
+        DeviceType::Pc => {
+            let screen = Rect::from_center_size(c + vec2(0.0, -0.15 * r), vec2(1.8 * r, 1.25 * r));
+            p.rect_filled(screen, 4.0, col);
+            p.rect_stroke(screen, 4.0, outline, StrokeKind::Outside);
+            p.rect_filled(screen.shrink(0.18 * r), 2.0, Color32::from_rgb(200, 225, 250));
+            let base = Rect::from_center_size(c + vec2(0.0, 0.72 * r), vec2(1.0 * r, 0.18 * r));
+            p.rect_filled(base, 2.0, col);
+            p.line_segment([c + vec2(0.0, 0.48 * r), c + vec2(0.0, 0.63 * r)], Stroke::new(0.2 * r, col));
+        }
+        DeviceType::Server => {
+            let rect = Rect::from_center_size(c, vec2(1.3 * r, 1.9 * r));
+            p.rect_filled(rect, 4.0, col);
+            p.rect_stroke(rect, 4.0, outline, StrokeKind::Outside);
+            for i in 0..3 {
+                let y = rect.top() + rect.height() * (0.22 + i as f32 * 0.28);
+                p.line_segment([pos2(rect.left() + 0.2 * r, y), pos2(rect.right() - 0.45 * r, y)], thin);
+                p.circle_filled(pos2(rect.right() - 0.25 * r, y), 0.08 * r, Color32::from_rgb(120, 240, 140));
+            }
+        }
+    }
+}

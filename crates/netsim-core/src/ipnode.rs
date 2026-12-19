@@ -1,0 +1,1633 @@
+//! The IP stack shared by hosts, servers, routers, firewalls, L3 switches and
+//! the Internet device: ARP, IPv4 forwarding, ICMP, UDP, TCP, DHCP, NAT, ACL.
+
+use crate::acl::{flow_key, reverse, Acl, FlowKey};
+use crate::addr::{Ipv4Cidr, MacAddr};
+use crate::apps::{self, App, AppAction, CliState};
+use crate::bridge::BridgeOut;
+use crate::device::Ctx;
+use crate::dhcp::{self, DhcpMessage};
+use crate::nat::{self, NatSide, NatTable, PortForward};
+use crate::network::Layer;
+use crate::packet::*;
+use crate::tcp::{self, ConnKey, TcpConn, TcpEvent, TcpState};
+use crate::{fmt_time, SimTime, MS, SEC};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::net::Ipv4Addr;
+
+const ARP_TIMEOUT: SimTime = 300 * SEC;
+const ARP_RETRY: SimTime = SEC;
+const ARP_GIVE_UP: SimTime = 3 * SEC;
+const PING_TIMEOUT: SimTime = 2 * SEC;
+const FLOW_TIMEOUT: SimTime = 300 * SEC;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct L3Iface {
+    pub name: String,
+    /// Physical port; None for an SVI (VLAN interface) of an L3 switch.
+    pub port: Option<usize>,
+    /// 802.1Q tag for a router sub-interface, or the VLAN of an SVI.
+    pub vlan: Option<u16>,
+    pub mac: MacAddr,
+    pub addr: Option<Ipv4Cidr>,
+    pub dhcp_client: bool,
+    pub nat: NatSide,
+    pub acl_in: Option<String>,
+    pub acl_out: Option<String>,
+    pub enabled: bool,
+}
+
+impl L3Iface {
+    pub fn physical(name: &str, port: usize, mac: MacAddr) -> Self {
+        L3Iface {
+            name: name.to_string(),
+            port: Some(port),
+            vlan: None,
+            mac,
+            addr: None,
+            dhcp_client: false,
+            nat: NatSide::None,
+            acl_in: None,
+            acl_out: None,
+            enabled: true,
+        }
+    }
+    pub fn subif(parent: &str, port: usize, vlan: u16, mac: MacAddr) -> Self {
+        let mut i = Self::physical(&format!("{parent}.{vlan}"), port, mac);
+        i.vlan = Some(vlan);
+        i
+    }
+    pub fn svi(vlan: u16, mac: MacAddr) -> Self {
+        let mut i = Self::physical(&format!("Vlan{vlan}"), 0, mac);
+        i.port = None;
+        i.vlan = Some(vlan);
+        i
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StaticRoute {
+    pub dest: Ipv4Cidr,
+    pub next_hop: Ipv4Addr,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DhcpPool {
+    pub iface: String,
+    pub start: Ipv4Addr,
+    pub end: Ipv4Addr,
+    pub gateway: Option<Ipv4Addr>,
+    pub dns: Option<Ipv4Addr>,
+    pub lease_secs: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Services {
+    pub echo: bool,
+    pub http: bool,
+    pub telnet: bool,
+    #[serde(default)]
+    pub http_message: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArpEntry {
+    pub mac: MacAddr,
+    pub iface: usize,
+    pub updated: SimTime,
+}
+
+#[derive(Clone, Debug)]
+struct Pending {
+    iface: usize,
+    next_hop: Ipv4Addr,
+    pkt: Ipv4Packet,
+    since: SimTime,
+    forwarded: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum DhcpClientState {
+    Selecting,
+    Requesting { server: Ipv4Addr, offered: Ipv4Addr },
+    Bound,
+}
+
+#[derive(Clone, Debug)]
+struct DhcpClient {
+    state: DhcpClientState,
+    xid: u32,
+    next_retry: SimTime,
+}
+
+#[derive(Clone, Debug)]
+pub struct Lease {
+    pub ip: Ipv4Addr,
+    pub expires: SimTime,
+    pub iface: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct PingSession {
+    pub id: u16,
+    pub target: Ipv4Addr,
+    pub count: u16,
+    pub sent: u16,
+    pub received: u16,
+    pub traceroute: bool,
+    next_send: SimTime,
+    outstanding: HashMap<u16, SimTime>,
+    rtts: Vec<SimTime>,
+    pub done: bool,
+    notify: Option<ConnKey>,
+    reached: bool,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct IpRuntime {
+    pub arp: HashMap<Ipv4Addr, ArpEntry>,
+    pending: Vec<Pending>,
+    arp_requested: HashMap<(usize, Ipv4Addr), SimTime>,
+    pub nat: NatTable,
+    pub flows: HashMap<FlowKey, SimTime>,
+    pub conns: HashMap<ConnKey, (TcpConn, App)>,
+    pub pings: Vec<PingSession>,
+    dhcp_clients: HashMap<usize, DhcpClient>,
+    pub leases: HashMap<MacAddr, Lease>,
+    ip_id: u16,
+    next_ephemeral: u16,
+    rng: u64,
+    next_ping_id: u16,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct IpNode {
+    pub ifaces: Vec<L3Iface>,
+    pub routes: Vec<StaticRoute>,
+    pub forwarding: bool,
+    pub services: Services,
+    #[serde(default)]
+    pub acls: Vec<Acl>,
+    #[serde(default)]
+    pub port_forwards: Vec<PortForward>,
+    #[serde(default)]
+    pub dhcp_pools: Vec<DhcpPool>,
+    #[serde(default)]
+    pub stateful_firewall: bool,
+    #[serde(default)]
+    pub bridge: Vec<crate::bridge::BridgeMapping>,
+    #[serde(skip)]
+    pub rt: IpRuntime,
+}
+
+/// Result of a route lookup.
+#[derive(Clone, Debug)]
+pub struct RouteHit {
+    pub iface: usize,
+    pub next_hop: Ipv4Addr,
+    pub desc: String,
+}
+
+impl IpNode {
+    // ------------------------------------------------------------------
+    // helpers
+    // ------------------------------------------------------------------
+
+    fn rand(&mut self) -> u32 {
+        if self.rt.rng == 0 {
+            let m = self.ifaces.first().map(|i| i.mac.0).unwrap_or([7; 6]);
+            self.rt.rng = u64::from_le_bytes([m[0], m[1], m[2], m[3], m[4], m[5], 0x5a, 0xa5]) | 1;
+        }
+        let mut x = self.rt.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rt.rng = x;
+        (x >> 16) as u32
+    }
+
+    fn next_ip_id(&mut self) -> u16 {
+        self.rt.ip_id = self.rt.ip_id.wrapping_add(1);
+        self.rt.ip_id
+    }
+
+    fn ephemeral_port(&mut self) -> u16 {
+        if self.rt.next_ephemeral < 49152 {
+            self.rt.next_ephemeral = 49152 + (self.rand() % 1000) as u16;
+        }
+        let p = self.rt.next_ephemeral;
+        self.rt.next_ephemeral = if p == u16::MAX { 49152 } else { p + 1 };
+        p
+    }
+
+    pub fn iface_by_name(&self, name: &str) -> Option<usize> {
+        self.ifaces.iter().position(|i| i.name == name)
+    }
+
+    pub fn default_gateway(&self) -> Option<Ipv4Addr> {
+        self.routes.iter().find(|r| r.dest.prefix == 0).map(|r| r.next_hop)
+    }
+
+    pub fn set_default_gateway(&mut self, gw: Option<Ipv4Addr>) {
+        self.routes.retain(|r| r.dest.prefix != 0);
+        if let Some(gw) = gw {
+            self.routes.insert(0, StaticRoute { dest: Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0), next_hop: gw });
+        }
+    }
+
+    pub fn primary_ip(&self) -> Option<Ipv4Addr> {
+        self.ifaces.iter().find_map(|i| i.addr.map(|a| a.addr))
+    }
+
+    fn is_my_ip(&self, ip: Ipv4Addr) -> bool {
+        self.ifaces.iter().any(|i| i.enabled && i.addr.map(|a| a.addr) == Some(ip))
+    }
+
+    fn is_broadcast_for(&self, ifx: usize, ip: Ipv4Addr) -> bool {
+        ip == Ipv4Addr::BROADCAST
+            || self.ifaces[ifx].addr.map(|a| a.prefix < 31 && a.broadcast() == ip).unwrap_or(false)
+    }
+
+    fn emit(&mut self, ctx: &mut Ctx, ifx: usize, dst: MacAddr, payload: EtherPayload) {
+        let src = self.ifaces[ifx].mac;
+        ctx.iface_out.push((ifx, EthernetFrame { dst, src, vlan: None, payload }));
+    }
+
+    // ------------------------------------------------------------------
+    // routing
+    // ------------------------------------------------------------------
+
+    /// Longest-prefix-match route lookup.
+    pub fn lookup(&self, dst: Ipv4Addr) -> Option<RouteHit> {
+        let mut best: Option<(u8, RouteHit)> = None;
+        for (i, ifc) in self.ifaces.iter().enumerate() {
+            if !ifc.enabled {
+                continue;
+            }
+            if let Some(a) = ifc.addr {
+                if a.contains(dst) && best.as_ref().map(|b| a.prefix > b.0).unwrap_or(true) {
+                    best = Some((
+                        a.prefix,
+                        RouteHit { iface: i, next_hop: dst, desc: format!("C {} 直接接続 {}", a.net(), ifc.name) },
+                    ));
+                }
+            }
+        }
+        for r in &self.routes {
+            if !r.dest.contains(dst) {
+                continue;
+            }
+            if best.as_ref().map(|b| r.dest.prefix <= b.0).unwrap_or(false) {
+                continue;
+            }
+            // resolve next hop to a connected interface
+            let via = self.ifaces.iter().enumerate().filter(|(_, i)| i.enabled).find_map(|(i, ifc)| {
+                ifc.addr.filter(|a| a.contains(r.next_hop)).map(|_| i)
+            });
+            if let Some(i) = via {
+                let kind = if r.dest.prefix == 0 { "S* デフォルト" } else { "S スタティック" };
+                best = Some((
+                    r.dest.prefix,
+                    RouteHit {
+                        iface: i,
+                        next_hop: r.next_hop,
+                        desc: format!("{kind} {} via {}", r.dest.net(), r.next_hop),
+                    },
+                ));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    // ------------------------------------------------------------------
+    // ingress
+    // ------------------------------------------------------------------
+
+    pub fn receive(&mut self, ctx: &mut Ctx, port: usize, frame: EthernetFrame) {
+        let found = self
+            .ifaces
+            .iter()
+            .position(|i| i.port == Some(port) && i.vlan == frame.vlan && i.enabled);
+        match found {
+            Some(ifx) => self.receive_on(ctx, ifx, frame),
+            None => {
+                let why = match frame.vlan {
+                    Some(v) => format!("VLAN {v} のサブインターフェースがない"),
+                    None => "このポートに有効なL3インターフェースがない".to_string(),
+                };
+                ctx.log(Layer::L2, format!("受信フレームを破棄: {why}"));
+            }
+        }
+    }
+
+    pub fn receive_svi(&mut self, ctx: &mut Ctx, vlan: u16, frame: EthernetFrame) {
+        if let Some(ifx) =
+            self.ifaces.iter().position(|i| i.port.is_none() && i.vlan == Some(vlan) && i.enabled)
+        {
+            self.receive_on(ctx, ifx, frame);
+        }
+    }
+
+    fn receive_on(&mut self, ctx: &mut Ctx, ifx: usize, frame: EthernetFrame) {
+        let my_mac = self.ifaces[ifx].mac;
+        if frame.dst != my_mac && !frame.dst.is_broadcast() {
+            ctx.log(
+                Layer::L2,
+                format!("宛先MAC {} は自分({})宛てではない → NICで破棄", frame.dst, my_mac),
+            );
+            return;
+        }
+        let bcast = frame.dst.is_broadcast();
+        match frame.payload {
+            EtherPayload::Arp(a) => self.handle_arp(ctx, ifx, a),
+            EtherPayload::Ipv4(p) => self.handle_ip(ctx, ifx, p, bcast),
+            EtherPayload::Raw { ethertype, .. } => {
+                ctx.log(Layer::L2, format!("未対応のEtherType 0x{ethertype:04x} → 破棄"))
+            }
+        }
+    }
+
+    fn handle_arp(&mut self, ctx: &mut Ctx, ifx: usize, a: ArpPacket) {
+        let my = self.ifaces[ifx].addr;
+        let for_me = my.map(|m| m.addr == a.target_ip).unwrap_or(false);
+        let known = self.rt.arp.contains_key(&a.sender_ip);
+        if (for_me || known) && !a.sender_ip.is_unspecified() {
+            let prev = self.rt.arp.insert(a.sender_ip, ArpEntry { mac: a.sender_mac, iface: ifx, updated: ctx.now });
+            if prev.map(|p| p.mac != a.sender_mac).unwrap_or(true) {
+                ctx.log(Layer::L2, format!("ARPキャッシュ登録: {} = {}", a.sender_ip, a.sender_mac));
+            }
+        }
+        if !for_me {
+            if a.op == ArpOp::Request {
+                ctx.log(Layer::L2, format!("ARP要求 ({} の問い合わせ) は自分宛てではない → 無視", a.target_ip));
+            }
+            return;
+        }
+        if a.op == ArpOp::Request {
+            ctx.log(Layer::L2, format!("ARP要求を受信: {} は自分 → ARP応答を {} へ返送", a.target_ip, a.sender_mac));
+            let reply = ArpPacket {
+                op: ArpOp::Reply,
+                sender_mac: self.ifaces[ifx].mac,
+                sender_ip: a.target_ip,
+                target_mac: a.sender_mac,
+                target_ip: a.sender_ip,
+            };
+            self.emit(ctx, ifx, a.sender_mac, EtherPayload::Arp(reply));
+        } else {
+            ctx.log(Layer::L2, format!("ARP応答を受信: {} は {}", a.sender_ip, a.sender_mac));
+        }
+        self.flush_pending(ctx, a.sender_ip);
+    }
+
+    fn flush_pending(&mut self, ctx: &mut Ctx, ip: Ipv4Addr) {
+        let Some(mac) = self.rt.arp.get(&ip).map(|e| e.mac) else { return };
+        let (ready, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.rt.pending).into_iter().partition(|p| p.next_hop == ip);
+        self.rt.pending = rest;
+        self.rt.arp_requested.retain(|(_, h), _| *h != ip);
+        if !ready.is_empty() {
+            ctx.log(Layer::L2, format!("ARP解決完了: 待機中の {} 個のパケットを {} へ送信", ready.len(), mac));
+        }
+        for p in ready {
+            self.emit(ctx, p.iface, mac, EtherPayload::Ipv4(p.pkt));
+        }
+    }
+
+    fn acl_check(&mut self, ctx: &mut Ctx, ifx: usize, inbound: bool, p: &Ipv4Packet) -> bool {
+        let name = if inbound { self.ifaces[ifx].acl_in.clone() } else { self.ifaces[ifx].acl_out.clone() };
+        let Some(name) = name else { return true };
+        let dir = if inbound { "in" } else { "out" };
+        let ifname = self.ifaces[ifx].name.clone();
+        let Some(acl) = self.acls.iter().find(|a| a.name == name) else {
+            return true;
+        };
+        let (ok, rule) = acl.evaluate(p);
+        if ok {
+            ctx.log(Layer::Acl, format!("ACL {name} ({ifname} {dir}): 許可 [{rule}]"));
+            return true;
+        }
+        if self.stateful_firewall {
+            if let Some(k) = flow_key(p) {
+                if self.rt.flows.contains_key(&reverse(k)) {
+                    ctx.log(
+                        Layer::Acl,
+                        format!("ステートフル検査: 確立済みセッションの戻り通信として許可 ({ifname} {dir})"),
+                    );
+                    return true;
+                }
+            }
+        }
+        ctx.log(Layer::Acl, format!("ACL {name} ({ifname} {dir}): 拒否 [{rule}] → 破棄"));
+        false
+    }
+
+    fn handle_ip(&mut self, ctx: &mut Ctx, ifx: usize, mut p: Ipv4Packet, _l2_bcast: bool) {
+        if !self.acl_check(ctx, ifx, true, &p) {
+            return;
+        }
+        if self.ifaces[ifx].nat == NatSide::Outside {
+            self.nat_inbound(ctx, ifx, &mut p);
+        }
+        if self.is_my_ip(p.dst) || self.is_broadcast_for(ifx, p.dst) {
+            self.local_deliver(ctx, ifx, p);
+            return;
+        }
+        // A DHCP client without address still needs its offers
+        if self.ifaces[ifx].addr.is_none() && self.ifaces[ifx].dhcp_client {
+            self.local_deliver(ctx, ifx, p);
+            return;
+        }
+        if !self.forwarding {
+            ctx.log(Layer::L3, format!("宛先 {} は自分ではなく、IP転送は無効 → 破棄", p.dst));
+            return;
+        }
+        self.forward(ctx, ifx, p);
+    }
+
+    fn forward(&mut self, ctx: &mut Ctx, in_ifx: usize, mut p: Ipv4Packet) {
+        if p.ttl <= 1 {
+            ctx.log(Layer::L3, format!("TTL={} で期限切れ → ICMP Time Exceeded を {} へ返送", p.ttl, p.src));
+            self.send_icmp_error(ctx, in_ifx, &p, IcmpPacket::TimeExceeded { original: vec![] });
+            return;
+        }
+        let Some(hit) = self.lookup(p.dst) else {
+            ctx.log(Layer::L3, format!("宛先 {} へのルートなし → ICMP Network Unreachable", p.dst));
+            self.send_icmp_error(ctx, in_ifx, &p, IcmpPacket::DestUnreachable { code: 0, original: vec![] });
+            return;
+        };
+        p.ttl -= 1;
+        ctx.log(
+            Layer::L3,
+            format!(
+                "ルーティング: {} → [{}] 出力 {} / ネクストホップ {} / TTL {}→{}",
+                p.dst,
+                hit.desc,
+                self.ifaces[hit.iface].name,
+                hit.next_hop,
+                p.ttl + 1,
+                p.ttl
+            ),
+        );
+        if self.ifaces[hit.iface].nat == NatSide::Outside && self.ifaces[in_ifx].nat != NatSide::Outside {
+            self.nat_outbound(ctx, hit.iface, &mut p);
+        }
+        if !self.acl_check(ctx, hit.iface, false, &p) {
+            return;
+        }
+        if self.stateful_firewall {
+            if let Some(k) = flow_key(&p) {
+                self.rt.flows.insert(k, ctx.now);
+            }
+        }
+        self.output(ctx, hit.iface, hit.next_hop, p, true);
+    }
+
+    /// Hand a packet to L2: resolve the next hop with ARP and encapsulate.
+    fn output(&mut self, ctx: &mut Ctx, ifx: usize, next_hop: Ipv4Addr, p: Ipv4Packet, forwarded: bool) {
+        if self.is_broadcast_for(ifx, p.dst) {
+            self.emit(ctx, ifx, MacAddr::BROADCAST, EtherPayload::Ipv4(p));
+            return;
+        }
+        if let Some(e) = self.rt.arp.get(&next_hop) {
+            let mac = e.mac;
+            ctx.log(Layer::L2, format!("カプセル化: 宛先MAC {mac} (ARPキャッシュ: {next_hop})"));
+            self.emit(ctx, ifx, mac, EtherPayload::Ipv4(p));
+            return;
+        }
+        if self.rt.pending.len() > 200 {
+            ctx.log(Layer::L2, "ARP待ちキューが満杯 → 破棄");
+            return;
+        }
+        self.rt.pending.push(Pending { iface: ifx, next_hop, pkt: p, since: ctx.now, forwarded });
+        let key = (ifx, next_hop);
+        if !self.rt.arp_requested.contains_key(&key) {
+            self.send_arp_request(ctx, ifx, next_hop);
+        } else {
+            ctx.log(Layer::L2, format!("{next_hop} のARP解決待ち → キューに追加"));
+        }
+    }
+
+    fn send_arp_request(&mut self, ctx: &mut Ctx, ifx: usize, target: Ipv4Addr) {
+        let Some(my) = self.ifaces[ifx].addr else { return };
+        self.rt.arp_requested.insert((ifx, target), ctx.now);
+        ctx.log(
+            Layer::L2,
+            format!("ARPキャッシュに {target} がない → ARP要求をブロードキャスト ({})", self.ifaces[ifx].name),
+        );
+        let a = ArpPacket {
+            op: ArpOp::Request,
+            sender_mac: self.ifaces[ifx].mac,
+            sender_ip: my.addr,
+            target_mac: MacAddr::ZERO,
+            target_ip: target,
+        };
+        self.emit(ctx, ifx, MacAddr::BROADCAST, EtherPayload::Arp(a));
+    }
+
+    /// Originate an IP packet from this node.
+    pub fn send_ip(&mut self, ctx: &mut Ctx, mut p: Ipv4Packet) -> bool {
+        p.id = self.next_ip_id();
+        if self.is_my_ip(p.dst) {
+            // loopback
+            let ifx = self.ifaces.iter().position(|i| i.addr.map(|a| a.addr) == Some(p.dst)).unwrap_or(0);
+            if p.src.is_unspecified() {
+                p.src = p.dst;
+            }
+            ctx.log(Layer::L3, format!("宛先 {} は自分自身 → ループバック", p.dst));
+            self.local_deliver(ctx, ifx, p);
+            return true;
+        }
+        let Some(hit) = self.lookup(p.dst) else {
+            ctx.log(Layer::L3, format!("宛先 {} へのルートがない (デフォルトゲートウェイ未設定?) → 送信不可", p.dst));
+            return false;
+        };
+        if p.src.is_unspecified() {
+            p.src = self.ifaces[hit.iface].addr.map(|a| a.addr).unwrap_or(Ipv4Addr::UNSPECIFIED);
+        }
+        if self.ifaces[hit.iface].nat == NatSide::Outside && !self.is_my_ip(p.src) {
+            self.nat_outbound(ctx, hit.iface, &mut p);
+        }
+        ctx.log(
+            Layer::L3,
+            format!("送信: {} → {} [{}] 出力 {}", p.src, p.dst, hit.desc, self.ifaces[hit.iface].name),
+        );
+        if !self.acl_check(ctx, hit.iface, false, &p) {
+            return false;
+        }
+        if self.stateful_firewall {
+            if let Some(k) = flow_key(&p) {
+                self.rt.flows.insert(k, ctx.now);
+            }
+        }
+        self.output(ctx, hit.iface, hit.next_hop, p, false);
+        true
+    }
+
+    fn send_icmp_error(&mut self, ctx: &mut Ctx, in_ifx: usize, orig: &Ipv4Packet, kind: IcmpPacket) {
+        if matches!(
+            orig.payload,
+            IpPayload::Icmp(IcmpPacket::DestUnreachable { .. } | IcmpPacket::TimeExceeded { .. })
+        ) {
+            return; // never send errors about errors
+        }
+        if orig.src.is_unspecified() || orig.dst == Ipv4Addr::BROADCAST {
+            return;
+        }
+        let bytes = orig.encode();
+        let original = bytes[..bytes.len().min(28)].to_vec();
+        let icmp = match kind {
+            IcmpPacket::TimeExceeded { .. } => IcmpPacket::TimeExceeded { original },
+            IcmpPacket::DestUnreachable { code, .. } => IcmpPacket::DestUnreachable { code, original },
+            other => other,
+        };
+        let src = self.ifaces[in_ifx].addr.map(|a| a.addr).unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let p = Ipv4Packet::new(src, orig.src, IpPayload::Icmp(icmp));
+        self.send_ip(ctx, p);
+    }
+
+    // ------------------------------------------------------------------
+    // NAT
+    // ------------------------------------------------------------------
+
+    fn nat_inbound(&mut self, ctx: &mut Ctx, ifx: usize, p: &mut Ipv4Packet) {
+        let Some(outside_ip) = self.ifaces[ifx].addr.map(|a| a.addr) else { return };
+        if p.dst != outside_ip {
+            return;
+        }
+        let proto = p.payload.proto();
+        // ICMP errors about translated flows: rewrite the embedded header too
+        if let IpPayload::Icmp(IcmpPacket::TimeExceeded { original } | IcmpPacket::DestUnreachable { original, .. }) =
+            &mut p.payload
+        {
+            if original.len() >= 28 {
+                let eproto = original[9];
+                let port_off = if eproto == PROTO_ICMP { 24 } else { 20 };
+                let eport = u16::from_be_bytes([original[port_off], original[port_off + 1]]);
+                if let Some(inside) = self.rt.nat.inbound(eproto, (outside_ip, eport), ctx.now) {
+                    original[12..16].copy_from_slice(&inside.0.octets());
+                    original[port_off..port_off + 2].copy_from_slice(&inside.1.to_be_bytes());
+                    ctx.log(Layer::Nat, format!("NAT: ICMPエラーの宛先を {} → {} に変換", outside_ip, inside.0));
+                    p.dst = inside.0;
+                }
+            }
+            return;
+        }
+        let Some(dport) = nat::dst_port(p) else { return };
+        let sport = nat::src_port(p).unwrap_or(0);
+        if let Some(rule) = self.port_forwards.iter().find(|r| r.proto.num() == proto && r.outside_port == dport).cloned() {
+            ctx.log(
+                Layer::Nat,
+                format!(
+                    "静的NAT(ポートフォワード): 宛先 {}:{} → {}:{}",
+                    outside_ip, dport, rule.inside_ip, rule.inside_port
+                ),
+            );
+            self.rt.nat.record_static(proto, (rule.inside_ip, rule.inside_port), (outside_ip, dport), (p.src, sport), ctx.now);
+            p.dst = rule.inside_ip;
+            nat::set_dst_port(p, rule.inside_port);
+            return;
+        }
+        if let Some(inside) = self.rt.nat.inbound(proto, (outside_ip, dport), ctx.now) {
+            ctx.log(
+                Layer::Nat,
+                format!("NAPT(戻り通信): 宛先 {}:{} → {}:{}", outside_ip, dport, inside.0, inside.1),
+            );
+            p.dst = inside.0;
+            nat::set_dst_port(p, inside.1);
+        }
+    }
+
+    fn nat_outbound(&mut self, ctx: &mut Ctx, out_ifx: usize, p: &mut Ipv4Packet) {
+        let Some(outside_ip) = self.ifaces[out_ifx].addr.map(|a| a.addr) else { return };
+        let proto = p.payload.proto();
+        let Some(sport) = nat::src_port(p) else { return };
+        if matches!(p.payload, IpPayload::Icmp(IcmpPacket::EchoReply { .. })) {
+            // replies to pings towards a static mapping are not translated
+        }
+        if let Some(rule) = self
+            .port_forwards
+            .iter()
+            .find(|r| r.proto.num() == proto && r.inside_ip == p.src && r.inside_port == sport)
+            .cloned()
+        {
+            ctx.log(
+                Layer::Nat,
+                format!("静的NAT(戻り): 送信元 {}:{} → {}:{}", p.src, sport, outside_ip, rule.outside_port),
+            );
+            p.src = outside_ip;
+            nat::set_src_port(p, rule.outside_port);
+            return;
+        }
+        let dport = nat::dst_port(p).unwrap_or(0);
+        let ((oip, oport), new) = self.rt.nat.outbound(proto, (p.src, sport), outside_ip, (p.dst, dport), ctx.now);
+        ctx.log(
+            Layer::Nat,
+            format!(
+                "NAPT{}: 送信元 {}:{} → {}:{}",
+                if new { "(新規エントリ作成)" } else { "" },
+                p.src,
+                sport,
+                oip,
+                oport
+            ),
+        );
+        p.src = oip;
+        nat::set_src_port(p, oport);
+    }
+
+    // ------------------------------------------------------------------
+    // local delivery
+    // ------------------------------------------------------------------
+
+    fn local_deliver(&mut self, ctx: &mut Ctx, ifx: usize, p: Ipv4Packet) {
+        let bcast = self.is_broadcast_for(ifx, p.dst);
+        match &p.payload {
+            IpPayload::Icmp(icmp) => match icmp {
+                IcmpPacket::EchoRequest { id, seq, data } => {
+                    ctx.log(Layer::L3, format!("ICMP Echo要求を受信 ({}) → Echo応答を返送", p.src));
+                    let src = if bcast || !self.is_my_ip(p.dst) {
+                        self.ifaces[ifx].addr.map(|a| a.addr).unwrap_or(Ipv4Addr::UNSPECIFIED)
+                    } else {
+                        p.dst
+                    };
+                    let r = Ipv4Packet::new(
+                        src,
+                        p.src,
+                        IpPayload::Icmp(IcmpPacket::EchoReply { id: *id, seq: *seq, data: data.clone() }),
+                    );
+                    self.send_ip(ctx, r);
+                }
+                IcmpPacket::EchoReply { id, seq, .. } => {
+                    let (id, seq) = (*id, *seq);
+                    self.ping_reply(ctx, p.src, id, seq, p.ttl, false);
+                }
+                IcmpPacket::TimeExceeded { original } | IcmpPacket::DestUnreachable { original, .. } => {
+                    let what = match icmp {
+                        IcmpPacket::TimeExceeded { .. } => "TTL超過".to_string(),
+                        IcmpPacket::DestUnreachable { code, .. } => unreach_name(*code).to_string(),
+                        _ => unreachable!(),
+                    };
+                    ctx.log(Layer::L3, format!("ICMPエラー受信 from {}: {what}", p.src));
+                    if original.len() >= 28 && original[9] == PROTO_ICMP {
+                        let id = u16::from_be_bytes([original[24], original[25]]);
+                        let seq = u16::from_be_bytes([original[26], original[27]]);
+                        let te = matches!(icmp, IcmpPacket::TimeExceeded { .. });
+                        self.ping_error(ctx, p.src, id, seq, te, &what);
+                    }
+                }
+            },
+            IpPayload::Udp(u) => {
+                if u.dst_port == 68 || u.dst_port == 67 {
+                    if let Some(m) = DhcpMessage::decode(&u.payload) {
+                        if u.dst_port == 68 {
+                            self.dhcp_client_input(ctx, ifx, m);
+                        } else {
+                            self.dhcp_server_input(ctx, ifx, m);
+                        }
+                    }
+                    return;
+                }
+                if u.dst_port == 7 && self.services.echo {
+                    ctx.log(Layer::L4, format!("UDP Echo: {} bytes を返送", u.payload.len()));
+                    let r = Ipv4Packet::new(
+                        p.dst,
+                        p.src,
+                        IpPayload::Udp(UdpDatagram { src_port: 7, dst_port: u.src_port, payload: u.payload.clone() }),
+                    );
+                    self.send_ip(ctx, r);
+                    return;
+                }
+                if !bcast {
+                    ctx.log(Layer::L4, format!("UDPポート {} は待ち受けていない → ICMP Port Unreachable", u.dst_port));
+                    self.send_icmp_error(ctx, ifx, &p, IcmpPacket::DestUnreachable { code: 3, original: vec![] });
+                }
+            }
+            IpPayload::Tcp(_) => {
+                if !bcast {
+                    self.tcp_input(ctx, p);
+                }
+            }
+            IpPayload::Raw { proto, .. } => {
+                ctx.log(Layer::L3, format!("未対応プロトコル {proto} → 破棄"));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // TCP
+    // ------------------------------------------------------------------
+
+    fn listening(&self, port: u16) -> Option<App> {
+        match port {
+            7 if self.services.echo => Some(App::Echo),
+            80 if self.services.http => Some(App::HttpServer { req: Vec::new() }),
+            23 if self.services.telnet => Some(App::Cli(CliState::default())),
+            _ => None,
+        }
+    }
+
+    fn send_tcp(&mut self, ctx: &mut Ctx, key: ConnKey, seg: TcpSegment) {
+        let p = Ipv4Packet::new(key.0, key.2, IpPayload::Tcp(seg));
+        self.send_ip(ctx, p);
+    }
+
+    fn tcp_input(&mut self, ctx: &mut Ctx, p: Ipv4Packet) {
+        let IpPayload::Tcp(seg) = p.payload else { return };
+        let key: ConnKey = (p.dst, seg.dst_port, p.src, seg.src_port);
+        if let Some((mut conn, mut app)) = self.rt.conns.remove(&key) {
+            let (segs, evs) = conn.on_segment(&seg, ctx.now);
+            for s in segs {
+                self.send_tcp(ctx, key, s);
+            }
+            self.after_tcp(ctx, conn, &mut app, evs);
+            return;
+        }
+        if seg.flags.has(TcpFlags::SYN) && !seg.flags.has(TcpFlags::ACK) {
+            if let Some(app) = self.listening(seg.dst_port) {
+                let iss = self.rand();
+                let (conn, synack) = TcpConn::accept(key, iss, &seg, ctx.now);
+                ctx.log(
+                    Layer::L4,
+                    format!(
+                        "TCP SYN受信 {}:{} → ポート {} は LISTEN → SYN+ACK を返送 (3ウェイハンドシェイク)",
+                        p.src, seg.src_port, seg.dst_port
+                    ),
+                );
+                self.rt.conns.insert(key, (conn, app));
+                self.send_tcp(ctx, key, synack);
+                return;
+            }
+        }
+        if let Some(rst) = tcp::reset_for(&seg) {
+            ctx.log(Layer::L4, format!("TCPポート {} に該当する接続/待受なし → RST を返送", seg.dst_port));
+            self.send_tcp(ctx, key, rst);
+        }
+    }
+
+    /// Process TCP events, run the application, transmit, and store the conn.
+    fn after_tcp(&mut self, ctx: &mut Ctx, mut conn: TcpConn, app: &mut App, evs: Vec<TcpEvent>) {
+        let key = conn.key;
+        let mut actions = Vec::new();
+        for ev in evs {
+            match ev {
+                TcpEvent::StateChange(a, b) => ctx.log(
+                    Layer::L4,
+                    format!("TCP {}:{} ⇄ {}:{} 状態 {} → {}", key.0, key.1, key.2, key.3, a.name(), b.name()),
+                ),
+                TcpEvent::Opened => actions.extend(self.app_open(ctx, key, app)),
+                TcpEvent::Data(d) => actions.extend(self.app_data(ctx, key, app, &d)),
+                TcpEvent::PeerClosed => actions.extend(self.app_peer_closed(ctx, key, app)),
+                TcpEvent::Reset | TcpEvent::Closed => {
+                    if let App::Bridge { conn_id } = app {
+                        ctx.bridge_out.push(BridgeOut::Close { conn_id: *conn_id });
+                    }
+                    if let App::HttpClient { resp, .. } = app {
+                        if !resp.is_empty() {
+                            let r = std::mem::take(resp);
+                            log_http_response(ctx, &r);
+                        }
+                    }
+                }
+            }
+        }
+        for a in actions {
+            match a {
+                AppAction::Write(d) => conn.write(&d),
+                AppAction::Close => conn.close(),
+                AppAction::Log(s) => ctx.log(Layer::App, s),
+                AppAction::Command(_) => {}
+            }
+        }
+        let (segs, evs2) = conn.poll(ctx.now);
+        for s in segs {
+            self.send_tcp(ctx, key, s);
+        }
+        for ev in evs2 {
+            if let TcpEvent::StateChange(a, b) = ev {
+                ctx.log(
+                    Layer::L4,
+                    format!("TCP {}:{} ⇄ {}:{} 状態 {} → {}", key.0, key.1, key.2, key.3, a.name(), b.name()),
+                );
+            }
+        }
+        if !conn.is_closed() {
+            self.rt.conns.insert(key, (conn, app.clone()));
+        }
+    }
+
+    fn app_open(&mut self, ctx: &mut Ctx, key: ConnKey, app: &mut App) -> Vec<AppAction> {
+        match app {
+            App::Cli(_) => {
+                ctx.log(Layer::App, format!("Telnet セッション開始 from {}:{}", key.2, key.3));
+                let mut v = apps::TELNET_GREETING.to_vec();
+                v.extend_from_slice(
+                    format!(
+                        "\r\n*** yy-network 仮想デバイス {} ***\r\n'help' でコマンド一覧を表示します。\r\n\r\n{}> ",
+                        ctx.dev_name, ctx.dev_name
+                    )
+                    .as_bytes(),
+                );
+                vec![AppAction::Write(v)]
+            }
+            App::HttpClient { path, .. } => {
+                let req = format!(
+                    "GET {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: yy-network/{}\r\nConnection: close\r\n\r\n",
+                    key.2, ctx.dev_name
+                );
+                vec![AppAction::Log(format!("HTTP GET {path} を {}:{} へ送信", key.2, key.3)), AppAction::Write(req.into_bytes())]
+            }
+            App::Bridge { conn_id } => {
+                vec![AppAction::Log(format!("外部接続 #{conn_id}: 仮想TCP接続 {}:{} → {}:{} 確立", key.0, key.1, key.2, key.3))]
+            }
+            _ => vec![],
+        }
+    }
+
+    fn app_data(&mut self, ctx: &mut Ctx, key: ConnKey, app: &mut App, d: &[u8]) -> Vec<AppAction> {
+        match app {
+            App::Echo => vec![
+                AppAction::Log(format!("Echoサーバ: {} bytes を受信 → そのまま返送", d.len())),
+                AppAction::Write(d.to_vec()),
+            ],
+            App::HttpServer { req } => {
+                req.extend_from_slice(d);
+                if let Some(line) = apps::http_request_complete(req) {
+                    let body = apps::http_response(
+                        &ctx.dev_name,
+                        key.0,
+                        key.2,
+                        &line,
+                        &self.services.http_message,
+                        &fmt_time(ctx.now),
+                    );
+                    req.clear();
+                    vec![
+                        AppAction::Log(format!("HTTPサーバ: \"{line}\" from {} → 200 OK ({} bytes)", key.2, body.len())),
+                        AppAction::Write(body),
+                        AppAction::Close,
+                    ]
+                } else {
+                    vec![]
+                }
+            }
+            App::Cli(st) => {
+                let (echo, lines) = st.feed(d);
+                let mut v = vec![];
+                if !echo.is_empty() {
+                    v.push(AppAction::Write(echo));
+                }
+                for line in lines {
+                    if st.busy {
+                        continue;
+                    }
+                    ctx.log(Layer::App, format!("Telnetコマンド: {line}"));
+                    let (out, close, busy) = self.cli_exec(ctx, key, &line);
+                    v.push(AppAction::Write(out.replace('\n', "\r\n").into_bytes()));
+                    if close {
+                        v.push(AppAction::Close);
+                        break;
+                    }
+                    if busy {
+                        st.busy = true;
+                    } else {
+                        v.push(AppAction::Write(format!("{}> ", ctx.dev_name).into_bytes()));
+                    }
+                }
+                v
+            }
+            App::Bridge { conn_id } => {
+                ctx.bridge_out.push(BridgeOut::Data { conn_id: *conn_id, data: d.to_vec() });
+                vec![]
+            }
+            App::HttpClient { resp, .. } => {
+                resp.extend_from_slice(d);
+                vec![]
+            }
+        }
+    }
+
+    fn app_peer_closed(&mut self, ctx: &mut Ctx, _key: ConnKey, app: &mut App) -> Vec<AppAction> {
+        match app {
+            App::Bridge { conn_id } => {
+                ctx.log(Layer::App, format!("外部接続 #{conn_id}: 仮想サーバ側が切断"));
+                ctx.bridge_out.push(BridgeOut::Close { conn_id: *conn_id });
+                vec![AppAction::Close]
+            }
+            App::HttpClient { resp, .. } => {
+                let r = std::mem::take(resp);
+                log_http_response(ctx, &r);
+                vec![AppAction::Close]
+            }
+            _ => vec![AppAction::Close],
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // CLI
+    // ------------------------------------------------------------------
+
+    /// Execute a console command. Returns (output, close, busy).
+    pub fn cli_exec(&mut self, ctx: &mut Ctx, key: ConnKey, line: &str) -> (String, bool, bool) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let now = ctx.now;
+        let out = match words.as_slice() {
+            [] => String::new(),
+            ["help"] | ["?"] => "コマンド:\n  show ip interface | show ip route | show arp | show nat\n  show tcp | show dhcp | show acl\n  ping <IP> [回数]\n  traceroute <IP>\n  exit\n".into(),
+            ["exit"] | ["quit"] | ["logout"] => return ("切断します。\n".into(), true, false),
+            ["show", "ip", "int", ..] | ["show", "ip", "interface", ..] | ["show", "interfaces"] | ["ipconfig"] | ["ip", "a"] => {
+                self.show_interfaces()
+            }
+            ["show", "ip", "route"] | ["show", "route"] | ["route"] => self.show_routes(),
+            ["show", "arp"] | ["arp", ..] | ["show", "ip", "arp"] => self.show_arp(now),
+            ["show", "nat"] | ["show", "ip", "nat", ..] => self.show_nat(now),
+            ["show", "tcp"] | ["netstat"] => self.show_tcp(),
+            ["show", "dhcp"] => self.show_dhcp(now),
+            ["show", "acl"] | ["show", "access-lists"] => self.show_acl(),
+            ["ping", target, rest @ ..] => match target.parse::<Ipv4Addr>() {
+                Ok(t) => {
+                    let n = rest.first().and_then(|c| c.parse().ok()).unwrap_or(4u16).clamp(1, 100);
+                    let head = self.start_ping(ctx, t, n, false, Some(key));
+                    return (head, false, true);
+                }
+                Err(_) => format!("不正なIPアドレス: {target}\n"),
+            },
+            ["traceroute" | "tracert" | "trace", target] => match target.parse::<Ipv4Addr>() {
+                Ok(t) => {
+                    let head = self.start_ping(ctx, t, 30, true, Some(key));
+                    return (head, false, true);
+                }
+                Err(_) => format!("不正なIPアドレス: {target}\n"),
+            },
+            _ => format!("不明なコマンド: {line}  ('help' で一覧)\n"),
+        };
+        (out, false, false)
+    }
+
+    // ------------------------------------------------------------------
+    // ping / traceroute
+    // ------------------------------------------------------------------
+
+    pub fn start_ping(&mut self, ctx: &mut Ctx, target: Ipv4Addr, count: u16, traceroute: bool, notify: Option<ConnKey>) -> String {
+        self.rt.next_ping_id = self.rt.next_ping_id.wrapping_add(1).max(1);
+        let id = (self.rt.next_ping_id as u32 * 97 + (self.rand() & 0xff)) as u16;
+        let head = if traceroute {
+            format!("traceroute {target} (最大30ホップ)\n")
+        } else {
+            format!("ping {target}: 32 bytes x {count}\n")
+        };
+        ctx.log(Layer::App, head.trim_end().to_string());
+        self.rt.pings.push(PingSession {
+            id,
+            target,
+            count,
+            sent: 0,
+            received: 0,
+            traceroute,
+            next_send: ctx.now,
+            outstanding: HashMap::new(),
+            rtts: vec![],
+            done: false,
+            notify,
+            reached: false,
+        });
+        self.run_pings(ctx);
+        head
+    }
+
+    fn ping_line(&mut self, ctx: &mut Ctx, notify: Option<ConnKey>, line: String) {
+        ctx.log(Layer::App, line.clone());
+        if let Some(k) = notify {
+            if let Some((c, _)) = self.rt.conns.get_mut(&k) {
+                c.write(format!("{line}\r\n").as_bytes());
+            }
+        }
+    }
+
+    fn ping_reply(&mut self, ctx: &mut Ctx, from: Ipv4Addr, id: u16, seq: u16, ttl: u8, _err: bool) {
+        let Some(i) = self.rt.pings.iter().position(|s| s.id == id && !s.done) else {
+            ctx.log(Layer::L3, format!("ICMP Echo応答 from {from} (対応するpingなし)"));
+            return;
+        };
+        let s = &mut self.rt.pings[i];
+        let Some(t0) = s.outstanding.remove(&seq) else { return };
+        let rtt = ctx.now - t0;
+        s.received += 1;
+        s.rtts.push(rtt);
+        let notify = s.notify;
+        let line = if s.traceroute {
+            s.reached = true;
+            s.next_send = ctx.now;
+            format!("{:>3}  {from}  {:.3} ms  (到達)", seq, rtt as f64 / MS as f64)
+        } else {
+            format!("{from} からの応答: seq={seq} TTL={ttl} 時間={:.3} ms", rtt as f64 / MS as f64)
+        };
+        self.ping_line(ctx, notify, line);
+    }
+
+    fn ping_error(&mut self, ctx: &mut Ctx, from: Ipv4Addr, id: u16, seq: u16, time_exceeded: bool, what: &str) {
+        let Some(i) = self.rt.pings.iter().position(|s| s.id == id && !s.done) else { return };
+        let s = &mut self.rt.pings[i];
+        let Some(t0) = s.outstanding.remove(&seq) else { return };
+        let rtt = ctx.now - t0;
+        let notify = s.notify;
+        let line = if s.traceroute && time_exceeded {
+            s.next_send = ctx.now;
+            format!("{:>3}  {from}  {:.3} ms", seq, rtt as f64 / MS as f64)
+        } else {
+            if s.traceroute {
+                s.reached = true;
+                s.next_send = ctx.now;
+            }
+            format!("{from} からの応答: {what}")
+        };
+        self.ping_line(ctx, notify, line);
+    }
+
+    fn run_pings(&mut self, ctx: &mut Ctx) {
+        let now = ctx.now;
+        let mut i = 0;
+        while i < self.rt.pings.len() {
+            if self.rt.pings[i].done {
+                i += 1;
+                continue;
+            }
+            // timeouts
+            let timed_out: Vec<u16> = self.rt.pings[i]
+                .outstanding
+                .iter()
+                .filter(|(_, t)| now.saturating_sub(**t) >= PING_TIMEOUT)
+                .map(|(s, _)| *s)
+                .collect();
+            for seq in timed_out {
+                let s = &mut self.rt.pings[i];
+                s.outstanding.remove(&seq);
+                let notify = s.notify;
+                let line = if s.traceroute {
+                    s.next_send = now;
+                    format!("{seq:>3}  *  (タイムアウト)")
+                } else {
+                    format!("seq={seq}: 要求がタイムアウトしました")
+                };
+                self.ping_line(ctx, notify, line);
+            }
+            let s = &self.rt.pings[i];
+            let can_send = if s.traceroute {
+                !s.reached && s.outstanding.is_empty() && s.sent < s.count && now >= s.next_send
+            } else {
+                s.sent < s.count && now >= s.next_send
+            };
+            if can_send {
+                let s = &mut self.rt.pings[i];
+                s.sent += 1;
+                let seq = s.sent;
+                let (id, target, tr) = (s.id, s.target, s.traceroute);
+                s.outstanding.insert(seq, now);
+                s.next_send = if tr { now + PING_TIMEOUT } else { now + SEC };
+                let mut p = Ipv4Packet::new(
+                    Ipv4Addr::UNSPECIFIED,
+                    target,
+                    IpPayload::Icmp(IcmpPacket::EchoRequest { id, seq, data: b"abcdefghijklmnopqrstuvwabcdefghi".to_vec() }),
+                );
+                if tr {
+                    p.ttl = seq as u8;
+                }
+                if !self.send_ip(ctx, p) {
+                    let s = &mut self.rt.pings[i];
+                    s.outstanding.remove(&seq);
+                    let notify = s.notify;
+                    self.ping_line(ctx, notify, format!("seq={seq}: 送信失敗 (ルートなし)"));
+                }
+            }
+            let s = &self.rt.pings[i];
+            let finished = s.outstanding.is_empty() && (s.sent >= s.count || (s.traceroute && s.reached));
+            if finished {
+                let s = &mut self.rt.pings[i];
+                s.done = true;
+                let notify = s.notify;
+                let summary = if s.traceroute {
+                    "traceroute 完了".to_string()
+                } else {
+                    let loss = 100 - (s.received as u32 * 100 / s.sent.max(1) as u32);
+                    let avg = if s.rtts.is_empty() {
+                        String::new()
+                    } else {
+                        let a = s.rtts.iter().sum::<u64>() / s.rtts.len() as u64;
+                        format!(", 平均RTT {:.3} ms", a as f64 / MS as f64)
+                    };
+                    format!(
+                        "--- {} の ping 統計: 送信 {}, 受信 {}, 損失 {}%{} ---",
+                        s.target, s.sent, s.received, loss, avg
+                    )
+                };
+                self.ping_line(ctx, notify, summary);
+                if let Some(k) = notify {
+                    if let Some((c, App::Cli(st))) = self.rt.conns.get_mut(&k) {
+                        st.busy = false;
+                        c.write(format!("{}> ", ctx.dev_name).as_bytes());
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.rt.pings.retain(|s| !s.done);
+    }
+
+    // ------------------------------------------------------------------
+    // TCP clients (GUI / bridge)
+    // ------------------------------------------------------------------
+
+    fn open_conn(&mut self, ctx: &mut Ctx, dst: Ipv4Addr, dport: u16, app: App) -> Option<ConnKey> {
+        let src = match self.lookup(dst) {
+            Some(h) => self.ifaces[h.iface].addr.map(|a| a.addr)?,
+            None if self.is_my_ip(dst) => dst,
+            None => {
+                ctx.log(Layer::L3, format!("宛先 {dst} へのルートがない → TCP接続不可"));
+                return None;
+            }
+        };
+        let sport = self.ephemeral_port();
+        let key = (src, sport, dst, dport);
+        let iss = self.rand();
+        let (conn, syn) = TcpConn::connect(key, iss, ctx.now);
+        ctx.log(Layer::L4, format!("TCP接続開始 {src}:{sport} → {dst}:{dport} (SYN送信, 状態 SYN_SENT)"));
+        self.rt.conns.insert(key, (conn, app));
+        self.send_tcp(ctx, key, syn);
+        Some(key)
+    }
+
+    pub fn http_get(&mut self, ctx: &mut Ctx, dst: Ipv4Addr, port: u16, path: &str) {
+        self.open_conn(ctx, dst, port, App::HttpClient { resp: vec![], path: path.to_string() });
+    }
+
+    pub fn bridge_open(&mut self, ctx: &mut Ctx, conn_id: u64, dst: Ipv4Addr, port: u16, peer: &str) {
+        ctx.log(Layer::App, format!("外部接続 #{conn_id} を受付: 実クライアント {peer} → 仮想 {dst}:{port}"));
+        if self.open_conn(ctx, dst, port, App::Bridge { conn_id }).is_none() {
+            ctx.bridge_out.push(BridgeOut::Close { conn_id });
+        }
+    }
+
+    fn find_bridge_conn(&self, conn_id: u64) -> Option<ConnKey> {
+        self.rt.conns.iter().find_map(|(k, (_, a))| match a {
+            App::Bridge { conn_id: c } if *c == conn_id => Some(*k),
+            _ => None,
+        })
+    }
+
+    pub fn bridge_data(&mut self, ctx: &mut Ctx, conn_id: u64, data: &[u8]) {
+        if let Some(k) = self.find_bridge_conn(conn_id) {
+            if let Some((c, _)) = self.rt.conns.get_mut(&k) {
+                c.write(data);
+            }
+            self.poll_conn(ctx, k);
+        } else {
+            ctx.bridge_out.push(BridgeOut::Close { conn_id });
+        }
+    }
+
+    pub fn bridge_close(&mut self, ctx: &mut Ctx, conn_id: u64) {
+        if let Some(k) = self.find_bridge_conn(conn_id) {
+            ctx.log(Layer::App, format!("外部接続 #{conn_id}: 実クライアントが切断 → 仮想TCPをクローズ"));
+            if let Some((c, _)) = self.rt.conns.get_mut(&k) {
+                c.close();
+            }
+            self.poll_conn(ctx, k);
+        }
+    }
+
+    fn poll_conn(&mut self, ctx: &mut Ctx, key: ConnKey) {
+        if let Some((conn, mut app)) = self.rt.conns.remove(&key) {
+            self.after_tcp(ctx, conn, &mut app, vec![]);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // DHCP
+    // ------------------------------------------------------------------
+
+    pub fn dhcp_start(&mut self, ctx: &mut Ctx, ifx: usize) {
+        if ifx >= self.ifaces.len() {
+            return;
+        }
+        self.ifaces[ifx].dhcp_client = true;
+        self.ifaces[ifx].addr = None;
+        let xid = self.rand();
+        self.rt.dhcp_clients.insert(ifx, DhcpClient { state: DhcpClientState::Selecting, xid, next_retry: ctx.now + 4 * SEC });
+        ctx.log(Layer::App, format!("DHCP: {} でアドレス取得を開始 → DHCPDISCOVER をブロードキャスト", self.ifaces[ifx].name));
+        let m = DhcpMessage::new(1, dhcp::DISCOVER, xid, self.ifaces[ifx].mac);
+        self.dhcp_send_client(ctx, ifx, m);
+    }
+
+    fn dhcp_send_client(&mut self, ctx: &mut Ctx, ifx: usize, m: DhcpMessage) {
+        let mut p = Ipv4Packet::new(
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::BROADCAST,
+            IpPayload::Udp(UdpDatagram { src_port: 68, dst_port: 67, payload: m.encode() }),
+        );
+        p.id = self.next_ip_id();
+        self.emit(ctx, ifx, MacAddr::BROADCAST, EtherPayload::Ipv4(p));
+    }
+
+    fn dhcp_client_input(&mut self, ctx: &mut Ctx, ifx: usize, m: DhcpMessage) {
+        let Some(cl) = self.rt.dhcp_clients.get(&ifx).cloned() else { return };
+        if m.xid != cl.xid || m.chaddr != self.ifaces[ifx].mac {
+            return;
+        }
+        match (&cl.state, m.msg_type) {
+            (DhcpClientState::Selecting, dhcp::OFFER) => {
+                let server = m.server_id.unwrap_or(Ipv4Addr::UNSPECIFIED);
+                ctx.log(Layer::App, format!("DHCPOFFER受信: {} (サーバ {server}) → DHCPREQUEST を送信", m.yiaddr));
+                let mut r = DhcpMessage::new(1, dhcp::REQUEST, cl.xid, self.ifaces[ifx].mac);
+                r.requested_ip = Some(m.yiaddr);
+                r.server_id = m.server_id;
+                self.rt.dhcp_clients.insert(
+                    ifx,
+                    DhcpClient {
+                        state: DhcpClientState::Requesting { server, offered: m.yiaddr },
+                        xid: cl.xid,
+                        next_retry: ctx.now + 4 * SEC,
+                    },
+                );
+                self.dhcp_send_client(ctx, ifx, r);
+            }
+            (DhcpClientState::Requesting { .. }, dhcp::ACK) => {
+                let prefix = m.subnet_mask.map(|mk| u32::from(mk).count_ones() as u8).unwrap_or(24);
+                self.ifaces[ifx].addr = Some(Ipv4Cidr::new(m.yiaddr, prefix));
+                if let Some(gw) = m.router {
+                    self.set_default_gateway(Some(gw));
+                }
+                ctx.log(
+                    Layer::App,
+                    format!(
+                        "DHCPACK受信: {} を {}/{prefix} に設定, ゲートウェイ {}",
+                        self.ifaces[ifx].name,
+                        m.yiaddr,
+                        m.router.map(|g| g.to_string()).unwrap_or("-".into())
+                    ),
+                );
+                if let Some(c) = self.rt.dhcp_clients.get_mut(&ifx) {
+                    c.state = DhcpClientState::Bound;
+                }
+            }
+            (_, dhcp::NAK) => {
+                ctx.log(Layer::App, "DHCPNAK受信 → 再取得");
+                self.dhcp_start(ctx, ifx);
+            }
+            _ => {}
+        }
+    }
+
+    fn dhcp_server_input(&mut self, ctx: &mut Ctx, ifx: usize, m: DhcpMessage) {
+        let ifname = self.ifaces[ifx].name.clone();
+        let Some(pool) = self.dhcp_pools.iter().find(|p| p.iface == ifname).cloned() else { return };
+        let Some(my) = self.ifaces[ifx].addr else { return };
+        if m.op != 1 {
+            return;
+        }
+        let reply = |s: &Self, t: u8, ip: Ipv4Addr| {
+            let mut r = DhcpMessage::new(2, t, m.xid, m.chaddr);
+            r.yiaddr = ip;
+            r.siaddr = my.addr;
+            r.server_id = Some(my.addr);
+            r.subnet_mask = Some(my.mask());
+            r.router = pool.gateway.or(Some(my.addr));
+            r.dns = pool.dns;
+            r.lease_secs = Some(pool.lease_secs);
+            let _ = s;
+            r
+        };
+        match m.msg_type {
+            dhcp::DISCOVER => {
+                let Some(ip) = self.dhcp_allocate(&pool, m.chaddr, ifx) else {
+                    ctx.log(Layer::App, format!("DHCPサーバ({ifname}): プールが枯渇"));
+                    return;
+                };
+                ctx.log(Layer::App, format!("DHCPサーバ({ifname}): DISCOVER from {} → OFFER {ip}", m.chaddr));
+                let r = reply(self, dhcp::OFFER, ip);
+                self.dhcp_send_server(ctx, ifx, my.addr, r);
+            }
+            dhcp::REQUEST => {
+                if m.server_id.map(|s| s != my.addr).unwrap_or(false) {
+                    ctx.log(Layer::App, format!("DHCPサーバ({ifname}): 他サーバ宛のREQUEST → 無視"));
+                    return;
+                }
+                let Some(req) = m.requested_ip.or((!m.ciaddr.is_unspecified()).then_some(m.ciaddr)) else { return };
+                let in_pool = u32::from(req) >= u32::from(pool.start) && u32::from(req) <= u32::from(pool.end);
+                let taken = self.rt.leases.iter().any(|(mac, l)| l.ip == req && *mac != m.chaddr);
+                if !in_pool || taken {
+                    ctx.log(Layer::App, format!("DHCPサーバ({ifname}): {req} は割当不可 → NAK"));
+                    let r = reply(self, dhcp::NAK, Ipv4Addr::UNSPECIFIED);
+                    self.dhcp_send_server(ctx, ifx, my.addr, r);
+                    return;
+                }
+                self.rt.leases.insert(
+                    m.chaddr,
+                    Lease { ip: req, expires: ctx.now + pool.lease_secs as u64 * SEC, iface: ifx },
+                );
+                ctx.log(Layer::App, format!("DHCPサーバ({ifname}): REQUEST {req} from {} → ACK (リース登録)", m.chaddr));
+                let r = reply(self, dhcp::ACK, req);
+                self.dhcp_send_server(ctx, ifx, my.addr, r);
+            }
+            dhcp::RELEASE => {
+                self.rt.leases.remove(&m.chaddr);
+            }
+            _ => {}
+        }
+    }
+
+    fn dhcp_allocate(&self, pool: &DhcpPool, mac: MacAddr, _ifx: usize) -> Option<Ipv4Addr> {
+        if let Some(l) = self.rt.leases.get(&mac) {
+            return Some(l.ip);
+        }
+        let (s, e) = (u32::from(pool.start), u32::from(pool.end));
+        (s..=e).map(Ipv4Addr::from).find(|ip| {
+            !self.rt.leases.values().any(|l| l.ip == *ip) && !self.is_my_ip(*ip) && Some(*ip) != pool.gateway
+        })
+    }
+
+    fn dhcp_send_server(&mut self, ctx: &mut Ctx, ifx: usize, src: Ipv4Addr, m: DhcpMessage) {
+        let mut p = Ipv4Packet::new(
+            src,
+            Ipv4Addr::BROADCAST,
+            IpPayload::Udp(UdpDatagram { src_port: 67, dst_port: 68, payload: m.encode() }),
+        );
+        p.id = self.next_ip_id();
+        self.emit(ctx, ifx, MacAddr::BROADCAST, EtherPayload::Ipv4(p));
+    }
+
+    // ------------------------------------------------------------------
+    // timers
+    // ------------------------------------------------------------------
+
+    pub fn tick(&mut self, ctx: &mut Ctx) {
+        let now = ctx.now;
+        // ARP retries / give up
+        let mut give_up = Vec::new();
+        let reqs: Vec<_> = self.rt.arp_requested.iter().map(|(k, t)| (*k, *t)).collect();
+        for ((ifx, ip), t) in reqs {
+            let oldest = self.rt.pending.iter().filter(|p| p.next_hop == ip).map(|p| p.since).min();
+            match oldest {
+                None => {
+                    self.rt.arp_requested.remove(&(ifx, ip));
+                }
+                Some(since) if now.saturating_sub(since) >= ARP_GIVE_UP => give_up.push(ip),
+                Some(_) if now.saturating_sub(t) >= ARP_RETRY => {
+                    ctx.log(Layer::L2, format!("ARP応答なし → {ip} へ再送"));
+                    self.send_arp_request(ctx, ifx, ip);
+                }
+                _ => {}
+            }
+        }
+        for ip in give_up {
+            let (dead, rest): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut self.rt.pending).into_iter().partition(|p| p.next_hop == ip);
+            self.rt.pending = rest;
+            self.rt.arp_requested.retain(|(_, h), _| *h != ip);
+            ctx.log(Layer::L2, format!("ARP解決失敗: {ip} が応答しない → {} 個のパケットを破棄", dead.len()));
+            for d in dead {
+                if d.forwarded {
+                    self.send_icmp_error(ctx, d.iface, &d.pkt, IcmpPacket::DestUnreachable { code: 1, original: vec![] });
+                }
+            }
+        }
+        self.rt.arp.retain(|_, e| now.saturating_sub(e.updated) < ARP_TIMEOUT);
+        let n = self.rt.nat.expire(now);
+        if n > 0 {
+            ctx.log(Layer::Nat, format!("NATテーブル: {n} エントリがタイムアウト"));
+        }
+        self.rt.flows.retain(|_, t| now.saturating_sub(*t) < FLOW_TIMEOUT);
+        self.rt.leases.retain(|_, l| l.expires > now);
+
+        // DHCP client retries
+        let retry: Vec<usize> = self
+            .rt
+            .dhcp_clients
+            .iter()
+            .filter(|(_, c)| c.state != DhcpClientState::Bound && now >= c.next_retry)
+            .map(|(i, _)| *i)
+            .collect();
+        for ifx in retry {
+            ctx.log(Layer::App, "DHCP: 応答なし → 再試行");
+            self.dhcp_start(ctx, ifx);
+        }
+
+        // TCP timers
+        let keys: Vec<ConnKey> = self.rt.conns.keys().copied().collect();
+        for k in keys {
+            self.poll_conn(ctx, k);
+        }
+        self.run_pings(ctx);
+    }
+
+    // ------------------------------------------------------------------
+    // show commands (also used by the GUI)
+    // ------------------------------------------------------------------
+
+    pub fn show_interfaces(&self) -> String {
+        let mut s = String::from("インターフェース     MACアドレス         IPアドレス          状態  NAT      ACL(in/out)\n");
+        for i in &self.ifaces {
+            let ip = match (i.addr, i.dhcp_client) {
+                (Some(a), true) => format!("{a} (DHCP)"),
+                (Some(a), false) => a.to_string(),
+                (None, true) => "DHCP取得中".into(),
+                (None, false) => "未設定".into(),
+            };
+            let _ = writeln!(
+                s,
+                "{:<20} {} {:<19} {:<5} {:<8} {}/{}",
+                i.name,
+                i.mac,
+                ip,
+                if i.enabled { "up" } else { "down" },
+                format!("{:?}", i.nat),
+                i.acl_in.as_deref().unwrap_or("-"),
+                i.acl_out.as_deref().unwrap_or("-")
+            );
+        }
+        s
+    }
+
+    pub fn show_routes(&self) -> String {
+        let mut s = String::from("コード: C 直接接続, S スタティック, * デフォルト\n");
+        for i in &self.ifaces {
+            if let (Some(a), true) = (i.addr, i.enabled) {
+                let _ = writeln!(s, "C    {:<18} 直接接続 {}", a.net().to_string(), i.name);
+            }
+        }
+        for r in &self.routes {
+            let via = self.lookup(r.next_hop).map(|h| self.ifaces[h.iface].name.clone()).unwrap_or("到達不能".into());
+            let _ = writeln!(
+                s,
+                "{}   {:<18} via {} ({via})",
+                if r.dest.prefix == 0 { "S*" } else { "S " },
+                r.dest.net().to_string(),
+                r.next_hop
+            );
+        }
+        s
+    }
+
+    pub fn show_arp(&self, now: SimTime) -> String {
+        let mut v: Vec<_> = self.rt.arp.iter().collect();
+        v.sort_by_key(|(ip, _)| **ip);
+        let mut s = String::from("IPアドレス        MACアドレス         経過(秒) インターフェース\n");
+        for (ip, e) in v {
+            let _ = writeln!(
+                s,
+                "{:<17} {}  {:>7} {}",
+                ip.to_string(),
+                e.mac,
+                (now.saturating_sub(e.updated)) / SEC,
+                self.ifaces.get(e.iface).map(|i| i.name.as_str()).unwrap_or("?")
+            );
+        }
+        s
+    }
+
+    pub fn show_nat(&self, now: SimTime) -> String {
+        let mut s = String::from("Proto 内部ローカル            内部グローバル          外部                経過\n");
+        for e in self.rt.nat.entries() {
+            let _ = writeln!(
+                s,
+                "{:<5} {:<22} {:<22} {:<19} {}s{}",
+                proto_name(e.proto),
+                format!("{}:{}", e.inside.0, e.inside.1),
+                format!("{}:{}", e.outside.0, e.outside.1),
+                format!("{}:{}", e.remote.0, e.remote.1),
+                now.saturating_sub(e.last_used) / SEC,
+                if e.is_static { " (static)" } else { "" }
+            );
+        }
+        for r in &self.port_forwards {
+            let _ = writeln!(s, "静的ルール: {} 外部:{} → {}:{}", r.proto.name(), r.outside_port, r.inside_ip, r.inside_port);
+        }
+        s
+    }
+
+    pub fn show_tcp(&self) -> String {
+        let mut s = String::from("ローカル               リモート               状態          アプリ\n");
+        let mut v: Vec<_> = self.rt.conns.values().collect();
+        v.sort_by_key(|(c, _)| c.key);
+        for (c, a) in v {
+            let app = match a {
+                App::Echo => "echo".to_string(),
+                App::HttpServer { .. } => "http".to_string(),
+                App::Cli(_) => "telnet".to_string(),
+                App::Bridge { conn_id } => format!("外部接続#{conn_id}"),
+                App::HttpClient { .. } => "http-client".to_string(),
+            };
+            let _ = writeln!(
+                s,
+                "{:<22} {:<22} {:<13} {app}",
+                format!("{}:{}", c.key.0, c.key.1),
+                format!("{}:{}", c.key.2, c.key.3),
+                c.state.name()
+            );
+        }
+        let mut l = vec![];
+        if self.services.echo {
+            l.push("7/echo");
+        }
+        if self.services.telnet {
+            l.push("23/telnet");
+        }
+        if self.services.http {
+            l.push("80/http");
+        }
+        let _ = writeln!(s, "LISTEN: {}", if l.is_empty() { "なし".into() } else { l.join(", ") });
+        s
+    }
+
+    pub fn show_dhcp(&self, now: SimTime) -> String {
+        let mut s = String::new();
+        for p in &self.dhcp_pools {
+            let _ = writeln!(s, "プール {}: {} - {} GW {}", p.iface, p.start, p.end, p.gateway.map(|g| g.to_string()).unwrap_or("(自IF)".into()));
+        }
+        let mut v: Vec<_> = self.rt.leases.iter().collect();
+        v.sort_by_key(|(_, l)| l.ip);
+        for (mac, l) in v {
+            let _ = writeln!(s, "  {} → {} (残り {}s)", mac, l.ip, l.expires.saturating_sub(now) / SEC);
+        }
+        for (ifx, c) in &self.rt.dhcp_clients {
+            let st = match &c.state {
+                DhcpClientState::Selecting => "SELECTING".to_string(),
+                DhcpClientState::Requesting { offered, .. } => format!("REQUESTING {offered}"),
+                DhcpClientState::Bound => "BOUND".to_string(),
+            };
+            let _ = writeln!(s, "クライアント {}: {st}", self.ifaces.get(*ifx).map(|i| i.name.as_str()).unwrap_or("?"));
+        }
+        if s.is_empty() {
+            s.push_str("DHCP設定なし\n");
+        }
+        s
+    }
+
+    pub fn show_acl(&self) -> String {
+        let mut s = String::new();
+        for a in &self.acls {
+            let _ = writeln!(s, "ACL {}", a.name);
+            for (i, r) in a.rules.iter().enumerate() {
+                let _ = writeln!(s, "  {:>3} {}", (i + 1) * 10, r.describe());
+            }
+            let _ = writeln!(s, "      (暗黙の deny ip any any)");
+        }
+        if self.stateful_firewall {
+            let _ = writeln!(s, "ステートフル検査: 有効 (追跡中セッション {})", self.rt.flows.len());
+        }
+        if s.is_empty() {
+            s.push_str("ACLなし\n");
+        }
+        s
+    }
+
+    pub fn tcp_state_count(&self) -> usize {
+        self.rt.conns.values().filter(|(c, _)| c.state == TcpState::Established).count()
+    }
+}
+
+fn log_http_response(ctx: &mut Ctx, r: &[u8]) {
+    let text = String::from_utf8_lossy(r);
+    let status = text.lines().next().unwrap_or("(空)").to_string();
+    ctx.log(Layer::App, format!("HTTP応答受信: {status} ({} bytes)", r.len()));
+}

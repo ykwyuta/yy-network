@@ -1,0 +1,50 @@
+//! # netsim-core
+//!
+//! A discrete-event emulator of network devices. Unlike a drawing tool, every
+//! device actually implements the behaviour of its layer:
+//!
+//! * **L1** – hubs repeat frames, links have propagation delay and bandwidth.
+//! * **L2** – switches learn MAC addresses, age them, flood unknown unicast,
+//!   and implement 802.1Q access/trunk ports with VLAN isolation.
+//! * **L3** – hosts and routers run ARP, IPv4 forwarding with longest prefix
+//!   match, TTL handling, ICMP (echo / unreachable / time exceeded), DHCP,
+//!   static NAT (port forwarding) / PAT, ACLs and a stateful firewall.
+//!   L3 switches combine VLAN switching with SVIs.
+//! * **L4/L7** – a small TCP implementation (3‑way handshake, sequence /
+//!   acknowledgement numbers, retransmission, FIN/RST) with echo, HTTP and a
+//!   telnet-style device console running on top.
+//!
+//! The [`bridge`] module connects real TCP sockets on the host OS to the
+//! "Internet" device inside the simulation so that outside clients (a web
+//! browser, `telnet`, `curl`…) can reach simulated servers through a
+//! simulated NAT router.
+
+pub mod acl;
+pub mod addr;
+pub mod apps;
+pub mod bridge;
+pub mod device;
+pub mod dhcp;
+pub mod ipnode;
+pub mod nat;
+pub mod network;
+pub mod packet;
+pub mod pcap;
+pub mod presets;
+pub mod switch;
+pub mod tcp;
+
+pub use addr::{Ipv4Cidr, MacAddr};
+pub use device::{Device, DeviceId, DeviceType, Port};
+pub use network::{Layer, Link, LinkId, LogEntry, Network, TraceRecord, TraceStatus};
+pub use packet::EthernetFrame;
+
+/// Simulation time in microseconds.
+pub type SimTime = u64;
+
+pub const MS: SimTime = 1_000;
+pub const SEC: SimTime = 1_000_000;
+
+pub fn fmt_time(t: SimTime) -> String {
+    format!("{}.{:06}", t / SEC, t % SEC)
+}
