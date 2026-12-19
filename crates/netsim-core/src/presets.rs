@@ -23,6 +23,7 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("ospf", "OSPF: 4台のルータが経路を交換"),
     ("ospf-area", "OSPF マルチエリア: DR/BDR選出・ABR・外部経路"),
     ("rip", "RIPv2: 距離ベクタ型ルーティングとポイズンリバース"),
+    ("ospf-vlink", "OSPF 仮想リンク: バックボーンに直結しないエリア2をエリア1経由で接続"),
     ("bgp", "BGP-4: 3つのAS間の経路交換 (eBGP / iBGP / 最適経路選択)"),
 ];
 
@@ -38,6 +39,7 @@ pub fn build(name: &str) -> Network {
         "ospf-area" => ospf_area(),
         "rip" => rip(),
         "bgp" => bgp(),
+        "ospf-vlink" => ospf_vlink(),
         "pvst" => pvst(),
         _ => nat(),
     }
@@ -529,6 +531,45 @@ fn bgp() -> Network {
     n.link(r2, 1, pc2, 0);
     n.link(r3, 2, pc3, 0);
     n.link(r4, 2, pc4, 0);
+    n
+}
+
+/// Area 2 hangs off R4, which only touches area 1: a virtual link between
+/// the ABRs R1 and R4 through area 1 joins it to the backbone.
+fn ospf_vlink() -> Network {
+    use crate::ospf::VirtualLink;
+    let mut n = ospf_area();
+    let r1 = n.device_by_name("R1").unwrap();
+    let r4 = n.device_by_name("R4").unwrap();
+    let r6 = n.dev(DeviceType::Router, "R6", 40.0, 520.0);
+    let pc6 = n.dev(DeviceType::Pc, "PC6", 200.0, 520.0);
+    n.addr(r4, 2, "10.0.46.1/30");
+    n.addr(r6, 0, "10.0.46.2/30");
+    n.addr(r6, 1, "192.168.6.1/24");
+    n.addr(pc6, 0, "192.168.6.11/24");
+    n.gw(pc6, "192.168.6.1");
+    n.link(r4, 2, r6, 0);
+    n.link(r6, 1, pc6, 0);
+    {
+        let x = n.ip_mut(r6).unwrap();
+        x.ospf.enabled = true;
+        x.ospf.router_id = Some(ip("6.6.6.6"));
+        x.ospf.hello = 5;
+        x.ospf.dead = 20;
+        for i in x.ifaces.iter_mut().filter(|i| i.addr.is_some()) {
+            i.ospf = true;
+            i.ospf_area = 2;
+            i.ospf_p2p = i.addr.unwrap().prefix == 30;
+        }
+    }
+    {
+        let y = n.ip_mut(r4).unwrap();
+        y.ifaces[2].ospf = true;
+        y.ifaces[2].ospf_area = 2;
+        y.ifaces[2].ospf_p2p = true;
+        y.ospf.virtual_links.push(VirtualLink { transit_area: 1, peer: ip("1.1.1.1") });
+    }
+    n.ip_mut(r1).unwrap().ospf.virtual_links.push(VirtualLink { transit_area: 1, peer: ip("4.4.4.4") });
     n
 }
 

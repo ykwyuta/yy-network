@@ -19,6 +19,10 @@ fn has(n: &Network, dev: &str, needle: &str) -> bool {
     logs(n, dev).iter().any(|l| l.contains(needle))
 }
 
+fn cidr(s: &str) -> netsim_core::addr::Ipv4Cidr {
+    s.parse().unwrap()
+}
+
 fn ip(s: &str) -> Ipv4Addr {
     s.parse().unwrap()
 }
@@ -717,4 +721,146 @@ fn bgp_wrong_remote_as_is_refused() {
     n.ip_mut(r3).unwrap().bgp.neighbors[0].remote_as = 65009;
     run(&mut n, 15);
     assert!(has(&n, "R3", "AS番号不一致") || has(&n, "R1", "Bad Peer AS"), "{:#?}", logs(&n, "R3"));
+}
+
+fn set_area(n: &mut Network, dev: &str, area: netsim_core::ospf::OspfArea) {
+    let d = n.device_by_name(dev).unwrap();
+    let o = &mut n.ip_mut(d).unwrap().ospf;
+    o.areas.retain(|a| a.id != area.id);
+    o.areas.push(area);
+}
+
+fn routes_of(n: &Network, dev: &str) -> String {
+    n.devices[&n.device_by_name(dev).unwrap()].ip.as_ref().unwrap().show_routes()
+}
+
+#[test]
+fn ospf_stub_and_totally_stubby_areas() {
+    use netsim_core::ospf::{AreaKind, OspfArea};
+    let mut n = presets::build("ospf-area");
+    for r in ["R1", "R4"] {
+        set_area(&mut n, r, OspfArea { id: 1, kind: AreaKind::Stub, ..Default::default() });
+    }
+    run(&mut n, 45);
+    let r4 = routes_of(&n, "R4");
+    assert!(r4.contains("O IA 0.0.0.0/0"), "{r4}\n{:#?}", logs(&n, "R4"));
+    assert!(r4.contains("O IA 192.168.3.0/24"), "{r4}");
+    assert!(!r4.contains("O E2"), "{r4}");
+    let pc4 = n.device_by_name("PC4").unwrap();
+    n.ping(pc4, "203.0.113.254", 2);
+    run(&mut n, 4);
+    assert!(has(&n, "PC4", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC4"));
+
+    for r in ["R1", "R4"] {
+        set_area(&mut n, r, OspfArea { id: 1, kind: AreaKind::TotallyStub, ..Default::default() });
+    }
+    run(&mut n, 10);
+    let r4 = routes_of(&n, "R4");
+    assert!(r4.contains("O IA 0.0.0.0/0"), "{r4}");
+    assert!(!r4.contains("192.168.3.0"), "{r4}");
+}
+
+#[test]
+fn ospf_stub_flag_mismatch_blocks_adjacency() {
+    use netsim_core::ospf::{AreaKind, OspfArea};
+    let mut n = presets::build("ospf-area");
+    set_area(&mut n, "R4", OspfArea { id: 1, kind: AreaKind::Stub, ..Default::default() });
+    run(&mut n, 30);
+    assert!(has(&n, "R4", "エリア種別フラグ不一致"), "{:#?}", logs(&n, "R4"));
+    assert!(!routes_of(&n, "R4").contains("O IA"), "{}", routes_of(&n, "R4"));
+}
+
+#[test]
+fn ospf_nssa_type7_translated_to_type5() {
+    use netsim_core::ospf::{AreaKind, OspfArea};
+    let mut n = presets::build("ospf-area");
+    for r in ["R1", "R4"] {
+        set_area(&mut n, r, OspfArea { id: 1, kind: AreaKind::Nssa, ..Default::default() });
+    }
+    let r4 = n.device_by_name("R4").unwrap();
+    {
+        let x = n.ip_mut(r4).unwrap();
+        x.ospf.redistribute_static = true;
+        x.routes.push(netsim_core::ipnode::StaticRoute { dest: cidr("172.16.0.0/16"), next_hop: ip("192.168.4.11") });
+    }
+    run(&mut n, 45);
+    let r1 = routes_of(&n, "R1");
+    assert!(r1.contains("O N2 172.16.0.0/16"), "{r1}\n{:#?}", logs(&n, "R1"));
+    let r3 = routes_of(&n, "R3");
+    assert!(r3.contains("O E2 172.16.0.0/16"), "{r3}");
+    let r4s = routes_of(&n, "R4");
+    assert!(!r4s.contains("O E2"), "{r4s}");
+    assert!(r4s.contains("O IA 192.168.3.0/24"), "{r4s}");
+    let db = n.devices[&n.device_by_name("R1").unwrap()].ip.as_ref().unwrap().show_ospf_database(n.rt.now);
+    assert!(db.contains("Type-7 AS External Link States (NSSA)"), "{db}");
+}
+
+#[test]
+fn ospf_area_range_summarises() {
+    use netsim_core::ospf::{AreaRange, OspfArea};
+    let mut n = presets::build("ospf-area");
+    set_area(&mut n, "R1", OspfArea { id: 1, ranges: vec![AreaRange { prefix: cidr("192.168.4.0/22"), advertise: true }], ..Default::default() });
+    run(&mut n, 45);
+    let r3 = routes_of(&n, "R3");
+    assert!(r3.contains("O IA 192.168.4.0/22"), "{r3}");
+    assert!(!r3.contains("192.168.4.0/24"), "{r3}");
+    assert!(r3.contains("10.0.14.0/30"), "{r3}");
+}
+
+#[test]
+fn ospf_md5_authentication() {
+    use netsim_core::ospf::{OspfArea, OspfAuth};
+    let mut n = presets::build("ospf-area");
+    let md5 = |k: &str| OspfArea { id: 0, auth: OspfAuth::Md5 { key_id: 1, key: k.into() }, ..Default::default() };
+    for r in ["R1", "R2", "R3"] {
+        set_area(&mut n, r, md5("s3cret"));
+    }
+    set_area(&mut n, "R5", md5("wrong"));
+    run(&mut n, 45);
+    assert!(has(&n, "R5", "MD5ダイジェスト不一致"), "{:#?}", logs(&n, "R5"));
+    let r1 = n.device_by_name("R1").unwrap();
+    let nb = n.devices[&r1].ip.as_ref().unwrap().show_ospf_neighbors(n.rt.now);
+    assert!(nb.contains("FULL"), "{nb}");
+    assert!(!nb.contains("5.5.5.5"), "{nb}");
+    assert!(routes_of(&n, "R1").contains("O    192.168.3.0/24"));
+    assert!(!routes_of(&n, "R1").contains("192.168.5.0"));
+}
+
+#[test]
+fn ospf_equal_cost_multipath() {
+    let mut n = presets::build("ospf");
+    run(&mut n, 30);
+    let r1 = n.device_by_name("R1").unwrap();
+    let node = n.devices[&r1].ip.as_ref().unwrap();
+    let routes = node.show_routes();
+    assert!(routes.contains("等コスト 2 経路"), "{routes}");
+    let r = node.rt.ospf.routes.iter().find(|r| r.dest == cidr("192.168.3.0/24")).unwrap();
+    assert_eq!(r.next_hops, vec![ip("10.0.12.2"), ip("10.0.41.1")]);
+    // different flows can take different paths
+    let a = node.lookup_from(Some(ip("192.168.1.11")), ip("192.168.3.11")).unwrap();
+    assert!(a.desc.contains("ECMP"), "{}", a.desc);
+}
+
+#[test]
+fn ospf_virtual_link_reaches_detached_area() {
+    let mut n = presets::build("ospf-vlink");
+    let r1 = n.device_by_name("R1").unwrap();
+    let r4 = n.device_by_name("R4").unwrap();
+    let vl1 = std::mem::take(&mut n.ip_mut(r1).unwrap().ospf.virtual_links);
+    let vl4 = std::mem::take(&mut n.ip_mut(r4).unwrap().ospf.virtual_links);
+    run(&mut n, 45);
+    // without the virtual link area 2 is cut off from the backbone
+    assert!(!routes_of(&n, "R3").contains("192.168.6.0"), "{}", routes_of(&n, "R3"));
+    n.ip_mut(r1).unwrap().ospf.virtual_links = vl1;
+    n.ip_mut(r4).unwrap().ospf.virtual_links = vl4;
+    run(&mut n, 40);
+    assert!(has(&n, "R1", "仮想リンク → 4.4.4.4"), "{:#?}", logs(&n, "R1"));
+    let r3 = routes_of(&n, "R3");
+    assert!(r3.contains("O IA 192.168.6.0/24"), "{r3}\n{}", routes_of(&n, "R4"));
+    let nb = n.devices[&r1].ip.as_ref().unwrap().show_ospf_interfaces();
+    assert!(nb.contains("VIRTUAL_LINK"), "{nb}");
+    let pc3 = n.device_by_name("PC3").unwrap();
+    n.ping(pc3, "192.168.6.11", 2);
+    run(&mut n, 4);
+    assert!(has(&n, "PC3", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC3"));
 }
