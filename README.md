@@ -16,14 +16,16 @@
 | L1 | ケーブル (伝搬遅延・帯域・送信キュー)、リンク断、ポート shutdown、ハブのリピート |
 | L2 | スイッチの MAC アドレス学習 / エージング / 未知ユニキャスト・ブロードキャストのフラッディング / フィルタリング、IEEE 802.1Q (access / trunk, native VLAN, allowed VLAN)、NIC の宛先 MAC フィルタ |
 | L2 | **STP (IEEE 802.1D)**: BPDU 交換、ルートブリッジ選出、ポート役割 (Root / Designated / Alternate)、状態遷移 (Blocking → Listening → Learning → Forwarding)、Max Age、トポロジ変更 (TC) による MAC テーブルのフラッシュ、エッジポート自動判定 |
+| L2 | **RSTP (IEEE 802.1w)**: Proposal / Agreement による即時転送 (sync)、Discarding / Learning / Forwarding、Alternate / Backup ポート、ルートポート喪失時の Alternate への瞬時切替、3×Hello での情報エージング、TC の即時伝搬、802.1D 機器との混在時はポート単位で旧 STP にフォールバック |
+| L2 | **PVST+ / Rapid-PVST+**: VLAN ごとのスパニングツリー (システム ID 拡張付きブリッジ ID、VLAN ごとの優先度)、SNAP + VLAN TLV 付き BPDU (01:00:0c:cc:cc:cd)、VLAN ごとに別のリンクをブロックする負荷分散 |
 | L2.5 | ARP (要求・応答・キャッシュ・再送・解決失敗時の ICMP Host Unreachable、解決待ちキュー) |
 | L3 | IPv4 転送、最長一致ルーティング (直接接続 / スタティック / デフォルト)、TTL 減算、ICMP Echo / Time Exceeded / Destination Unreachable、ルータ・オン・ア・スティック (サブインターフェース)、L3 スイッチ (SVI) |
-| L3 | **OSPFv2 (エリア 0)**: Hello (224.0.0.5) による隣接検出、隣接状態 (Down → Init → 2-Way → … → Full)、Router-LSA の生成とフラッディング、LSDB、ダイクストラ法 (SPF) による経路計算、Dead 間隔 / リンクダウンでの再計算、インターフェースコスト |
+| L3 | **OSPFv2 (マルチエリア)**: Hello (224.0.0.5) による隣接検出とパラメータ照合、ブロードキャスト網での **DR / BDR 選出** (Wait タイマ, BackupSeen, 優先度 0)、ポイントツーポイント網、隣接状態機械 (Down → Init → 2-Way → ExStart → Exchange → Loading → Full) と **DBD のマスタ / スレーブ交換・LS Request・LS Update・LS Ack・再送リスト**、AllDRouters (224.0.0.6) への送信、Router / **Network** / **Summary (Type 3, 4)** / **AS-External (Type 5, E1/E2)** LSA、ABR によるエリア間経路、ASBR (default-information originate, スタティック再配布)、LSA のエージング・30 分リフレッシュ・MaxAge での削除、エリアごとの SPF (トランジット網を含む)、経路の優先 (O > O IA > O E1 > O E2) |
 | L3/L4 | NAPT (PAT) と静的 NAT (ポートフォワード)、NAT テーブルのタイムアウト、NAT 越しの ICMP エラー変換 |
 | L3/L4 | ACL (permit/deny, プロトコル, 送信元/宛先, ポート範囲, 暗黙の deny)、ステートフルファイアウォール |
 | L4 | TCP (3 ウェイハンドシェイク、シーケンス/確認応答番号、再送タイマ、FIN による切断、RST)、UDP |
-| L7 | **DNS** (RFC 1035 形式): 権威サーバ (A レコード)、フォワーダ + キャッシュ、NXDOMAIN、スタブリゾルバ (再送 / タイムアウト)、DHCP による DNS サーバ配布。ping / traceroute / HTTP / Telnet コンソールで**ホスト名が使えます** |
-| L7 | DHCP (DISCOVER/OFFER/REQUEST/ACK, 実フォーマット)、HTTP サーバ / クライアント、Echo サーバ、Telnet コンソール (show ip route / show arp / show ip ospf neighbor / show dns / ping / traceroute / nslookup …) |
+| L7 | **DNS** (RFC 1035 形式, 名前圧縮対応): A / AAAA / NS / CNAME / SOA / PTR / MX / TXT、権威ゾーン (ゾーン外は NXDOMAIN + SOA、子ゾーンへの**委任 = リファーラル + グルー**、ゾーン内 CNAME の追跡)、**キャッシュサーバ** (フォワーダ方式 または **ルートヒントからの反復問い合わせ**、TTL 付きキャッシュと否定キャッシュ)、逆引き (in-addr.arpa)、スタブリゾルバ (CNAME 追跡, 再送 / タイムアウト)、DHCP による DNS サーバ配布。ping / traceroute / HTTP / Telnet コンソールで**ホスト名が使えます** |
+| L7 | DHCP (DISCOVER/OFFER/REQUEST/ACK, 実フォーマット)、HTTP サーバ / クライアント、Echo サーバ、Telnet コンソール (show ip route / show arp / show ip ospf neighbor / show ip ospf database / show ip ospf interface / show dns / ping / traceroute / nslookup -type=MX …) |
 
 * **パケットトレース**: ケーブル上を流れたすべてのフレームを記録。クリックすると
   L2〜L7 の各ヘッダのデコード、16 進ダンプ、**受信した機器がそのフレームに対して下した判断**
@@ -34,12 +36,13 @@
 * **状態テーブル**: MAC アドレステーブル、ARP キャッシュ、ルーティングテーブル、
   NAT 変換テーブル、TCP 接続、DHCP リース、ACL、スパニングツリー、OSPF 隣接 / LSDB、
   DNS キャッシュをリアルタイム表示。キャンバス上でも STP のポート状態 (緑 = Forwarding、
-  黄 = Listening/Learning、橙のバー = Blocking) と役割 (RP / DP / ALT)、ルートブリッジ (ROOT)、
-  OSPF の Full 隣接数を確認できます。
+  黄 = Listening/Learning、橙のバー = Blocking/Discarding) と役割 (RP / DP / ALT / BK)、ルートブリッジ (ROOT)、
+  OSPF の Full 隣接数を確認できます (PVST+ では「表示」メニューで表示する VLAN を選べます)。
 * **pcap 書き出し**: キャプチャを Wireshark で開けます (チェックサムも正しく計算しています)。
 * **保存 / 読み込み**: トポロジと設定を JSON で保存。
 * **サンプル**: NAT + 外部公開 (+ DNS) / 基本 LAN / ルーティング / VLAN / L3 スイッチ + ファイアウォール /
-  ハブとスイッチの比較 / STP (ループのあるスイッチ網) / OSPF (4 台のルータのリング)。
+  ハブとスイッチの比較 / STP (ループのあるスイッチ網) / Rapid-PVST+ (VLAN ごとの負荷分散) /
+  OSPF (4 台のルータのリング) / OSPF マルチエリア (DR/BDR・ABR・外部経路)。
 
 ### STP / OSPF / DNS を試す
 
@@ -47,12 +50,21 @@
   SW2-SW3 間のどちらかのポートが Blocking になってループが切れます (観察しやすいようタイマーを短くしています)。
   SW1-SW3 のケーブルを選んで「リンクアップ」を外すと、Blocking だったポートが Listening → Learning → Forwarding と
   遷移して迂回路ができる様子が見えます。スイッチ設定で STP を無効にするとブロードキャストストームを再現できます。
+  方式を RSTP にすると Proposal / Agreement で 1 秒以内に収束し、リンク断でも Alternate ポートが即座に昇格します。
+* **Rapid-PVST+**: サンプル「Rapid-PVST+」では VLAN 1/10 のルートが SW1、VLAN 20 のルートが SW2 なので、
+  VLAN ごとに別のリンクがブロックされます (「表示」→「STP表示VLAN」で切替)。
 * **OSPF**: サンプル「OSPF」では R1〜R4 がリングになっており、Hello の交換 → 隣接確立 → LSA のフラッディング →
   SPF 計算で `O` ルートがルーティングテーブルに入ります。PC1 から `192.168.3.11` へ traceroute した後、
   R1-R2 のケーブルを切ると、R4 経由の経路に切り替わります。
-* **DNS**: サンプル「NAT + 外部公開」では R1 が LAN 向け DNS サーバ (DHCP で PC に配布)、Internet 機器が
-  ISP の DNS サーバです。PC1 から `ping web.lan` (R1 の権威レコード)、`ping isp.example`
-  (R1 → フォワーダ → キャッシュ)、`nslookup nothing.invalid` (NXDOMAIN) などを試せます。
+* **OSPF マルチエリア**: サンプル「OSPF マルチエリア」では SW0 のセグメント (エリア 0) で R3 が DR、R2 が BDR に
+  選ばれ (R5 は優先度 0)、DROTHER 同士の R1-R5 は 2WAY のままになります。R1 は ABR としてエリア 1 (R4) に
+  Summary-LSA を流し、R2 は ASBR としてデフォルトルートとスタティックルートを E2 で広告します。R4 のルーティング
+  テーブルに `O IA` / `O E2` が並び、R3 の SW0 側ケーブルを切ると R2 が DR に昇格します。
+* **DNS**: サンプル「NAT + 外部公開」では R1 が LAN 向け DNS サーバ (DHCP で PC に配布、ゾーン `lan` と逆引き)、
+  Internet 機器がルートサーバ、ExtDNS が `example.com` の権威サーバです。PC1 から `ping web.lan` (権威応答)、
+  `nslookup www.example.com` (R1 がルート → 委任 → ExtDNS と反復問い合わせ、CNAME を辿る)、
+  `nslookup -type=MX example.com`、`nslookup 192.168.1.10` (逆引き)、`nslookup nothing.invalid` (NXDOMAIN)、
+  HTTP で `www.example.com` などを試せます。
 * パケット一覧では、定期的な BPDU と OSPF Hello を「定期制御を隠す」で隠せます。
 
 ![STP](docs/stp.png)
@@ -128,10 +140,10 @@ crates/
   netsim-core/   エミュレーションエンジン (GUI 非依存・std のみ + serde)
     packet.rs    Ethernet/802.1Q/ARP/IPv4/ICMP/UDP/TCP の構造化モデルとバイト列エンコード
     switch.rs    L2 スイッチング (MAC 学習, VLAN)
-    stp.rs       スパニングツリー (IEEE 802.1D)
+    stp.rs       スパニングツリー (802.1D / RSTP / PVST+)
     ipnode.rs    IP スタック (ARP, ルーティング, ICMP, NAT, ACL, DHCP, TCP アプリ)
-    ospf.rs      OSPFv2 (Hello, 隣接, LSA, LSDB, SPF)
-    dns.rs resolver.rs  DNS メッセージ形式 / DNS サーバ・フォワーダ・リゾルバ
+    ospf.rs      OSPFv2 (DR/BDR, DBD/LSR/LSU/LSAck, LSA 1〜5, エリア, SPF)
+    dns.rs resolver.rs  DNS メッセージ形式 / 権威サーバ・キャッシュサーバ (反復問い合わせ)・リゾルバ
     tcp.rs       TCP ステートマシン
     nat.rs acl.rs dhcp.rs apps.rs
     network.rs   離散イベントシミュレータ (イベントキュー, リンク, トレース, ログ)
@@ -144,9 +156,9 @@ crates/
 
 ## 現時点の制限
 
-* IPv6、IP フラグメント、RSTP / MSTP (STP は VLAN 共通の 802.1D)、BGP / RIP は未実装です。
-* OSPF はエリア 0 のみ・Router-LSA のみの簡略版です (DR/BDR 選出・Network-LSA・エリア間経路・認証なし。
-  マルチアクセスセグメントもポイントツーポイントとして扱います。DBD/LSR は省略し、隣接確立時に LSDB 全体を送ります)。
-* DNS は A レコードのみ (UDP)。ルートサーバからの反復問い合わせは行わず、フォワーダ方式です。
+* IPv6 (DNS の AAAA レコードの保持・応答のみ)、IP フラグメント、MSTP、BGP / RIP は未実装です。
+* OSPF: スタブエリア / NSSA、仮想リンク、エリア範囲による経路集約、認証、ECMP (等コスト経路は 1 本を選択) は未対応です。
+  DBD は 1 パケットに全 LSA ヘッダを載せます (MTU による分割なし)。
+* DNS: UDP のみ (TCP フォールバック・ゾーン転送・DNSSEC なし)。
 * TCP はウィンドウ制御・輻輳制御を簡略化しています (固定ウィンドウ、Go-Back-N 再送)。
 * 外部接続は TCP のみ、方向は外部 → 仮想ネットワークです。

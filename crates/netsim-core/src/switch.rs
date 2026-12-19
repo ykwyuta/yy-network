@@ -4,7 +4,7 @@ use crate::addr::MacAddr;
 use crate::device::Ctx;
 use crate::network::Layer;
 use crate::packet::{EtherPayload, EthernetFrame};
-use crate::stp::{PortState, PortView, Stp, StpConfig, StpEffects, StpRuntime};
+use crate::stp::{PortState, PortView, Stp, StpConfig, StpEffects, StpInstance, StpRuntime};
 use crate::{SimTime, SEC};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -95,29 +95,110 @@ impl Switch {
         v
     }
 
-    fn stp(&mut self) -> Stp<'_> {
-        Stp { cfg: &mut self.stp, rt: &mut self.stp_rt, bridge_mac: self.bridge_mac }
+    /// Spanning tree instances to run: one per VLAN with PVST, otherwise
+    /// the single common tree (key 0).
+    pub fn stp_vlans(&self) -> Vec<u16> {
+        if !self.stp.per_vlan {
+            return vec![0];
+        }
+        let mut v = vec![1u16];
+        for m in &self.modes {
+            match m {
+                PortMode::Access { vlan } => v.push(*vlan),
+                PortMode::Trunk { native, allowed } => {
+                    v.push(*native);
+                    v.extend(allowed.iter().copied());
+                }
+            }
+        }
+        v.extend(self.stp_rt.known_vlans.iter().copied());
+        v.sort();
+        v.dedup();
+        v
     }
 
-    fn apply(&mut self, ctx: &mut Ctx, fx: StpEffects) {
-        if fx.flush_mac_table && !self.mac_table.is_empty() {
-            let n = self.mac_table.len();
-            self.mac_table.clear();
-            ctx.log(Layer::L2, format!("MACテーブル: {n} エントリをフラッシュ"));
+    /// PVST: start the instance for a VLAN the first time it is seen.
+    fn ensure_instance(&mut self, ctx: &mut Ctx, pv: &PortView, vlan: u16) {
+        if !self.stp.enabled || !self.stp.per_vlan || self.stp_rt.instances.contains_key(&vlan) {
+            return;
+        }
+        self.stp_rt.known_vlans.insert(vlan);
+        ctx.log(Layer::L2, format!("STP: VLAN {vlan} を検出 → このVLAN用のスパニングツリーインスタンスを開始"));
+        let fx = self.run_stp(vlan, pv.up.len(), |s| s.tick(ctx, pv));
+        self.apply(ctx, vlan, fx);
+    }
+
+    fn inst_key(&self, vlan: u16) -> u16 {
+        if self.stp.per_vlan {
+            vlan
+        } else {
+            0
         }
     }
 
-    /// STP state of a port (Forwarding when STP is disabled).
-    pub fn port_state(&self, p: usize) -> PortState {
+    /// Ports in an instance and the VLAN tag its BPDUs carry on each port.
+    fn inst_ports(&self, key: u16, n: usize) -> (Vec<bool>, Vec<Option<u16>>) {
+        if key == 0 {
+            return (vec![true; n], vec![None; n]);
+        }
+        let mut m = Vec::with_capacity(n);
+        let mut t = Vec::with_capacity(n);
+        for p in 0..n {
+            let mode = self.mode(p);
+            m.push(mode.carries(key));
+            t.push(match mode {
+                PortMode::Trunk { native, .. } if native != key => Some(key),
+                _ => None,
+            });
+        }
+        (m, t)
+    }
+
+    fn run_stp<R>(
+        &mut self,
+        key: u16,
+        n: usize,
+        f: impl FnOnce(&mut Stp<'_>) -> R,
+    ) -> R {
+        let (members, tags) = self.inst_ports(key, n);
+        let inst = self.stp_rt.instances.entry(key).or_insert_with(|| StpInstance::new(key));
+        let mut stp = Stp { cfg: &self.stp, inst, bridge_mac: self.bridge_mac, members: &members, tags: &tags };
+        f(&mut stp)
+    }
+
+    fn apply(&mut self, ctx: &mut Ctx, key: u16, fx: StpEffects) {
+        if !fx.flush_mac_table {
+            return;
+        }
+        let before = self.mac_table.len();
+        if key == 0 {
+            self.mac_table.clear();
+        } else {
+            self.mac_table.retain(|(v, _), _| *v != key);
+        }
+        let n = before - self.mac_table.len();
+        if n > 0 {
+            let scope = if key == 0 { String::new() } else { format!("VLAN {key} の ") };
+            ctx.log(Layer::L2, format!("MACテーブル: {scope}{n} エントリをフラッシュ"));
+        }
+    }
+
+    /// STP state of a port for a VLAN (Forwarding when STP is disabled).
+    pub fn port_state(&self, p: usize, vlan: u16) -> PortState {
         if !self.stp.enabled {
             return PortState::Forwarding;
         }
-        self.stp_rt.ports.get(p).map(|x| x.state).unwrap_or(PortState::Forwarding)
+        self.stp_instance(vlan).and_then(|i| i.ports.get(p)).map(|x| x.state).unwrap_or(PortState::Forwarding)
     }
 
-    /// Bridge id string "priority.mac".
-    pub fn bridge_id(&self) -> crate::stp::BridgeId {
-        crate::stp::BridgeId { priority: self.stp.priority, mac: self.bridge_mac }
+    /// The spanning tree instance that handles `vlan`.
+    pub fn stp_instance(&self, vlan: u16) -> Option<&StpInstance> {
+        self.stp_rt.instances.get(&self.inst_key(vlan))
+    }
+
+    /// Bridge ID of the instance that handles `vlan`.
+    pub fn bridge_id(&self, vlan: u16) -> crate::stp::BridgeId {
+        self.stp.bridge_id(self.bridge_mac, self.inst_key(vlan))
     }
 
     /// Text view of the spanning tree (like `show spanning-tree`).
@@ -127,44 +208,65 @@ impl Switch {
         if !self.stp.enabled {
             return "STP: 無効 (ループがあるとブロードキャストストームになります)\n".into();
         }
-        let me = self.bridge_id();
-        let root = self.stp_rt.root.unwrap_or(me);
-        let _ = writeln!(s, "ルートブリッジ: {root}{}", if root == me { "  ← このスイッチ" } else { "" });
-        let _ = writeln!(s, "自ブリッジID  : {me}");
-        let _ = writeln!(s, "ルートまでのコスト: {}", self.stp_rt.root_cost);
+        let _ = writeln!(s, "モード: {}", self.stp.name());
         let _ = writeln!(
             s,
             "タイマー: Hello {}s / Max Age {}s / Forward Delay {}s",
             self.stp.hello, self.stp.max_age, self.stp.fwd_delay
         );
-        let _ = writeln!(s, "ポート     役割        状態        コスト  備考");
-        for (i, p) in self.stp_rt.ports.iter().enumerate() {
-            if !p.up {
-                continue;
+        for (key, inst) in &self.stp_rt.instances {
+            let me = self.stp.bridge_id(self.bridge_mac, *key);
+            let root = inst.root.unwrap_or(me);
+            let _ = writeln!(s);
+            if *key != 0 {
+                let _ = writeln!(s, "■ VLAN {key}");
             }
-            let cost = self.stp.ports.get(i).map(|c| c.cost).unwrap_or(19);
-            let note = if p.edge { "エッジ(BPDUなし)".to_string() } else {
-                p.info.as_ref().map(|(b, _)| format!("相手 {} root {} cost {}", b.bridge, b.root, b.root_cost)).unwrap_or_default()
-            };
-            let _ = writeln!(
-                s,
-                "{:<10} {:<11} {:<11} {:<7} {note}",
-                port_names.get(i).cloned().unwrap_or_default(),
-                p.role.name(),
-                p.state.name(),
-                cost
-            );
+            let _ = writeln!(s, "ルートブリッジ: {root}{}", if root == me { "  ← このスイッチ" } else { "" });
+            let _ = writeln!(s, "自ブリッジID  : {me}");
+            let _ = writeln!(s, "ルートまでのコスト: {}", inst.root_cost);
+            let _ = writeln!(s, "ポート     役割        状態        コスト  備考");
+            for (i, p) in inst.ports.iter().enumerate() {
+                if !p.up {
+                    continue;
+                }
+                let cost = self.stp.ports.get(i).map(|c| c.cost).unwrap_or(19);
+                let mut note = if p.edge {
+                    "エッジ(BPDUなし)".to_string()
+                } else {
+                    p.info
+                        .as_ref()
+                        .map(|(b, _)| format!("相手 {} root {} cost {}", b.bridge, b.root, b.root_cost))
+                        .unwrap_or_default()
+                };
+                if p.legacy {
+                    note.push_str(" [802.1D互換]");
+                }
+                let _ = writeln!(
+                    s,
+                    "{:<10} {:<11} {:<11} {:<7} {note}",
+                    port_names.get(i).cloned().unwrap_or_default(),
+                    p.role.name(),
+                    p.state.name(),
+                    cost
+                );
+            }
         }
         s
     }
 
+    /// Root bridge of the tree that carries VLAN 1 (or the common tree).
     pub fn is_root_bridge(&self) -> bool {
-        self.stp.enabled && self.stp_rt.root.is_some() && self.stp_rt.root_port.is_none()
+        self.stp.enabled && self.stp_instance(1).map(|i| i.is_root()).unwrap_or(false)
     }
 
     pub fn tick(&mut self, ctx: &mut Ctx, pv: &PortView) {
-        let fx = self.stp().tick(ctx, pv);
-        self.apply(ctx, fx);
+        let vlans = self.stp_vlans();
+        self.stp_rt.instances.retain(|k, _| vlans.contains(k));
+        let n = pv.up.len();
+        for key in vlans {
+            let fx = self.run_stp(key, n, |s| s.tick(ctx, pv));
+            self.apply(ctx, key, fx);
+        }
         let age = self.aging_secs * SEC;
         let now = ctx.now;
         let before = self.mac_table.len();
@@ -232,17 +334,41 @@ impl Switch {
         let pname = port_names.get(in_port).cloned().unwrap_or_default();
         if let EtherPayload::Bpdu(b) = &frame.payload {
             if self.stp.enabled {
-                let fx = self.stp().receive(ctx, pv, in_port, b.clone());
-                self.apply(ctx, fx);
+                let key = if self.stp.per_vlan {
+                    // PVST+ BPDUs name their VLAN; IEEE BPDUs belong to the
+                    // port's access / native VLAN
+                    let native = match self.mode(in_port) {
+                        PortMode::Access { vlan } => vlan,
+                        PortMode::Trunk { native, .. } => native,
+                    };
+                    let v = b.vlan.unwrap_or(frame.vlan.unwrap_or(native));
+                    if !self.mode(in_port).carries(v) {
+                        ctx.log(Layer::L2, format!("STP: {pname} で VLAN {v} のBPDUを受信したがこのポートのVLANではない → 破棄"));
+                        return None;
+                    }
+                    self.ensure_instance(ctx, pv, v);
+                    v
+                } else {
+                    if b.vlan.is_some() && frame.vlan.is_some() {
+                        ctx.log(Layer::L2, format!("STP: {pname} でタグ付きの PVST+ BPDU を受信 → 単一ツリーのスイッチでは使わない → 破棄"));
+                        return None;
+                    }
+                    0
+                };
+                let n = pv.up.len();
+                let fx = self.run_stp(key, n, |s| s.receive(ctx, pv, in_port, b.clone()));
+                self.apply(ctx, key, fx);
                 return None;
             }
         }
-        let st = self.port_state(in_port);
-        if matches!(st, PortState::Blocking | PortState::Listening | PortState::Disabled) {
-            ctx.log(Layer::L2, format!("STP: {pname} は {} 状態のためデータフレームを破棄 (ループ防止)", st.name()));
+        let vlan = self.ingress_vlan(ctx, in_port, &pname, &frame)?;
+        self.ensure_instance(ctx, pv, vlan);
+        let st = self.port_state(in_port, vlan);
+        if st.drops() {
+            let v = if self.stp.per_vlan { format!(" (VLAN {vlan})") } else { String::new() };
+            ctx.log(Layer::L2, format!("STP: {pname}{v} は {} 状態のためデータフレームを破棄 (ループ防止)", st.name()));
             return None;
         }
-        let vlan = self.ingress_vlan(ctx, in_port, &pname, &frame)?;
 
         // Learning
         if !frame.src.is_multicast() {
@@ -308,7 +434,7 @@ impl Switch {
             Some(p) if Some(p) == in_port => {
                 ctx.log(Layer::L2, format!("フィルタリング: 宛先 {} は受信ポートと同じ → 破棄", frame.dst));
             }
-            Some(p) if self.port_state(p) != PortState::Forwarding => {
+            Some(p) if self.port_state(p, vlan) != PortState::Forwarding => {
                 ctx.log(Layer::L2, format!("STP: 出力ポート {} が Forwarding でないため破棄", port_names.get(p).cloned().unwrap_or_default()));
             }
             Some(p) => {
@@ -330,7 +456,7 @@ impl Switch {
                 for p in 0..self.modes.len() {
                     if Some(p) == in_port
                         || !port_up.get(p).copied().unwrap_or(false)
-                        || self.port_state(p) != PortState::Forwarding
+                        || self.port_state(p, vlan) != PortState::Forwarding
                     {
                         continue;
                     }

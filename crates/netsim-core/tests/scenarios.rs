@@ -229,12 +229,17 @@ fn link_between(n: &Network, a: &str, b: &str) -> u32 {
 }
 
 fn stp_states(n: &Network) -> Vec<(String, usize, netsim_core::stp::PortState, netsim_core::stp::PortRole)> {
+    stp_states_vlan(n, 1)
+}
+
+fn stp_states_vlan(n: &Network, vlan: u16) -> Vec<(String, usize, netsim_core::stp::PortState, netsim_core::stp::PortRole)> {
     let mut v = Vec::new();
     for d in n.devices.values() {
         if let Some(sw) = &d.switch {
             for p in 0..d.ports.len() {
-                if d.ports[p].link.is_some() {
-                    v.push((d.name.clone(), p, sw.port_state(p), sw.stp_rt.ports[p].role));
+                let Some(inst) = sw.stp_instance(vlan) else { continue };
+                if d.ports[p].link.is_some() && inst.ports.get(p).map(|x| x.up).unwrap_or(false) {
+                    v.push((d.name.clone(), p, sw.port_state(p, vlan), inst.ports[p].role));
                 }
             }
         }
@@ -290,7 +295,7 @@ fn dns_names_local_forwarded_and_nxdomain() {
     n.nslookup(pc1, "isp.example");
     run(&mut n, 4);
     assert!(has(&n, "PC1", "isp.example → 203.0.113.254"), "{:#?}", logs(&n, "PC1"));
-    assert!(has(&n, "R1", "フォワーダ"), "{:#?}", logs(&n, "R1"));
+    assert!(has(&n, "R1", "ルートサーバ 203.0.113.254 から辿る"), "{:#?}", logs(&n, "R1"));
     // cached on R1 now
     let pc2 = n.device_by_name("PC2").unwrap();
     n.nslookup(pc2, "isp.example");
@@ -300,6 +305,47 @@ fn dns_names_local_forwarded_and_nxdomain() {
     n.ping(pc1, "nothing.invalid", 1);
     run(&mut n, 8);
     assert!(has(&n, "PC1", "nothing.invalid を解決できません (NXDOMAIN)"), "{:#?}", logs(&n, "PC1"));
+}
+
+#[test]
+fn dns_iterative_delegation_cname_mx_ptr() {
+    let mut n = presets::build("nat");
+    n.start_dhcp_clients();
+    run(&mut n, 3);
+    let pc1 = n.device_by_name("PC1").unwrap();
+    // root → referral to example.com (glue) → CNAME www → web
+    n.nslookup(pc1, "www.example.com");
+    run(&mut n, 4);
+    assert!(has(&n, "Internet", "リファーラル"), "{:#?}", logs(&n, "Internet"));
+    assert!(has(&n, "R1", "委任 (リファーラル): example.com は ns1.example.com (198.51.100.53)"), "{:#?}", logs(&n, "R1"));
+    assert!(has(&n, "PC1", "www.example.com → 198.51.100.53"), "{:#?}", logs(&n, "PC1"));
+    // the delegation is cached: the next name in example.com skips the root
+    n.nslookup_type(pc1, "example.com", "MX");
+    run(&mut n, 4);
+    assert!(has(&n, "R1", "キャッシュ済みの example.com のネームサーバ"), "{:#?}", logs(&n, "R1"));
+    assert!(has(&n, "PC1", "mail exchanger = 10 mail.example.com"), "{:#?}", logs(&n, "PC1"));
+    // local zone: CNAME chased inside the zone, TXT, reverse lookup
+    n.nslookup(pc1, "www.lan");
+    n.nslookup_type(pc1, "lan", "TXT");
+    n.nslookup(pc1, "192.168.1.10");
+    run(&mut n, 3);
+    assert!(has(&n, "PC1", "www.lan → 192.168.1.10 (CNAME経由: web.lan)"), "{:#?}", logs(&n, "PC1"));
+    assert!(has(&n, "PC1", "text = \"yy-network 社内LAN\""), "{:#?}", logs(&n, "PC1"));
+    assert!(has(&n, "PC1", "10.1.168.192.in-addr.arpa\tname = web.lan"), "{:#?}", logs(&n, "PC1"));
+    // AAAA
+    n.nslookup_type(pc1, "v6.example.com", "AAAA");
+    run(&mut n, 3);
+    assert!(has(&n, "PC1", "2001:db8::53"), "{:#?}", logs(&n, "PC1"));
+    // NXDOMAIN below a delegated zone comes from the child, with SOA
+    n.nslookup(pc1, "nope.example.com");
+    run(&mut n, 4);
+    assert!(has(&n, "ExtDNS", "NXDOMAIN (権威, SOA付き)"), "{:#?}", logs(&n, "ExtDNS"));
+    assert!(has(&n, "PC1", "nope.example.com を解決できません (NXDOMAIN)"), "{:#?}", logs(&n, "PC1"));
+    // HTTP by name across NAT to the external server
+    n.http_get(pc1, "www.example.com", 80);
+    run(&mut n, 5);
+    assert!(has(&n, "PC1", "HTTP GET / を 198.51.100.53:80"), "{:#?}", logs(&n, "PC1"));
+    assert!(has(&n, "PC1", "200 OK"), "{:#?}", logs(&n, "PC1"));
 }
 
 #[test]
@@ -328,14 +374,162 @@ fn ospf_learns_routes_and_reroutes() {
     assert_eq!(l.iter().filter(|s| s.contains("受信 2, 損失 0%")).count(), 2, "{l:#?}");
 }
 
+fn ospf_iface(n: &Network, dev: &str, ifx: usize) -> netsim_core::ospf::OspfIface {
+    let d = n.device_by_name(dev).unwrap();
+    n.devices[&d].ip.as_ref().unwrap().rt.ospf.ifaces[ifx].clone()
+}
+
+#[test]
+fn ospf_multi_area_dr_bdr_abr_and_externals() {
+    use netsim_core::ospf::IfState;
+    let mut n = presets::build("ospf-area");
+    run(&mut n, 45);
+    // DR/BDR on the backbone segment: R5 has priority 0, R3 has the highest ID
+    assert_eq!(ospf_iface(&n, "R3", 0).state, IfState::Dr, "{:#?}", logs(&n, "R3"));
+    assert_eq!(ospf_iface(&n, "R2", 0).state, IfState::Backup);
+    assert_eq!(ospf_iface(&n, "R1", 0).state, IfState::DrOther);
+    assert_eq!(ospf_iface(&n, "R5", 0).state, IfState::DrOther);
+    let r1 = n.device_by_name("R1").unwrap();
+    let nb = n.devices[&r1].ip.as_ref().unwrap().show_ospf_neighbors(n.rt.now);
+    assert!(nb.contains("FULL/DR"), "{nb}");
+    assert!(nb.contains("FULL/BDR"), "{nb}");
+    assert!(nb.contains("2WAY/DROTHER"), "{nb}"); // R1 and R5 are both DROTHERs
+    // the exchange went through ExStart/Exchange/Loading
+    assert!(has(&n, "R1", "EXCHANGE"), "{:#?}", logs(&n, "R1"));
+    let db = n.devices[&r1].ip.as_ref().unwrap().show_ospf_database(n.rt.now);
+    assert!(db.contains("Net Link States (Area 0.0.0.0)"), "{db}");
+    assert!(db.contains("Summary Net Link States (Area 0.0.0.1)"), "{db}");
+    assert!(db.contains("Type-5 AS External Link States"), "{db}");
+    // R4 in area 1 sees the backbone as inter-area routes and the default as E2
+    let r4 = n.device_by_name("R4").unwrap();
+    let routes = n.devices[&r4].ip.as_ref().unwrap().show_routes();
+    assert!(routes.contains("O IA 192.168.3.0/24"), "{routes}\n{:#?}", logs(&n, "R4"));
+    assert!(routes.contains("O IA 10.0.0.0/24"), "{routes}");
+    assert!(routes.contains("O E2 0.0.0.0/0"), "{routes}");
+    assert!(routes.contains("O E2 198.51.100.0/24"), "{routes}");
+    // R3 reaches area 1 through the ABR
+    let r3 = n.device_by_name("R3").unwrap();
+    let routes3 = n.devices[&r3].ip.as_ref().unwrap().show_routes();
+    assert!(routes3.contains("O IA 192.168.4.0/24"), "{routes3}");
+    assert!(routes3.contains("O    192.168.1.0/24"), "{routes3}");
+    let pc4 = n.device_by_name("PC4").unwrap();
+    n.ping(pc4, "192.168.3.11", 2);
+    n.ping(pc4, "203.0.113.254", 2);
+    run(&mut n, 5);
+    let l = logs(&n, "PC4");
+    assert_eq!(l.iter().filter(|s| s.contains("受信 2, 損失 0%")).count(), 2, "{l:#?}");
+
+    // R3 loses the backbone segment: R2 takes over as DR and traffic to
+    // 192.168.3.0/24 goes over the R2-R3 link
+    let l = link_between(&n, "R3", "SW0");
+    n.links.get_mut(&l).unwrap().up = false;
+    run(&mut n, 30);
+    assert_eq!(ospf_iface(&n, "R2", 0).state, IfState::Dr, "{:#?}", logs(&n, "R2"));
+    assert_eq!(ospf_iface(&n, "R1", 0).dr, ip("10.0.0.2"));
+    let rt = n.devices[&r1].ip.as_ref().unwrap();
+    let hit = rt.lookup(ip("192.168.3.11")).unwrap();
+    assert_eq!(hit.next_hop, ip("10.0.0.2"), "{}", rt.show_routes());
+    n.ping(pc4, "192.168.3.11", 2);
+    run(&mut n, 5);
+    let l = logs(&n, "PC4");
+    assert_eq!(l.iter().filter(|s| s.contains("受信 2, 損失 0%")).count(), 3, "{l:#?}");
+}
+
 #[test]
 fn presets_forward_immediately_without_loops() {
     // switch ports facing hosts/routers are edge ports: no STP delay
-    for (name, _) in presets::PRESETS.iter().filter(|(n, _)| *n != "stp") {
+    for (name, _) in presets::PRESETS.iter().filter(|(n, _)| !matches!(*n, "stp" | "pvst")) {
         let mut n = presets::build(name);
         run(&mut n, 1);
         let st = stp_states(&n);
         let waiting: Vec<_> = st.iter().filter(|s| s.2 != netsim_core::stp::PortState::Forwarding).collect();
         assert!(waiting.is_empty(), "{name}: {waiting:#?}");
     }
+}
+
+fn set_rstp(n: &mut Network) {
+    for d in n.devices.values_mut() {
+        if let Some(sw) = &mut d.switch {
+            sw.stp.mode = netsim_core::stp::StpMode::Rstp;
+        }
+    }
+}
+
+#[test]
+fn rstp_converges_with_proposal_agreement_and_fails_over_at_once() {
+    use netsim_core::stp::{PortRole, PortState};
+    let mut n = presets::build("stp");
+    set_rstp(&mut n);
+    // 802.1D would need 2 x Forward Delay (8 s); RSTP converges in ms
+    run(&mut n, 1);
+    let st = stp_states(&n);
+    let disc: Vec<_> = st.iter().filter(|s| s.2 != PortState::Forwarding).collect();
+    assert_eq!(disc.len(), 1, "{st:#?}");
+    assert_eq!(disc[0].2, PortState::Discarding);
+    assert_eq!(disc[0].3, PortRole::Alternate);
+    assert!(has(&n, "SW2", "Proposal を受信") || has(&n, "SW3", "Proposal を受信"), "{:#?}", logs(&n, "SW2"));
+    assert!(has(&n, "SW1", "Agreement を受信"), "{:#?}", logs(&n, "SW1"));
+    let pc1 = n.device_by_name("PC1").unwrap();
+    n.ping(pc1, "192.168.10.12", 2);
+    run(&mut n, 3);
+    assert!(has(&n, "PC1", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC1"));
+
+    // cut the root port of the blocked switch: its alternate port takes over
+    let blocked = disc[0].0.clone();
+    let l = link_between(&n, "SW1", &blocked);
+    n.links.get_mut(&l).unwrap().up = false;
+    let t = n.rt.now + 50 * netsim_core::MS;
+    n.advance_to(t);
+    let st = stp_states(&n);
+    assert!(st.iter().all(|s| s.2 == PortState::Forwarding), "{st:#?}");
+    assert!(has(&n, &blocked, "Alternate が即座に昇格"), "{:#?}", logs(&n, &blocked));
+    n.ping(pc1, "192.168.10.12", 2);
+    run(&mut n, 3);
+    let l = logs(&n, "PC1");
+    assert_eq!(l.iter().filter(|s| s.contains("受信 2, 損失 0%")).count(), 2, "{l:#?}");
+}
+
+#[test]
+fn rstp_falls_back_to_stp_with_legacy_neighbour() {
+    let mut n = presets::build("stp");
+    set_rstp(&mut n);
+    let sw3 = n.device_by_name("SW3").unwrap();
+    n.devices.get_mut(&sw3).unwrap().switch.as_mut().unwrap().stp.mode = netsim_core::stp::StpMode::Stp;
+    run(&mut n, 30);
+    assert!(has(&n, "SW1", "802.1D (旧STP) のBPDUを受信"), "{:#?}", logs(&n, "SW1"));
+    let pc1 = n.device_by_name("PC1").unwrap();
+    n.ping(pc1, "192.168.10.12", 2);
+    run(&mut n, 3);
+    assert!(has(&n, "PC1", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC1"));
+}
+
+#[test]
+fn pvst_blocks_a_different_link_per_vlan() {
+    use netsim_core::stp::PortState;
+    let mut n = presets::build("pvst");
+    run(&mut n, 2);
+    let sw1 = n.device_by_name("SW1").unwrap();
+    let sw2 = n.device_by_name("SW2").unwrap();
+    assert!(n.devices[&sw1].switch.as_ref().unwrap().stp_instance(10).unwrap().is_root());
+    assert!(n.devices[&sw2].switch.as_ref().unwrap().stp_instance(20).unwrap().is_root());
+    let blocked = |vlan| {
+        let st = stp_states_vlan(&n, vlan);
+        let b: Vec<_> = st.iter().filter(|s| s.2 != PortState::Forwarding).map(|s| (s.0.clone(), s.1)).collect();
+        assert_eq!(b.len(), 1, "VLAN {vlan}: {st:#?}");
+        b[0].clone()
+    };
+    let b10 = blocked(10);
+    let b20 = blocked(20);
+    assert_ne!(b10, b20);
+    // VLAN 10: root SW1 → the SW2-SW3 link is blocked
+    assert_ne!(b10.0, "SW1");
+    // VLAN 20: root SW2 → the SW1-SW3 link is blocked
+    assert_ne!(b20.0, "SW2");
+    for (src, dst) in [("PC-A10", "192.168.10.12"), ("PC-B20", "192.168.20.12")] {
+        let id = n.device_by_name(src).unwrap();
+        n.ping(id, dst, 2);
+    }
+    run(&mut n, 3);
+    assert!(has(&n, "PC-A10", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC-A10"));
+    assert!(has(&n, "PC-B20", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC-B20"));
 }

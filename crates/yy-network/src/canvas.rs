@@ -236,17 +236,17 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             let mut col = if up { Color32::from_rgb(40, 180, 80) } else { Color32::from_rgb(220, 60, 60) };
             let mut role = "";
             if let (true, Some(sw)) = (up, dev.switch.as_ref().filter(|s| s.stp.enabled)) {
-                if let Some(sp) = sw.stp_rt.ports.get(port) {
+                if let Some(sp) = sw.stp_instance(app.stp_vlan).and_then(|i| i.ports.get(port)) {
                     col = match sp.state {
                         PortState::Forwarding => Color32::from_rgb(40, 180, 80),
                         PortState::Learning | PortState::Listening => Color32::from_rgb(240, 170, 30),
-                        PortState::Blocking => Color32::from_rgb(230, 110, 20),
+                        PortState::Blocking | PortState::Discarding => Color32::from_rgb(230, 110, 20),
                         PortState::Disabled => Color32::from_rgb(220, 60, 60),
                     };
                     if !sp.edge {
                         role = sp.role.short();
                     }
-                    if sp.state == PortState::Blocking {
+                    if matches!(sp.state, PortState::Blocking | PortState::Discarding) {
                         // a "blocked" bar across the cable
                         let c = pt + out * 16.0;
                         painter.line_segment([c - n, c + n], Stroke::new(3.0, col));
@@ -279,7 +279,8 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             painter.rect_filled(rect, 3.0, col);
             painter.galley(at, gal, Color32::WHITE);
         };
-        if d.switch.as_ref().map(|s| s.is_root_bridge() && s.stp_rt.ports.iter().any(|p| p.up && !p.edge)).unwrap_or(false) {
+        let stp_root = d.switch.as_ref().and_then(|s| s.stp_instance(app.stp_vlan).filter(|i| s.stp.enabled && i.is_root() && i.has_peers()));
+        if stp_root.is_some() {
             badge("ROOT", Color32::from_rgb(150, 110, 70), 0.0);
         }
         if let Some(ip) = d.ip.as_ref().filter(|i| i.ospf.enabled) {

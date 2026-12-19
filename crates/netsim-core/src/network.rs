@@ -601,7 +601,17 @@ impl Network {
     pub fn nslookup(&mut self, dev: DeviceId, name: impl std::fmt::Display) {
         let t = name.to_string();
         self.run_ip(dev, |ip, ctx| {
-            ip.run_target(ctx, &t, AfterResolve::Lookup { notify: None });
+            ip.run_target(ctx, &t, AfterResolve::Lookup { notify: None, qtype: crate::dns::TYPE_A });
+        });
+    }
+
+    /// Look up a record of type `qtype` (e.g. "MX"; an IP address does a
+    /// reverse PTR lookup). The result appears in the log.
+    pub fn nslookup_type(&mut self, dev: DeviceId, name: impl std::fmt::Display, qtype: &str) {
+        let t = name.to_string();
+        let q = crate::dns::type_from_name(qtype).unwrap_or(crate::dns::TYPE_A);
+        self.run_ip(dev, |ip, ctx| {
+            ip.run_target(ctx, &t, AfterResolve::Lookup { notify: None, qtype: q });
         });
     }
 

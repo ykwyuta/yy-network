@@ -1,14 +1,22 @@
-//! OSPFv2 (single area 0) — a compact link-state routing implementation.
+//! OSPFv2 (RFC 2328) — multi-area link-state routing.
 //!
-//! * Hello packets to 224.0.0.5 discover neighbours and check parameters
-//!   (mask, hello/dead interval); the neighbour state machine runs
-//!   Down → Init → 2-Way → ExStart → Exchange → Loading → Full.
-//! * Database exchange is simplified: instead of DBD/LSR the routers send
-//!   their whole LSDB in an LS Update when the adjacency comes up.
-//! * Each router originates a Router-LSA (point-to-point links to its full
-//!   neighbours + stub networks), LSAs are flooded with sequence numbers,
-//!   and Dijkstra's SPF computes the routing table (two-way check).
-//! * Interface carrier loss and the dead interval tear adjacencies down.
+//! * Hello to 224.0.0.5 discovers neighbours and checks parameters (area,
+//!   mask, hello/dead interval). On broadcast networks the routers elect a
+//!   DR and BDR (Wait timer, BackupSeen, priority / router ID); only the DR
+//!   and BDR become adjacent with everybody else. Point-to-point interfaces
+//!   skip the election.
+//! * Full neighbour state machine: Down → Init → 2-Way → ExStart (master /
+//!   slave negotiation) → Exchange (Database Description) → Loading (Link
+//!   State Request) → Full.
+//! * Reliable flooding with LS Update / LS Ack, retransmission lists and the
+//!   AllDRouters (224.0.0.6) / AllSPFRouters rules of broadcast networks.
+//! * LSAs: Router (1), Network (2, by the DR), Summary (3) and ASBR-Summary
+//!   (4) by area border routers, AS-External (5, E1/E2) for redistributed
+//!   static routes and default-information originate. LSAs age, are
+//!   refreshed every 30 minutes and are flushed with MaxAge.
+//! * Per-area SPF (Dijkstra over routers and transit networks), inter-area
+//!   routes through ABRs, external routes through ASBRs; preference
+//!   intra-area > inter-area > E1 > E2.
 //!
 //! Packets are encoded in the real OSPFv2 wire format (with checksums), so
 //! the pcap export opens cleanly in Wireshark.
@@ -20,97 +28,261 @@ use crate::network::Layer;
 use crate::packet::{checksum, EtherPayload, IpPayload, Ipv4Packet};
 use crate::{SimTime, SEC};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
 pub const PROTO_OSPF: u8 = 89;
 pub const ALL_SPF_ROUTERS: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 5);
+pub const ALL_D_ROUTERS: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 6);
 pub const ALL_SPF_MAC: MacAddr = MacAddr([0x01, 0x00, 0x5e, 0x00, 0x00, 0x05]);
+pub const ALL_DR_MAC: MacAddr = MacAddr([0x01, 0x00, 0x5e, 0x00, 0x00, 0x06]);
 const INITIAL_SEQ: u32 = 0x8000_0001;
+pub const MAX_AGE: u16 = 3600;
+const LS_REFRESH: u16 = 1800;
+const MAX_AGE_DIFF: u16 = 900;
+const RXMT: SimTime = 5 * SEC;
+const LS_INFINITY: u32 = 0xff_ffff;
+/// Flooding scope key of AS-external LSAs.
+pub const AS_SCOPE: u32 = u32::MAX;
+const ZERO: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
+
+fn mask_of(prefix: u8) -> Ipv4Addr {
+    Ipv4Addr::from(prefix_mask(prefix))
+}
+fn prefix_of(mask: Ipv4Addr) -> u8 {
+    u32::from(mask).count_ones() as u8
+}
+pub fn area_str(a: u32) -> String {
+    Ipv4Addr::from(a).to_string()
+}
+fn scope_name(s: u32) -> String {
+    if s == AS_SCOPE {
+        "AS全体".into()
+    } else {
+        format!("エリア {}", area_str(s))
+    }
+}
 
 // ---------------------------------------------------------------------------
-// Packets
+// LSAs
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum OspfPacket {
-    Hello(OspfHello),
-    Update(OspfUpdate),
-}
+/// (LS type, Link State ID, Advertising Router)
+pub type LsaKey = (u8, Ipv4Addr, Ipv4Addr);
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OspfHello {
-    pub router_id: Ipv4Addr,
-    pub mask: Ipv4Addr,
-    pub hello: u16,
-    pub dead: u32,
-    pub neighbors: Vec<Ipv4Addr>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OspfUpdate {
-    pub router_id: Ipv4Addr,
-    pub lsas: Vec<RouterLsa>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RouterLsa {
-    pub adv_router: Ipv4Addr,
-    pub seq: u32,
-    pub links: Vec<LsaLink>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkType {
+    P2p,
+    Transit,
+    Stub,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LsaLink {
-    /// Point-to-point connection to a neighbouring router.
-    P2p { neighbor: Ipv4Addr, iface_ip: Ipv4Addr, metric: u16 },
-    /// A network (prefix) attached to the router.
-    Stub { network: Ipv4Addr, mask: Ipv4Addr, metric: u16 },
+pub struct RouterLink {
+    pub kind: LinkType,
+    /// P2p: neighbour router ID; Transit: DR address; Stub: network.
+    pub id: Ipv4Addr,
+    /// P2p / Transit: own interface address; Stub: mask.
+    pub data: Ipv4Addr,
+    pub metric: u16,
 }
 
-impl LsaLink {
+impl RouterLink {
     pub fn describe(&self) -> String {
-        match self {
-            LsaLink::P2p { neighbor, iface_ip, metric } => {
-                format!("ルータ接続: 隣接 {neighbor} (自IF {iface_ip}) コスト {metric}")
-            }
-            LsaLink::Stub { network, mask, metric } => {
-                let p = u32::from(*mask).count_ones();
-                format!("スタブ網: {network}/{p} コスト {metric}")
-            }
+        match self.kind {
+            LinkType::P2p => format!("ポイントツーポイント: 隣接ルータ {} (自IF {}) コスト {}", self.id, self.data, self.metric),
+            LinkType::Transit => format!("トランジット網: DR {} (自IF {}) コスト {}", self.id, self.data, self.metric),
+            LinkType::Stub => format!("スタブ網: {}/{} コスト {}", self.id, prefix_of(self.data), self.metric),
         }
     }
 }
 
-impl RouterLsa {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(24 + 12 * self.links.len());
-        b.extend_from_slice(&1u16.to_be_bytes()); // age
-        b.push(0x02); // options: E
-        b.push(1); // Router-LSA
-        b.extend_from_slice(&self.adv_router.octets()); // link state id
-        b.extend_from_slice(&self.adv_router.octets());
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LsaBody {
+    Router { abr: bool, asbr: bool, links: Vec<RouterLink> },
+    Network { mask: Ipv4Addr, routers: Vec<Ipv4Addr> },
+    Summary { mask: Ipv4Addr, metric: u32 },
+    AsbrSummary { metric: u32 },
+    External { mask: Ipv4Addr, e2: bool, metric: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lsa {
+    pub age: u16,
+    pub id: Ipv4Addr,
+    pub adv: Ipv4Addr,
+    pub seq: u32,
+    pub body: LsaBody,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LsaHeader {
+    pub age: u16,
+    pub ls_type: u8,
+    pub id: Ipv4Addr,
+    pub adv: Ipv4Addr,
+    pub seq: u32,
+    pub checksum: u16,
+    pub length: u16,
+}
+
+pub fn type_name(t: u8) -> &'static str {
+    match t {
+        1 => "Router-LSA",
+        2 => "Network-LSA",
+        3 => "Summary-LSA",
+        4 => "ASBR-Summary-LSA",
+        5 => "AS-External-LSA",
+        _ => "不明なLSA",
+    }
+}
+
+/// Which instance is more recent (RFC 2328 13.1, without the checksum rule).
+fn compare(a_seq: u32, a_age: u16, b_seq: u32, b_age: u16) -> Ordering {
+    let (a, b) = (a_seq as i32, b_seq as i32);
+    if a != b {
+        return a.cmp(&b);
+    }
+    match (a_age >= MAX_AGE, b_age >= MAX_AGE) {
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        _ => {}
+    }
+    if a_age.abs_diff(b_age) > MAX_AGE_DIFF {
+        return b_age.cmp(&a_age);
+    }
+    Ordering::Equal
+}
+
+impl LsaHeader {
+    pub fn key(&self) -> LsaKey {
+        (self.ls_type, self.id, self.adv)
+    }
+    pub fn cmp_with(&self, o: &LsaHeader) -> Ordering {
+        compare(self.seq, self.age, o.seq, o.age)
+    }
+    fn encode(&self, b: &mut Vec<u8>) {
+        b.extend_from_slice(&self.age.to_be_bytes());
+        b.push(0x02);
+        b.push(self.ls_type);
+        b.extend_from_slice(&self.id.octets());
+        b.extend_from_slice(&self.adv.octets());
         b.extend_from_slice(&self.seq.to_be_bytes());
-        b.extend_from_slice(&[0, 0]); // checksum
-        let len = 24 + 12 * self.links.len();
-        b.extend_from_slice(&(len as u16).to_be_bytes());
-        b.extend_from_slice(&[0, 0]);
-        b.extend_from_slice(&(self.links.len() as u16).to_be_bytes());
-        for l in &self.links {
-            let (id, data, t, m) = match l {
-                LsaLink::P2p { neighbor, iface_ip, metric } => (*neighbor, *iface_ip, 1u8, *metric),
-                LsaLink::Stub { network, mask, metric } => (*network, *mask, 3u8, *metric),
-            };
-            b.extend_from_slice(&id.octets());
-            b.extend_from_slice(&data.octets());
-            b.push(t);
-            b.push(0);
-            b.extend_from_slice(&m.to_be_bytes());
+        b.extend_from_slice(&self.checksum.to_be_bytes());
+        b.extend_from_slice(&self.length.to_be_bytes());
+    }
+    pub fn line(&self) -> String {
+        format!("{} ID {} 広告 {} seq 0x{:08x} age {}", type_name(self.ls_type), self.id, self.adv, self.seq, self.age)
+    }
+}
+
+impl Lsa {
+    pub fn ls_type(&self) -> u8 {
+        match self.body {
+            LsaBody::Router { .. } => 1,
+            LsaBody::Network { .. } => 2,
+            LsaBody::Summary { .. } => 3,
+            LsaBody::AsbrSummary { .. } => 4,
+            LsaBody::External { .. } => 5,
         }
+    }
+    pub fn key(&self) -> LsaKey {
+        (self.ls_type(), self.id, self.adv)
+    }
+    pub fn header(&self) -> LsaHeader {
+        let b = self.encode();
+        LsaHeader {
+            age: self.age,
+            ls_type: self.ls_type(),
+            id: self.id,
+            adv: self.adv,
+            seq: self.seq,
+            checksum: u16::from_be_bytes([b[16], b[17]]),
+            length: b.len() as u16,
+        }
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut body = Vec::new();
+        match &self.body {
+            LsaBody::Router { abr, asbr, links } => {
+                body.push(u8::from(*abr) | (u8::from(*asbr) << 1));
+                body.push(0);
+                body.extend_from_slice(&(links.len() as u16).to_be_bytes());
+                for l in links {
+                    body.extend_from_slice(&l.id.octets());
+                    body.extend_from_slice(&l.data.octets());
+                    body.push(match l.kind {
+                        LinkType::P2p => 1,
+                        LinkType::Transit => 2,
+                        LinkType::Stub => 3,
+                    });
+                    body.push(0);
+                    body.extend_from_slice(&l.metric.to_be_bytes());
+                }
+            }
+            LsaBody::Network { mask, routers } => {
+                body.extend_from_slice(&mask.octets());
+                for r in routers {
+                    body.extend_from_slice(&r.octets());
+                }
+            }
+            LsaBody::Summary { mask, metric } => {
+                body.extend_from_slice(&mask.octets());
+                body.extend_from_slice(&(*metric).min(LS_INFINITY).to_be_bytes());
+            }
+            LsaBody::AsbrSummary { metric } => {
+                body.extend_from_slice(&[0; 4]);
+                body.extend_from_slice(&(*metric).min(LS_INFINITY).to_be_bytes());
+            }
+            LsaBody::External { mask, e2, metric } => {
+                body.extend_from_slice(&mask.octets());
+                let m = (*metric).min(LS_INFINITY).to_be_bytes();
+                body.push(if *e2 { 0x80 } else { 0 });
+                body.extend_from_slice(&m[1..]);
+                body.extend_from_slice(&[0; 8]); // forwarding address, route tag
+            }
+        }
+        let len = 20 + body.len();
+        let mut b = Vec::with_capacity(len);
+        LsaHeader { age: self.age, ls_type: self.ls_type(), id: self.id, adv: self.adv, seq: self.seq, checksum: 0, length: len as u16 }
+            .encode(&mut b);
+        b.extend_from_slice(&body);
         fletcher_lsa(&mut b);
         b
+    }
+    pub fn title(&self) -> String {
+        format!("{} ID {} 広告ルータ {} seq 0x{:08x} age {}", type_name(self.ls_type()), self.id, self.adv, self.seq, self.age)
+    }
+    pub fn details(&self) -> Vec<String> {
+        match &self.body {
+            LsaBody::Router { abr, asbr, links } => {
+                let mut v = Vec::new();
+                if *abr || *asbr {
+                    let mut f = Vec::new();
+                    if *abr {
+                        f.push("ABR (エリア境界ルータ)");
+                    }
+                    if *asbr {
+                        f.push("ASBR (AS境界ルータ)");
+                    }
+                    v.push(f.join(" / "));
+                }
+                v.extend(links.iter().map(|l| l.describe()));
+                v
+            }
+            LsaBody::Network { mask, routers } => {
+                let p = prefix_of(*mask);
+                let r: Vec<String> = routers.iter().map(|r| r.to_string()).collect();
+                vec![format!("ネットワーク {}/{p} 接続ルータ [{}]", Ipv4Cidr::new(self.id, p).network(), r.join(", "))]
+            }
+            LsaBody::Summary { mask, metric } => vec![format!("エリア間経路 {}/{} コスト {metric}", self.id, prefix_of(*mask))],
+            LsaBody::AsbrSummary { metric } => vec![format!("ASBR {} までのコスト {metric}", self.id)],
+            LsaBody::External { mask, e2, metric } => {
+                vec![format!("外部経路 {}/{} {} メトリック {metric}", self.id, prefix_of(*mask), if *e2 { "E2" } else { "E1" })]
+            }
+        }
     }
 }
 
@@ -138,31 +310,104 @@ fn fletcher_lsa(lsa: &mut [u8]) {
     data[15] = y as u8;
 }
 
+// ---------------------------------------------------------------------------
+// Packets
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OspfPacket {
+    pub router_id: Ipv4Addr,
+    pub area: u32,
+    pub body: OspfBody,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum OspfBody {
+    Hello(OspfHello),
+    Dbd(OspfDbd),
+    Lsr(Vec<LsaKey>),
+    Lsu(Vec<Lsa>),
+    Ack(Vec<LsaHeader>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OspfHello {
+    pub mask: Ipv4Addr,
+    pub hello: u16,
+    pub priority: u8,
+    pub dead: u32,
+    pub dr: Ipv4Addr,
+    pub bdr: Ipv4Addr,
+    pub neighbors: Vec<Ipv4Addr>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OspfDbd {
+    pub init: bool,
+    pub more: bool,
+    pub master: bool,
+    pub seq: u32,
+    pub headers: Vec<LsaHeader>,
+}
+
+impl OspfDbd {
+    fn flags(&self) -> String {
+        let mut f = Vec::new();
+        if self.init {
+            f.push("I");
+        }
+        if self.more {
+            f.push("M");
+        }
+        if self.master {
+            f.push("MS");
+        }
+        f.join("|")
+    }
+}
+
 impl OspfPacket {
-    pub fn router_id(&self) -> Ipv4Addr {
-        match self {
-            OspfPacket::Hello(h) => h.router_id,
-            OspfPacket::Update(u) => u.router_id,
+    pub fn is_hello(&self) -> bool {
+        matches!(self.body, OspfBody::Hello(_))
+    }
+    pub fn type_code(&self) -> u8 {
+        match self.body {
+            OspfBody::Hello(_) => 1,
+            OspfBody::Dbd(_) => 2,
+            OspfBody::Lsr(_) => 3,
+            OspfBody::Lsu(_) => 4,
+            OspfBody::Ack(_) => 5,
         }
     }
 
     pub fn summary(&self) -> String {
-        match self {
-            OspfPacket::Hello(h) => format!("OSPF Hello RID={} 隣接={}", h.router_id, h.neighbors.len()),
-            OspfPacket::Update(u) => {
-                let l: Vec<String> = u.lsas.iter().map(|l| format!("{}#{:x}", l.adv_router, l.seq)).collect();
-                format!("OSPF LS Update RID={} LSA=[{}]", u.router_id, l.join(" "))
+        let rid = self.router_id;
+        match &self.body {
+            OspfBody::Hello(h) => {
+                let dr = if h.dr == ZERO { String::new() } else { format!(" DR={}", h.dr) };
+                format!("OSPF Hello RID={rid} 隣接={}{dr}", h.neighbors.len())
             }
+            OspfBody::Dbd(d) => format!("OSPF DBD RID={rid} [{}] seq={} LSA={}", d.flags(), d.seq, d.headers.len()),
+            OspfBody::Lsr(r) => format!("OSPF LS Request RID={rid} 要求 {}", r.len()),
+            OspfBody::Lsu(u) => {
+                let l: Vec<String> = u.iter().map(|l| format!("T{}:{}#{:x}", l.ls_type(), l.id, l.seq)).collect();
+                format!("OSPF LS Update RID={rid} [{}]", l.join(" "))
+            }
+            OspfBody::Ack(a) => format!("OSPF LS Ack RID={rid} 確認 {}", a.len()),
         }
     }
 
     pub fn describe(&self) -> Vec<String> {
-        let mut v = vec![format!("ルータID: {}", self.router_id()), "エリア: 0.0.0.0 (バックボーン)".into()];
-        match self {
-            OspfPacket::Hello(h) => {
+        let mut v = vec![
+            format!("ルータID: {}", self.router_id),
+            format!("エリア: {}{}", area_str(self.area), if self.area == 0 { " (バックボーン)" } else { "" }),
+        ];
+        match &self.body {
+            OspfBody::Hello(h) => {
                 v.push("タイプ: 1 (Hello)".into());
                 v.push(format!("ネットワークマスク: {}", h.mask));
-                v.push(format!("Hello間隔: {} 秒 / Dead間隔: {} 秒", h.hello, h.dead));
+                v.push(format!("Hello間隔: {} 秒 / Dead間隔: {} 秒 / 優先度: {}", h.hello, h.dead, h.priority));
+                v.push(format!("DR: {} / BDR: {}", h.dr, h.bdr));
                 if h.neighbors.is_empty() {
                     v.push("認識済み隣接ルータ: なし".into());
                 }
@@ -170,13 +415,39 @@ impl OspfPacket {
                     v.push(format!("認識済み隣接ルータ: {n}"));
                 }
             }
-            OspfPacket::Update(u) => {
-                v.push(format!("タイプ: 4 (LS Update) LSA数 {}", u.lsas.len()));
-                for l in &u.lsas {
-                    v.push(format!("Router-LSA 広告ルータ {} seq 0x{:08x}", l.adv_router, l.seq));
-                    for k in &l.links {
-                        v.push(format!("   {}", k.describe()));
+            OspfBody::Dbd(d) => {
+                v.push("タイプ: 2 (Database Description)".into());
+                v.push(format!(
+                    "フラグ: {} ({}{}{}) / DDシーケンス番号: {}",
+                    if d.flags().is_empty() { "なし".into() } else { d.flags() },
+                    if d.init { "初期 " } else { "" },
+                    if d.more { "続きあり " } else { "最後 " },
+                    if d.master { "マスタ" } else { "スレーブ" },
+                    d.seq
+                ));
+                for h in &d.headers {
+                    v.push(format!("LSAヘッダ: {}", h.line()));
+                }
+            }
+            OspfBody::Lsr(r) => {
+                v.push("タイプ: 3 (Link State Request)".into());
+                for (t, id, adv) in r {
+                    v.push(format!("要求: {} ID {id} 広告 {adv}", type_name(*t)));
+                }
+            }
+            OspfBody::Lsu(u) => {
+                v.push(format!("タイプ: 4 (LS Update) LSA数 {}", u.len()));
+                for l in u {
+                    v.push(l.title());
+                    for d in l.details() {
+                        v.push(format!("   {d}"));
                     }
+                }
+            }
+            OspfBody::Ack(a) => {
+                v.push("タイプ: 5 (LS Acknowledgment)".into());
+                for h in a {
+                    v.push(format!("確認: {}", h.line()));
                 }
             }
         }
@@ -184,45 +455,64 @@ impl OspfPacket {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let (t, body) = match self {
-            OspfPacket::Hello(h) => {
-                let mut b = Vec::new();
+        let mut b = Vec::new();
+        match &self.body {
+            OspfBody::Hello(h) => {
                 b.extend_from_slice(&h.mask.octets());
                 b.extend_from_slice(&h.hello.to_be_bytes());
                 b.push(0x02);
-                b.push(1); // priority
+                b.push(h.priority);
                 b.extend_from_slice(&h.dead.to_be_bytes());
-                b.extend_from_slice(&[0; 8]); // DR, BDR
+                b.extend_from_slice(&h.dr.octets());
+                b.extend_from_slice(&h.bdr.octets());
                 for n in &h.neighbors {
                     b.extend_from_slice(&n.octets());
                 }
-                (1u8, b)
             }
-            OspfPacket::Update(u) => {
-                let mut b = Vec::new();
-                b.extend_from_slice(&(u.lsas.len() as u32).to_be_bytes());
-                for l in &u.lsas {
+            OspfBody::Dbd(d) => {
+                b.extend_from_slice(&1500u16.to_be_bytes());
+                b.push(0x02);
+                b.push((u8::from(d.init) << 2) | (u8::from(d.more) << 1) | u8::from(d.master));
+                b.extend_from_slice(&d.seq.to_be_bytes());
+                for h in &d.headers {
+                    h.encode(&mut b);
+                }
+            }
+            OspfBody::Lsr(r) => {
+                for (t, id, adv) in r {
+                    b.extend_from_slice(&(*t as u32).to_be_bytes());
+                    b.extend_from_slice(&id.octets());
+                    b.extend_from_slice(&adv.octets());
+                }
+            }
+            OspfBody::Lsu(u) => {
+                b.extend_from_slice(&(u.len() as u32).to_be_bytes());
+                for l in u {
                     b.extend_from_slice(&l.encode());
                 }
-                (4u8, b)
             }
-        };
-        let len = 24 + body.len();
+            OspfBody::Ack(a) => {
+                for h in a {
+                    h.encode(&mut b);
+                }
+            }
+        }
+        let len = 24 + b.len();
         let mut h = Vec::with_capacity(len);
         h.push(2);
-        h.push(t);
+        h.push(self.type_code());
         h.extend_from_slice(&(len as u16).to_be_bytes());
-        h.extend_from_slice(&self.router_id().octets());
-        h.extend_from_slice(&[0; 4]); // area
+        h.extend_from_slice(&self.router_id.octets());
+        h.extend_from_slice(&self.area.to_be_bytes());
         h.extend_from_slice(&[0, 0]); // checksum
         h.extend_from_slice(&[0, 0]); // autype
         // checksum over the packet excluding the 8-byte authentication field
         let mut ck = h.clone();
-        ck.extend_from_slice(&body);
+        ck.extend_from_slice(&b);
         let c = checksum(&ck, 0);
         h[12..14].copy_from_slice(&c.to_be_bytes());
         h.extend_from_slice(&[0; 8]);
-        h.extend_from_slice(&body);
+        h.extend_from_slice(&b);
         h
     }
 }
@@ -232,18 +522,21 @@ impl OspfPacket {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OspfConfig {
     pub enabled: bool,
     pub router_id: Option<Ipv4Addr>,
     pub hello: u16,
     pub dead: u16,
-    /// Advertise a default route (default-information originate).
+    /// Advertise a default route as an E2 external (default-information originate).
     pub default_originate: bool,
+    /// Redistribute static routes as E2 externals (metric 20).
+    pub redistribute_static: bool,
 }
 
 impl Default for OspfConfig {
     fn default() -> Self {
-        OspfConfig { enabled: false, router_id: None, hello: 10, dead: 40, default_originate: false }
+        OspfConfig { enabled: false, router_id: None, hello: 10, dead: 40, default_originate: false, redistribute_static: false }
     }
 }
 
@@ -272,12 +565,108 @@ impl NbrState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum IfState {
+    #[default]
+    Down,
+    Waiting,
+    P2p,
+    DrOther,
+    Backup,
+    Dr,
+}
+
+impl IfState {
+    pub fn name(&self) -> &'static str {
+        match self {
+            IfState::Down => "DOWN",
+            IfState::Waiting => "WAITING",
+            IfState::P2p => "P2P",
+            IfState::DrOther => "DROTHER",
+            IfState::Backup => "BDR",
+            IfState::Dr => "DR",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OspfIface {
+    pub state: IfState,
+    pub area: u32,
+    pub addr: Option<Ipv4Cidr>,
+    pub p2p: bool,
+    pub priority: u8,
+    pub cost: u16,
+    /// Interface addresses of the DR / BDR (0.0.0.0 = none).
+    pub dr: Ipv4Addr,
+    pub bdr: Ipv4Addr,
+    wait_until: SimTime,
+}
+
+impl Default for OspfIface {
+    fn default() -> Self {
+        OspfIface { state: IfState::Down, area: 0, addr: None, p2p: false, priority: 1, cost: 10, dr: ZERO, bdr: ZERO, wait_until: 0 }
+    }
+}
+
+impl OspfIface {
+    fn up(&self) -> bool {
+        self.state != IfState::Down
+    }
+    fn my_ip(&self) -> Ipv4Addr {
+        self.addr.map(|a| a.addr).unwrap_or(ZERO)
+    }
+    fn is_dr_or_bdr(&self) -> bool {
+        matches!(self.state, IfState::Dr | IfState::Backup)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Neighbor {
+    pub rid: Ipv4Addr,
     pub ip: Ipv4Addr,
     pub state: NbrState,
     pub last_hello: SimTime,
-    got_db: bool,
+    pub priority: u8,
+    /// DR / BDR the neighbour declares in its Hello.
+    pub dr: Ipv4Addr,
+    pub bdr: Ipv4Addr,
+    /// This router is the master of the database exchange.
+    pub master: bool,
+    dd_seq: u32,
+    last_dbd: Option<OspfDbd>,
+    last_dbd_at: SimTime,
+    pub requests: BTreeMap<LsaKey, LsaHeader>,
+    lsr_at: SimTime,
+    /// LSAs flooded to this neighbour and not acknowledged yet (sent at).
+    pub retrans: BTreeMap<LsaKey, SimTime>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RouteKind {
+    Intra,
+    Inter,
+    E1,
+    E2,
+}
+
+impl RouteKind {
+    pub fn code(&self) -> &'static str {
+        match self {
+            RouteKind::Intra => "O",
+            RouteKind::Inter => "O IA",
+            RouteKind::E1 => "O E1",
+            RouteKind::E2 => "O E2",
+        }
+    }
+    pub fn note(&self) -> &'static str {
+        match self {
+            RouteKind::Intra => "",
+            RouteKind::Inter => ", エリア間",
+            RouteKind::E1 => ", 外部タイプ1",
+            RouteKind::E2 => ", 外部タイプ2",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -285,25 +674,73 @@ pub struct OspfRoute {
     pub dest: Ipv4Cidr,
     pub next_hop: Ipv4Addr,
     pub cost: u32,
+    /// Router that advertised the destination (or the ABR / ASBR).
     pub via_router: Ipv4Addr,
+    pub kind: RouteKind,
+    pub area: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct LsaEntry {
+    pub lsa: Lsa,
+    installed: SimTime,
+}
+
+impl LsaEntry {
+    pub fn age(&self, now: SimTime) -> u16 {
+        let add = (now.saturating_sub(self.installed) / SEC).min(MAX_AGE as SimTime) as u16;
+        self.lsa.age.saturating_add(add).min(MAX_AGE)
+    }
+    fn header(&self, now: SimTime) -> LsaHeader {
+        let mut h = self.lsa.header();
+        h.age = self.age(now);
+        h
+    }
+    /// Copy for transmission (age + InfTransDelay).
+    fn to_send(&self, now: SimTime) -> Lsa {
+        let mut l = self.lsa.clone();
+        l.age = (self.age(now) + 1).min(MAX_AGE);
+        l
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct OspfRuntime {
     /// (interface index, neighbour router id)
     pub neighbors: BTreeMap<(usize, Ipv4Addr), Neighbor>,
-    pub lsdb: BTreeMap<Ipv4Addr, (RouterLsa, SimTime)>,
+    /// (flooding scope = area or AS_SCOPE, key) → LSA
+    pub lsdb: BTreeMap<(u32, LsaKey), LsaEntry>,
+    pub ifaces: Vec<OspfIface>,
     pub routes: Vec<OspfRoute>,
     pub router_id: Option<Ipv4Addr>,
-    my_seq: u32,
+    last_seq: HashMap<LsaKey, u32>,
     next_hello: SimTime,
-    iface_up: Vec<bool>,
+    next_age: SimTime,
+    originate_pending: bool,
+    spf_pending: bool,
     active: bool,
 }
 
-fn mask_of(prefix: u8) -> Ipv4Addr {
-    Ipv4Addr::from(prefix_mask(prefix))
+impl OspfRuntime {
+    pub fn is_abr(&self) -> bool {
+        self.areas().len() >= 2
+    }
+    pub fn areas(&self) -> BTreeSet<u32> {
+        self.ifaces.iter().filter(|f| f.up()).map(|f| f.area).collect()
+    }
 }
+
+fn scope_of(area: u32, ls_type: u8) -> u32 {
+    if ls_type == 5 {
+        AS_SCOPE
+    } else {
+        area
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protocol machinery
+// ---------------------------------------------------------------------------
 
 impl IpNode {
     fn ospf_rid(&self) -> Option<Ipv4Addr> {
@@ -329,34 +766,30 @@ impl IpNode {
         }
         let Some(rid) = self.ospf_rid() else { return };
         let now = ctx.now;
-        let mut changed = false;
         if !self.rt.ospf.active || self.rt.ospf.router_id != Some(rid) {
-            self.rt.ospf = OspfRuntime { active: true, router_id: Some(rid), ..Default::default() };
-            ctx.log(Layer::L3, format!("OSPF: プロセス開始 ルータID {rid} (エリア 0)"));
-            changed = true;
+            self.rt.ospf = OspfRuntime { active: true, router_id: Some(rid), next_age: now + SEC, ..Default::default() };
+            ctx.log(Layer::L3, format!("OSPF: プロセス開始 ルータID {rid}"));
         }
         let n = self.ifaces.len();
-        self.rt.ospf.iface_up.resize(n, false);
-        let mut hello_now = Vec::new();
+        self.rt.ospf.ifaces.resize(n, OspfIface::default());
         for i in 0..n {
             let up = self.ospf_iface_up(ctx, i);
-            let was = self.rt.ospf.iface_up[i];
-            if was && !up {
-                let gone: Vec<_> = self.rt.ospf.neighbors.keys().filter(|(f, _)| *f == i).copied().collect();
-                for k in gone {
-                    self.rt.ospf.neighbors.remove(&k);
-                    ctx.log(
-                        Layer::L3,
-                        format!("OSPF: {} がダウン → 隣接 {} を削除 (FULL → DOWN)", self.ifaces[i].name, k.1),
-                    );
-                }
-                changed = true;
+            let f = &self.ifaces[i];
+            let o = &self.rt.ospf.ifaces[i];
+            let was_up = o.up();
+            let changed = was_up
+                && (o.area != f.ospf_area || o.p2p != f.ospf_p2p || o.priority != f.ospf_priority || o.addr != f.addr);
+            let cost_changed = o.cost != f.ospf_cost;
+            if was_up && (!up || changed) {
+                self.ospf_iface_down(ctx, i, if up { "設定変更" } else { "ダウン" });
             }
-            if up && !was {
-                hello_now.push(i);
-                changed = true;
+            if up && cost_changed && self.rt.ospf.ifaces[i].up() {
+                self.rt.ospf.ifaces[i].cost = self.ifaces[i].ospf_cost;
+                self.rt.ospf.originate_pending = true;
             }
-            self.rt.ospf.iface_up[i] = up;
+            if up && !self.rt.ospf.ifaces[i].up() {
+                self.ospf_iface_start(ctx, i, rid);
+            }
         }
         // dead interval
         let dead = self.ospf.dead as SimTime * SEC;
@@ -369,33 +802,120 @@ impl IpNode {
             .map(|(k, _)| *k)
             .collect();
         for k in expired {
-            self.rt.ospf.neighbors.remove(&k);
             ctx.log(Layer::L3, format!("OSPF: 隣接 {} から Dead間隔({}秒) Helloが届かない → DOWN", k.1, self.ospf.dead));
-            changed = true;
+            self.ospf_kill_nbr(ctx, k);
+        }
+        // Wait timer
+        for i in 0..n {
+            let f = &self.rt.ospf.ifaces[i];
+            if f.state == IfState::Waiting && now >= f.wait_until {
+                ctx.log(
+                    Layer::L3,
+                    format!("OSPF: {} の Wait タイマ満了 ({}秒) → DR/BDR 選出", self.ifaces[i].name, self.ospf.dead),
+                );
+                self.ospf_elect(ctx, i);
+            }
         }
         if now >= self.rt.ospf.next_hello {
             self.rt.ospf.next_hello = now + self.ospf.hello.max(1) as SimTime * SEC;
-            hello_now = (0..n).filter(|i| self.rt.ospf.iface_up[*i]).collect();
+            for i in 0..n {
+                if self.rt.ospf.ifaces[i].up() {
+                    self.ospf_send_hello(ctx, i);
+                }
+            }
         }
-        for i in hello_now {
-            self.ospf_send_hello(ctx, i, rid);
+        self.ospf_retransmit(ctx);
+        if now >= self.rt.ospf.next_age {
+            self.rt.ospf.next_age = now + SEC;
+            self.ospf_age(ctx);
         }
-        if changed {
+        if self.rt.ospf.originate_pending {
+            self.rt.ospf.originate_pending = false;
             self.ospf_originate(ctx);
+        }
+        if self.rt.ospf.spf_pending {
+            self.rt.ospf.spf_pending = false;
+            self.ospf_spf(ctx);
+            self.ospf_originate_summaries(ctx);
         }
     }
 
-    fn ospf_send(&mut self, ctx: &mut Ctx, i: usize, pkt: OspfPacket) {
+    fn ospf_iface_start(&mut self, ctx: &mut Ctx, i: usize, _rid: Ipv4Addr) {
+        let f = &self.ifaces[i];
+        let mut o = OspfIface {
+            state: IfState::Waiting,
+            area: f.ospf_area,
+            addr: f.addr,
+            p2p: f.ospf_p2p,
+            priority: f.ospf_priority,
+            cost: f.ospf_cost,
+            dr: ZERO,
+            bdr: ZERO,
+            wait_until: ctx.now + self.ospf.dead as SimTime * SEC,
+        };
+        let what = if o.p2p {
+            o.state = IfState::P2p;
+            "ポイントツーポイント (DR選出なし)".to_string()
+        } else if o.priority == 0 {
+            o.state = IfState::DrOther;
+            "ブロードキャスト 優先度0 → DROTHER (DR/BDRにならない)".to_string()
+        } else {
+            format!("ブロードキャスト → WAITING ({}秒待ってDR/BDRを選出)", self.ospf.dead)
+        };
+        ctx.log(
+            Layer::L3,
+            format!("OSPF: {} をエリア {} で開始 コスト {} / {what}", f.name, area_str(o.area), o.cost),
+        );
+        self.rt.ospf.ifaces[i] = o;
+        self.rt.ospf.originate_pending = true;
+        self.ospf_send_hello(ctx, i);
+    }
+
+    fn ospf_iface_down(&mut self, ctx: &mut Ctx, i: usize, why: &str) {
+        let gone: Vec<_> = self.rt.ospf.neighbors.keys().filter(|(f, _)| *f == i).copied().collect();
+        ctx.log(Layer::L3, format!("OSPF: {} が{why} → 隣接 {} 件を削除", self.ifaces[i].name, gone.len()));
+        for k in gone {
+            self.rt.ospf.neighbors.remove(&k);
+        }
+        self.rt.ospf.ifaces[i] = OspfIface::default();
+        self.rt.ospf.originate_pending = true;
+        self.rt.ospf.spf_pending = true;
+    }
+
+    fn ospf_kill_nbr(&mut self, ctx: &mut Ctx, k: (usize, Ipv4Addr)) {
+        let Some(nb) = self.rt.ospf.neighbors.remove(&k) else { return };
+        if nb.state == NbrState::Full {
+            self.rt.ospf.originate_pending = true;
+        }
+        if !self.rt.ospf.ifaces[k.0].p2p && self.rt.ospf.ifaces[k.0].state != IfState::Waiting {
+            self.ospf_elect(ctx, k.0);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // sending
+    // ------------------------------------------------------------------
+
+    fn ospf_send(&mut self, ctx: &mut Ctx, i: usize, dst: Ipv4Addr, body: OspfBody) {
         let Some(a) = self.ifaces[i].addr else { return };
-        let mut p = Ipv4Packet::new(a.addr, ALL_SPF_ROUTERS, IpPayload::Ospf(pkt));
+        let Some(rid) = self.rt.ospf.router_id else { return };
+        let pkt = OspfPacket { router_id: rid, area: self.rt.ospf.ifaces[i].area, body };
+        let mut p = Ipv4Packet::new(a.addr, dst, IpPayload::Ospf(pkt));
         p.ttl = 1;
         p.dscp = 48; // CS6, network control
         p.id = self.next_ip_id();
-        self.emit(ctx, i, ALL_SPF_MAC, EtherPayload::Ipv4(p));
+        if dst == ALL_SPF_ROUTERS {
+            self.emit(ctx, i, ALL_SPF_MAC, EtherPayload::Ipv4(p));
+        } else if dst == ALL_D_ROUTERS {
+            self.emit(ctx, i, ALL_DR_MAC, EtherPayload::Ipv4(p));
+        } else {
+            self.output(ctx, i, dst, p, false);
+        }
     }
 
-    fn ospf_send_hello(&mut self, ctx: &mut Ctx, i: usize, rid: Ipv4Addr) {
+    fn ospf_send_hello(&mut self, ctx: &mut Ctx, i: usize) {
         let Some(a) = self.ifaces[i].addr else { return };
+        let o = &self.rt.ospf.ifaces[i];
         let neighbors = self
             .rt
             .ospf
@@ -404,278 +924,1259 @@ impl IpNode {
             .filter(|((f, _), nb)| *f == i && nb.state >= NbrState::Init)
             .map(|((_, r), _)| *r)
             .collect();
-        let h = OspfHello { router_id: rid, mask: mask_of(a.prefix), hello: self.ospf.hello, dead: self.ospf.dead as u32, neighbors };
-        self.ospf_send(ctx, i, OspfPacket::Hello(h));
+        let h = OspfHello {
+            mask: mask_of(a.prefix),
+            hello: self.ospf.hello,
+            priority: o.priority,
+            dead: self.ospf.dead as u32,
+            dr: o.dr,
+            bdr: o.bdr,
+            neighbors,
+        };
+        self.ospf_send(ctx, i, ALL_SPF_ROUTERS, OspfBody::Hello(h));
     }
 
-    pub(crate) fn ospf_input(&mut self, ctx: &mut Ctx, ifx: usize, src: Ipv4Addr, pkt: OspfPacket) {
+    fn ospf_send_dbd(&mut self, ctx: &mut Ctx, k: (usize, Ipv4Addr), d: OspfDbd) {
+        let Some(nb) = self.rt.ospf.neighbors.get_mut(&k) else { return };
+        nb.last_dbd = Some(d.clone());
+        nb.last_dbd_at = ctx.now;
+        let ip = nb.ip;
+        self.ospf_send(ctx, k.0, ip, OspfBody::Dbd(d));
+    }
+
+    fn ospf_send_lsr(&mut self, ctx: &mut Ctx, k: (usize, Ipv4Addr)) {
+        let Some(nb) = self.rt.ospf.neighbors.get_mut(&k) else { return };
+        nb.lsr_at = ctx.now;
+        let keys: Vec<LsaKey> = nb.requests.keys().copied().collect();
+        let ip = nb.ip;
+        self.ospf_send(ctx, k.0, ip, OspfBody::Lsr(keys));
+    }
+
+    /// Destination for flooding on an interface.
+    fn ospf_flood_dst(&self, i: usize) -> Ipv4Addr {
+        let o = &self.rt.ospf.ifaces[i];
+        if o.p2p || o.is_dr_or_bdr() {
+            ALL_SPF_ROUTERS
+        } else {
+            ALL_D_ROUTERS
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // receiving
+    // ------------------------------------------------------------------
+
+    pub(crate) fn ospf_input(&mut self, ctx: &mut Ctx, ifx: usize, src: Ipv4Addr, dst: Ipv4Addr, pkt: OspfPacket) {
         if !self.ospf.enabled || !self.ifaces[ifx].ospf {
             ctx.log(Layer::L3, format!("OSPFパケット受信: {} ではOSPFが無効 → 無視", self.ifaces[ifx].name));
             return;
         }
         let Some(rid) = self.rt.ospf.router_id else { return };
-        let Some(my) = self.ifaces[ifx].addr else { return };
-        let now = ctx.now;
-        match pkt {
-            OspfPacket::Hello(h) => {
-                if h.router_id == rid {
+        let Some(o) = self.rt.ospf.ifaces.get(ifx).cloned() else { return };
+        if !o.up() || pkt.router_id == rid {
+            return;
+        }
+        if pkt.area != o.area {
+            ctx.log(
+                Layer::L3,
+                format!(
+                    "OSPF: {} からのパケットのエリア {} が {} のエリア {} と一致しない → 破棄",
+                    pkt.router_id,
+                    area_str(pkt.area),
+                    self.ifaces[ifx].name,
+                    area_str(o.area)
+                ),
+            );
+            return;
+        }
+        if dst == ALL_D_ROUTERS && !o.is_dr_or_bdr() {
+            return; // AllDRouters is only for the DR and BDR
+        }
+        let key = (ifx, pkt.router_id);
+        match pkt.body {
+            OspfBody::Hello(h) => self.ospf_hello_input(ctx, ifx, src, pkt.router_id, h),
+            body => {
+                let Some(state) = self.rt.ospf.neighbors.get(&key).map(|n| n.state) else {
+                    ctx.log(Layer::L3, format!("OSPF: 未知のルータ {} からのパケット → 無視", pkt.router_id));
                     return;
-                }
-                if h.mask != mask_of(my.prefix) || h.hello != self.ospf.hello || h.dead != self.ospf.dead as u32 {
-                    ctx.log(
-                        Layer::L3,
-                        format!(
-                            "OSPF: {} からのHelloのパラメータ不一致 (マスク {} / Hello {} / Dead {}、自分は {} / {} / {}) → 隣接を形成しない",
-                            h.router_id, h.mask, h.hello, h.dead, mask_of(my.prefix), self.ospf.hello, self.ospf.dead
-                        ),
-                    );
-                    return;
-                }
-                if !my.contains(src) {
-                    ctx.log(Layer::L3, format!("OSPF: Hello送信元 {src} が {} のサブネット外 → 無視", my.net()));
-                    return;
-                }
-                let key = (ifx, h.router_id);
-                let ifname = self.ifaces[ifx].name.clone();
-                let mut new = false;
-                let nb = self.rt.ospf.neighbors.entry(key).or_insert_with(|| {
-                    new = true;
-                    Neighbor { ip: src, state: NbrState::Init, last_hello: now, got_db: false }
-                });
-                nb.last_hello = now;
-                nb.ip = src;
-                if new {
-                    ctx.log(Layer::L3, format!("OSPF: {ifname} で新しい隣接ルータ {} ({src}) を検出 DOWN → INIT", h.router_id));
-                }
-                let sees_me = h.neighbors.contains(&rid);
-                let state = nb.state;
-                if sees_me && state == NbrState::Init {
-                    nb.state = NbrState::Loading;
-                    let got_db = nb.got_db;
-                    ctx.log(
-                        Layer::L3,
-                        format!("OSPF: {} のHelloに自分のルータIDがある → INIT → 2WAY → EXSTART → EXCHANGE (LSDBを送信) → LOADING", h.router_id),
-                    );
-                    let lsas: Vec<RouterLsa> = self.rt.ospf.lsdb.values().map(|(l, _)| l.clone()).collect();
-                    self.ospf_send(ctx, ifx, OspfPacket::Update(OspfUpdate { router_id: rid, lsas }));
-                    if got_db {
-                        self.ospf_full(ctx, key);
-                    }
-                } else if !sees_me && state >= NbrState::TwoWay {
-                    nb.state = NbrState::Init;
-                    nb.got_db = false;
-                    ctx.log(Layer::L3, format!("OSPF: {} のHelloに自分が含まれない (1-Way) → INIT", h.router_id));
-                    self.ospf_originate(ctx);
-                }
-                if new {
-                    // triggered hello so the neighbour sees us without waiting
-                    self.ospf_send_hello(ctx, ifx, rid);
-                }
-            }
-            OspfPacket::Update(u) => {
-                let key = (ifx, u.router_id);
-                if !self.rt.ospf.neighbors.contains_key(&key) {
-                    ctx.log(Layer::L3, format!("OSPF: 未知のルータ {} からのLS Update → 無視", u.router_id));
-                    return;
-                }
-                let mut installed = Vec::new();
-                for lsa in u.lsas {
-                    if lsa.adv_router == rid {
-                        if lsa.seq >= self.rt.ospf.my_seq {
-                            // our own old LSA from a previous life: jump ahead
-                            self.rt.ospf.my_seq = lsa.seq;
-                            self.rt.ospf.lsdb.remove(&rid);
-                            self.ospf_originate(ctx);
+                };
+                match body {
+                    OspfBody::Dbd(d) => self.ospf_dbd_input(ctx, key, d),
+                    OspfBody::Lsr(r) if state >= NbrState::Exchange => self.ospf_lsr_input(ctx, key, r),
+                    OspfBody::Lsu(u) if state >= NbrState::Exchange => self.ospf_lsu_input(ctx, key, u),
+                    OspfBody::Ack(a) if state >= NbrState::Exchange => {
+                        let now = ctx.now;
+                        let scope_area = o.area;
+                        let hdrs: Vec<(LsaKey, Option<LsaHeader>, LsaHeader)> = a
+                            .iter()
+                            .map(|h| {
+                                let s = scope_of(scope_area, h.ls_type);
+                                (h.key(), self.rt.ospf.lsdb.get(&(s, h.key())).map(|e| e.header(now)), *h)
+                            })
+                            .collect();
+                        if let Some(nb) = self.rt.ospf.neighbors.get_mut(&key) {
+                            for (k, db, h) in hdrs {
+                                if nb.retrans.contains_key(&k) && db.map(|d| h.cmp_with(&d) != Ordering::Less).unwrap_or(true) {
+                                    nb.retrans.remove(&k);
+                                }
+                            }
                         }
-                        continue;
                     }
-                    let newer = self.rt.ospf.lsdb.get(&lsa.adv_router).map(|(o, _)| lsa.seq > o.seq).unwrap_or(true);
-                    if newer {
-                        ctx.log(
-                            Layer::L3,
-                            format!(
-                                "OSPF: Router-LSA {} seq 0x{:08x} を受信 (新しい) → LSDBに格納し他の隣接へフラッディング",
-                                lsa.adv_router, lsa.seq
-                            ),
-                        );
-                        self.rt.ospf.lsdb.insert(lsa.adv_router, (lsa.clone(), now));
-                        installed.push(lsa);
-                    }
-                }
-                if let Some(nb) = self.rt.ospf.neighbors.get_mut(&key) {
-                    nb.got_db = true;
-                    if nb.state == NbrState::Loading {
-                        self.ospf_full(ctx, key);
-                    }
-                }
-                if !installed.is_empty() {
-                    self.ospf_flood(ctx, installed, Some(ifx));
-                    self.ospf_spf(ctx);
+                    _ => ctx.log(Layer::L3, format!("OSPF: 隣接 {} が {} 状態なので無視", pkt.router_id, state.name())),
                 }
             }
         }
     }
 
-    fn ospf_full(&mut self, ctx: &mut Ctx, key: (usize, Ipv4Addr)) {
-        if let Some(nb) = self.rt.ospf.neighbors.get_mut(&key) {
-            nb.state = NbrState::Full;
-            ctx.log(Layer::L3, format!("OSPF: 隣接 {} と LSDB の同期完了 LOADING → FULL (隣接関係確立)", key.1));
-        }
-        self.ospf_originate(ctx);
+    fn ospf_should_adjacent(&self, ifx: usize, nb_ip: Ipv4Addr) -> bool {
+        let o = &self.rt.ospf.ifaces[ifx];
+        o.p2p || o.is_dr_or_bdr() || (nb_ip != ZERO && (nb_ip == o.dr || nb_ip == o.bdr))
     }
 
-    fn ospf_flood(&mut self, ctx: &mut Ctx, lsas: Vec<RouterLsa>, except: Option<usize>) {
+    fn ospf_hello_input(&mut self, ctx: &mut Ctx, ifx: usize, src: Ipv4Addr, nrid: Ipv4Addr, h: OspfHello) {
         let Some(rid) = self.rt.ospf.router_id else { return };
-        let mut ifs: Vec<usize> = self
+        let o = self.rt.ospf.ifaces[ifx].clone();
+        let Some(my) = self.ifaces[ifx].addr else { return };
+        let mask_bad = !o.p2p && h.mask != mask_of(my.prefix);
+        if mask_bad || h.hello != self.ospf.hello || h.dead != self.ospf.dead as u32 {
+            ctx.log(
+                Layer::L3,
+                format!(
+                    "OSPF: {nrid} からのHelloのパラメータ不一致 (マスク {} / Hello {} / Dead {}、自分は {} / {} / {}) → 隣接を形成しない",
+                    h.mask, h.hello, h.dead, mask_of(my.prefix), self.ospf.hello, self.ospf.dead
+                ),
+            );
+            return;
+        }
+        if !my.contains(src) {
+            ctx.log(Layer::L3, format!("OSPF: Hello送信元 {src} が {} のサブネット外 → 無視", my.net()));
+            return;
+        }
+        let now = ctx.now;
+        let key = (ifx, nrid);
+        let ifname = self.ifaces[ifx].name.clone();
+        let mut new = false;
+        let nb = self.rt.ospf.neighbors.entry(key).or_insert_with(|| {
+            new = true;
+            Neighbor {
+                rid: nrid,
+                ip: src,
+                state: NbrState::Init,
+                last_hello: now,
+                priority: h.priority,
+                dr: h.dr,
+                bdr: h.bdr,
+                master: false,
+                dd_seq: 0,
+                last_dbd: None,
+                last_dbd_at: 0,
+                requests: BTreeMap::new(),
+                lsr_at: 0,
+                retrans: BTreeMap::new(),
+            }
+        });
+        let (old_prio, old_dr, old_bdr) = (nb.priority, nb.dr, nb.bdr);
+        nb.last_hello = now;
+        nb.ip = src;
+        nb.priority = h.priority;
+        nb.dr = h.dr;
+        nb.bdr = h.bdr;
+        if new {
+            ctx.log(Layer::L3, format!("OSPF: {ifname} で新しい隣接ルータ {nrid} ({src}) を検出 DOWN → INIT"));
+        }
+        let sees_me = h.neighbors.contains(&rid);
+        let state = nb.state;
+        let mut nbr_change = !new && (old_prio != h.priority || (old_dr == src) != (h.dr == src) || (old_bdr == src) != (h.bdr == src));
+        if sees_me && state == NbrState::Init {
+            nbr_change = true;
+            if self.ospf_should_adjacent(ifx, src) {
+                ctx.log(Layer::L3, format!("OSPF: {nrid} のHelloに自分のルータIDがある → INIT → 2WAY → EXSTART (隣接を形成)"));
+                self.ospf_start_exstart(ctx, key);
+            } else {
+                self.rt.ospf.neighbors.get_mut(&key).unwrap().state = NbrState::TwoWay;
+                let why = if o.state == IfState::Waiting { "DR選出待ち" } else { "どちらもDR/BDRではない" };
+                ctx.log(Layer::L3, format!("OSPF: {nrid} と双方向を確認 INIT → 2WAY ({why}のため 2WAY に留まる)"));
+            }
+        } else if !sees_me && state >= NbrState::TwoWay {
+            nbr_change = true;
+            let nb = self.rt.ospf.neighbors.get_mut(&key).unwrap();
+            let was_full = nb.state == NbrState::Full;
+            nb.state = NbrState::Init;
+            nb.requests.clear();
+            nb.retrans.clear();
+            nb.last_dbd = None;
+            ctx.log(Layer::L3, format!("OSPF: {nrid} のHelloに自分が含まれない (1-Way) → INIT"));
+            if was_full {
+                self.rt.ospf.originate_pending = true;
+            }
+        }
+        if !o.p2p {
+            if o.state == IfState::Waiting {
+                // BackupSeen: the network already has a DR/BDR
+                if h.bdr == src || (h.dr == src && h.bdr == ZERO) {
+                    ctx.log(
+                        Layer::L3,
+                        format!("OSPF: {nrid} が既に{}を名乗っている (BackupSeen) → 待たずにDR/BDR選出", if h.bdr == src { "BDR" } else { "DR" }),
+                    );
+                    self.ospf_elect(ctx, ifx);
+                }
+            } else if nbr_change {
+                self.ospf_elect(ctx, ifx);
+            }
+        }
+        if new {
+            // triggered hello so the neighbour sees us without waiting
+            self.ospf_send_hello(ctx, ifx);
+        }
+    }
+
+    /// DR/BDR election (RFC 2328 9.4).
+    fn ospf_elect(&mut self, ctx: &mut Ctx, ifx: usize) {
+        let Some(rid) = self.rt.ospf.router_id else { return };
+        let o = self.rt.ospf.ifaces[ifx].clone();
+        if o.p2p || !o.up() {
+            return;
+        }
+        let me = o.my_ip();
+        #[derive(Clone, Copy)]
+        struct C {
+            rid: Ipv4Addr,
+            ip: Ipv4Addr,
+            prio: u8,
+            dr: Ipv4Addr,
+            bdr: Ipv4Addr,
+        }
+        let mut cands: Vec<C> = self
             .rt
             .ospf
             .neighbors
             .iter()
-            .filter(|((f, _), nb)| Some(*f) != except && nb.state >= NbrState::Loading)
-            .map(|((f, _), _)| *f)
+            .filter(|((f, _), nb)| *f == ifx && nb.state >= NbrState::TwoWay && nb.priority > 0)
+            .map(|(_, nb)| C { rid: nb.rid, ip: nb.ip, prio: nb.priority, dr: nb.dr, bdr: nb.bdr })
             .collect();
-        ifs.sort();
-        ifs.dedup();
-        for i in ifs {
-            self.ospf_send(ctx, i, OspfPacket::Update(OspfUpdate { router_id: rid, lsas: lsas.clone() }));
-        }
-    }
-
-    /// Build our Router-LSA; when it changed, flood it and rerun SPF.
-    fn ospf_originate(&mut self, ctx: &mut Ctx) {
-        let Some(rid) = self.rt.ospf.router_id else { return };
-        let mut links = Vec::new();
-        for (i, f) in self.ifaces.iter().enumerate() {
-            if !self.rt.ospf.iface_up.get(i).copied().unwrap_or(false) {
-                continue;
+        let mine = C { rid, ip: me, prio: o.priority, dr: o.dr, bdr: o.bdr };
+        let run = |cands: &[C]| -> (Ipv4Addr, Ipv4Addr) {
+            let best = |v: Vec<&C>| v.into_iter().max_by_key(|c| (c.prio, c.rid)).map(|c| c.ip).unwrap_or(ZERO);
+            let not_dr: Vec<&C> = cands.iter().filter(|c| c.dr != c.ip).collect();
+            let decl_bdr: Vec<&C> = not_dr.iter().copied().filter(|c| c.bdr == c.ip).collect();
+            let bdr = if decl_bdr.is_empty() { best(not_dr) } else { best(decl_bdr) };
+            let decl_dr: Vec<&C> = cands.iter().filter(|c| c.dr == c.ip).collect();
+            let dr = if decl_dr.is_empty() { bdr } else { best(decl_dr) };
+            (dr, bdr)
+        };
+        let with_me = |m: C, mut c: Vec<C>| {
+            if m.prio > 0 {
+                c.push(m);
             }
-            let Some(a) = f.addr else { continue };
-            for ((fi, nrid), nb) in &self.rt.ospf.neighbors {
-                if *fi == i && nb.state == NbrState::Full {
-                    links.push(LsaLink::P2p { neighbor: *nrid, iface_ip: a.addr, metric: f.ospf_cost });
-                }
-            }
-            links.push(LsaLink::Stub { network: a.network(), mask: a.mask(), metric: f.ospf_cost });
+            c
+        };
+        let (mut dr, mut bdr) = run(&with_me(mine, cands.clone()));
+        let was = (o.dr == me, o.bdr == me);
+        if (dr == me, bdr == me) != was {
+            let m2 = C { dr, bdr, ..mine };
+            cands = with_me(m2, cands);
+            (dr, bdr) = run(&cands);
         }
-        if self.ospf.default_originate {
-            links.push(LsaLink::Stub { network: Ipv4Addr::UNSPECIFIED, mask: Ipv4Addr::UNSPECIFIED, metric: 1 });
-        }
-        if self.rt.ospf.lsdb.get(&rid).map(|(l, _)| l.links == links).unwrap_or(false) {
+        let state = if dr == me {
+            IfState::Dr
+        } else if bdr == me {
+            IfState::Backup
+        } else {
+            IfState::DrOther
+        };
+        let f = &mut self.rt.ospf.ifaces[ifx];
+        let changed = f.dr != dr || f.bdr != bdr || f.state != state;
+        f.dr = dr;
+        f.bdr = bdr;
+        let old_state = f.state;
+        f.state = state;
+        if !changed {
             return;
         }
-        self.rt.ospf.my_seq = if self.rt.ospf.my_seq < INITIAL_SEQ { INITIAL_SEQ } else { self.rt.ospf.my_seq + 1 };
-        let lsa = RouterLsa { adv_router: rid, seq: self.rt.ospf.my_seq, links };
+        let name_of = |ip: Ipv4Addr| -> String {
+            if ip == ZERO {
+                "なし".into()
+            } else if ip == me {
+                format!("{ip} (自分)")
+            } else {
+                ip.to_string()
+            }
+        };
         ctx.log(
             Layer::L3,
-            format!("OSPF: 自分の Router-LSA を生成 seq 0x{:08x} (リンク {} 本) → フラッディング", lsa.seq, lsa.links.len()),
+            format!(
+                "OSPF: {} のDR/BDR選出 → DR {} / BDR {} ({} → {})",
+                self.ifaces[ifx].name,
+                name_of(dr),
+                name_of(bdr),
+                old_state.name(),
+                state.name()
+            ),
         );
-        self.rt.ospf.lsdb.insert(rid, (lsa.clone(), ctx.now));
-        self.ospf_flood(ctx, vec![lsa], None);
-        self.ospf_spf(ctx);
+        self.rt.ospf.originate_pending = true;
+        // AdjOK?: form or tear down adjacencies
+        let keys: Vec<_> = self.rt.ospf.neighbors.keys().filter(|(f, _)| *f == ifx).copied().collect();
+        for k in keys {
+            let nb = &self.rt.ospf.neighbors[&k];
+            let should = self.ospf_should_adjacent(ifx, nb.ip);
+            if nb.state == NbrState::TwoWay && should {
+                ctx.log(Layer::L3, format!("OSPF: {} と隣接を形成する (DR/BDRが関係) 2WAY → EXSTART", k.1));
+                self.ospf_start_exstart(ctx, k);
+            } else if nb.state > NbrState::TwoWay && !should {
+                let nb = self.rt.ospf.neighbors.get_mut(&k).unwrap();
+                nb.state = NbrState::TwoWay;
+                nb.requests.clear();
+                nb.retrans.clear();
+                nb.last_dbd = None;
+                ctx.log(Layer::L3, format!("OSPF: {} とは隣接不要になった → 2WAY", k.1));
+            }
+        }
+        self.ospf_send_hello(ctx, ifx);
     }
 
-    /// Dijkstra over the LSDB.
-    fn ospf_spf(&mut self, ctx: &mut Ctx) {
-        let Some(me) = self.rt.ospf.router_id else { return };
-        let lsdb = &self.rt.ospf.lsdb;
-        let links_to = |u: Ipv4Addr, v: Ipv4Addr| -> bool {
-            lsdb.get(&v)
-                .map(|(l, _)| l.links.iter().any(|k| matches!(k, LsaLink::P2p { neighbor, .. } if *neighbor == u)))
-                .unwrap_or(false)
+    fn ospf_start_exstart(&mut self, ctx: &mut Ctx, k: (usize, Ipv4Addr)) {
+        let seq = (self.rand() & 0x7fff_ffff) | 1;
+        let Some(nb) = self.rt.ospf.neighbors.get_mut(&k) else { return };
+        nb.state = NbrState::ExStart;
+        nb.master = true;
+        nb.dd_seq = seq;
+        nb.requests.clear();
+        nb.retrans.clear();
+        self.ospf_send_dbd(ctx, k, OspfDbd { init: true, more: true, master: true, seq, headers: vec![] });
+    }
+
+    fn ospf_summary_list(&self, area: u32, now: SimTime) -> Vec<LsaHeader> {
+        self.rt
+            .ospf
+            .lsdb
+            .iter()
+            .filter(|((s, _), _)| *s == area || *s == AS_SCOPE)
+            .map(|(_, e)| e.header(now))
+            .collect()
+    }
+
+    fn ospf_seq_mismatch(&mut self, ctx: &mut Ctx, k: (usize, Ipv4Addr), why: &str) {
+        ctx.log(Layer::L3, format!("OSPF: {} とのDBD交換で不整合 ({why}) → EXSTART からやり直し", k.1));
+        let was_full = self.rt.ospf.neighbors.get(&k).map(|n| n.state == NbrState::Full).unwrap_or(false);
+        self.ospf_start_exstart(ctx, k);
+        if was_full {
+            self.rt.ospf.originate_pending = true;
+        }
+    }
+
+    /// Add LSAs the neighbour has and we lack (or are older) to the request list.
+    fn ospf_dbd_headers(&mut self, k: (usize, Ipv4Addr), hdrs: &[LsaHeader], now: SimTime) -> usize {
+        let area = self.rt.ospf.ifaces[k.0].area;
+        let mut want = Vec::new();
+        for h in hdrs {
+            let s = scope_of(area, h.ls_type);
+            let newer = match self.rt.ospf.lsdb.get(&(s, h.key())) {
+                None => true,
+                Some(e) => h.cmp_with(&e.header(now)) == Ordering::Greater,
+            };
+            if newer {
+                want.push(*h);
+            }
+        }
+        let n = want.len();
+        if let Some(nb) = self.rt.ospf.neighbors.get_mut(&k) {
+            for h in want {
+                nb.requests.insert(h.key(), h);
+            }
+        }
+        n
+    }
+
+    fn ospf_dbd_input(&mut self, ctx: &mut Ctx, k: (usize, Ipv4Addr), d: OspfDbd) {
+        let Some(rid) = self.rt.ospf.router_id else { return };
+        let now = ctx.now;
+        let area = self.rt.ospf.ifaces[k.0].area;
+        let Some(nb) = self.rt.ospf.neighbors.get(&k).cloned() else { return };
+        match nb.state {
+            NbrState::Down | NbrState::TwoWay => {}
+            NbrState::Init => {
+                // a DBD means the neighbour sees us: treat as 2-Way received
+                if self.ospf_should_adjacent(k.0, nb.ip) {
+                    self.ospf_start_exstart(ctx, k);
+                    self.ospf_dbd_input(ctx, k, d);
+                }
+            }
+            NbrState::ExStart => {
+                if d.init && d.more && d.master && d.headers.is_empty() && k.1 > rid {
+                    // the neighbour has the higher router ID: we are the slave
+                    let summary = self.ospf_summary_list(area, now);
+                    let n = summary.len();
+                    let nb = self.rt.ospf.neighbors.get_mut(&k).unwrap();
+                    nb.master = false;
+                    nb.dd_seq = d.seq;
+                    nb.state = NbrState::Exchange;
+                    ctx.log(
+                        Layer::L3,
+                        format!("OSPF: {} のルータIDが大きい → 相手がマスタ、自分はスレーブ EXSTART → EXCHANGE (LSAヘッダ {n} 件を送信)", k.1),
+                    );
+                    self.ospf_send_dbd(ctx, k, OspfDbd { init: false, more: false, master: false, seq: d.seq, headers: summary });
+                } else if !d.init && !d.master && d.seq == nb.dd_seq && k.1 < rid {
+                    // the slave answered our initial DBD: we are the master
+                    let got = self.ospf_dbd_headers(k, &d.headers, now);
+                    let summary = self.ospf_summary_list(area, now);
+                    let n = summary.len();
+                    let nb = self.rt.ospf.neighbors.get_mut(&k).unwrap();
+                    nb.master = true;
+                    nb.state = NbrState::Exchange;
+                    nb.dd_seq += 1;
+                    let seq = nb.dd_seq;
+                    ctx.log(
+                        Layer::L3,
+                        format!(
+                            "OSPF: 自分のルータIDが大きい → 自分がマスタ EXSTART → EXCHANGE (相手のLSAヘッダ {} 件、うち要求 {got} 件 / 自分のヘッダ {n} 件を送信)",
+                            d.headers.len()
+                        ),
+                    );
+                    self.ospf_send_dbd(ctx, k, OspfDbd { init: false, more: false, master: true, seq, headers: summary });
+                }
+            }
+            NbrState::Exchange | NbrState::Loading | NbrState::Full => {
+                if nb.master {
+                    if d.master || d.init {
+                        if !(d.init && k.1 < rid) {
+                            self.ospf_seq_mismatch(ctx, k, "マスタ/スレーブの不一致");
+                        }
+                        return;
+                    }
+                    if d.seq + 1 == nb.dd_seq || nb.state != NbrState::Exchange {
+                        return; // duplicate
+                    }
+                    if d.seq != nb.dd_seq {
+                        return self.ospf_seq_mismatch(ctx, k, "シーケンス番号の不一致");
+                    }
+                    let got = self.ospf_dbd_headers(k, &d.headers, now);
+                    let sent_more = nb.last_dbd.as_ref().map(|x| x.more).unwrap_or(false);
+                    if !d.more && !sent_more {
+                        if got > 0 {
+                            ctx.log(Layer::L3, format!("OSPF: {} から追加のLSAヘッダ (要求 {got} 件)", k.1));
+                        }
+                        self.ospf_exchange_done(ctx, k);
+                    } else {
+                        let nb = self.rt.ospf.neighbors.get_mut(&k).unwrap();
+                        nb.dd_seq += 1;
+                        let seq = nb.dd_seq;
+                        self.ospf_send_dbd(ctx, k, OspfDbd { init: false, more: false, master: true, seq, headers: vec![] });
+                    }
+                } else {
+                    if !d.master || d.init {
+                        if !(d.init && d.master && nb.state == NbrState::Exchange && d.seq == nb.dd_seq) {
+                            self.ospf_seq_mismatch(ctx, k, "マスタ/スレーブの不一致");
+                        }
+                        return;
+                    }
+                    if d.seq == nb.dd_seq {
+                        // duplicate from the master: repeat our last answer
+                        if let Some(last) = nb.last_dbd.clone() {
+                            let ip = nb.ip;
+                            self.ospf_send(ctx, k.0, ip, OspfBody::Dbd(last));
+                        }
+                        return;
+                    }
+                    if nb.state != NbrState::Exchange || d.seq != nb.dd_seq.wrapping_add(1) {
+                        return self.ospf_seq_mismatch(ctx, k, "シーケンス番号の不一致");
+                    }
+                    let got = self.ospf_dbd_headers(k, &d.headers, now);
+                    ctx.log(
+                        Layer::L3,
+                        format!("OSPF: マスタ {} のLSAヘッダ {} 件を受信 (うち要求 {got} 件) → 確認のDBDを返す", k.1, d.headers.len()),
+                    );
+                    let nb = self.rt.ospf.neighbors.get_mut(&k).unwrap();
+                    nb.dd_seq = d.seq;
+                    self.ospf_send_dbd(ctx, k, OspfDbd { init: false, more: false, master: false, seq: d.seq, headers: vec![] });
+                    if !d.more {
+                        self.ospf_exchange_done(ctx, k);
+                    }
+                }
+            }
+        }
+    }
+
+    fn ospf_exchange_done(&mut self, ctx: &mut Ctx, k: (usize, Ipv4Addr)) {
+        let Some(nb) = self.rt.ospf.neighbors.get_mut(&k) else { return };
+        if nb.requests.is_empty() {
+            nb.state = NbrState::Full;
+            ctx.log(Layer::L3, format!("OSPF: {} とDBD交換完了、不足LSAなし EXCHANGE → FULL (隣接関係確立)", k.1));
+            self.rt.ospf.originate_pending = true;
+        } else {
+            nb.state = NbrState::Loading;
+            let n = nb.requests.len();
+            ctx.log(Layer::L3, format!("OSPF: {} とDBD交換完了 EXCHANGE → LOADING (LS Request で {n} 件を要求)", k.1));
+            self.ospf_send_lsr(ctx, k);
+        }
+    }
+
+    fn ospf_lsr_input(&mut self, ctx: &mut Ctx, k: (usize, Ipv4Addr), r: Vec<LsaKey>) {
+        let now = ctx.now;
+        let area = self.rt.ospf.ifaces[k.0].area;
+        let mut out = Vec::new();
+        for key in &r {
+            match self.rt.ospf.lsdb.get(&(scope_of(area, key.0), *key)) {
+                Some(e) => out.push(e.to_send(now)),
+                None => return self.ospf_seq_mismatch(ctx, k, "要求されたLSAが無い (BadLSReq)"),
+            }
+        }
+        ctx.log(Layer::L3, format!("OSPF: {} から LS Request {} 件 → LS Update で返す", k.1, r.len()));
+        let ip = self.rt.ospf.neighbors[&k].ip;
+        self.ospf_send(ctx, k.0, ip, OspfBody::Lsu(out));
+    }
+
+    fn ospf_any_exchanging(&self) -> bool {
+        self.rt.ospf.neighbors.values().any(|n| matches!(n.state, NbrState::Exchange | NbrState::Loading))
+    }
+
+    fn ospf_install(&mut self, scope: u32, lsa: Lsa, now: SimTime) {
+        let key = lsa.key();
+        for nb in self.rt.ospf.neighbors.values_mut() {
+            nb.retrans.remove(&key);
+        }
+        self.rt.ospf.lsdb.insert((scope, key), LsaEntry { lsa, installed: now });
+        self.rt.ospf.spf_pending = true;
+    }
+
+    fn ospf_lsu_input(&mut self, ctx: &mut Ctx, k: (usize, Ipv4Addr), lsas: Vec<Lsa>) {
+        let Some(rid) = self.rt.ospf.router_id else { return };
+        let now = ctx.now;
+        let area = self.rt.ospf.ifaces[k.0].area;
+        let mut acks = Vec::new();
+        let mut send_back = Vec::new();
+        for lsa in lsas {
+            let t = lsa.ls_type();
+            if !(1..=5).contains(&t) {
+                continue;
+            }
+            let scope = scope_of(area, t);
+            let key = lsa.key();
+            let hdr = lsa.header();
+            if let Some(nb) = self.rt.ospf.neighbors.get_mut(&k) {
+                nb.requests.remove(&key);
+            }
+            let db = self.rt.ospf.lsdb.get(&(scope, key)).map(|e| e.header(now));
+            if lsa.age >= MAX_AGE && db.is_none() && !self.ospf_any_exchanging() {
+                acks.push(hdr);
+                continue;
+            }
+            match db.map(|d| hdr.cmp_with(&d)) {
+                None | Some(Ordering::Greater) => {
+                    if lsa.adv == rid {
+                        // an old instance of our own LSA: jump ahead of it
+                        ctx.log(
+                            Layer::L3,
+                            format!("OSPF: 自分が以前に生成した {} (seq 0x{:08x}) を受信 → 新しいシーケンス番号で再生成", type_name(t), lsa.seq),
+                        );
+                        let e = self.rt.ospf.last_seq.entry(key).or_insert(0);
+                        if (lsa.seq as i32) > (*e as i32) || *e == 0 {
+                            *e = lsa.seq;
+                        }
+                        self.ospf_install(scope, lsa, now);
+                        self.rt.ospf.originate_pending = true;
+                        acks.push(hdr);
+                        continue;
+                    }
+                    let flushing = lsa.age >= MAX_AGE;
+                    ctx.log(
+                        Layer::L3,
+                        format!(
+                            "OSPF: {} ID {} (広告 {}) seq 0x{:08x} を受信{} → LSDBに格納しフラッディング",
+                            type_name(t),
+                            lsa.id,
+                            lsa.adv,
+                            lsa.seq,
+                            if flushing { " (MaxAge: 削除要求)" } else { " (新しい)" }
+                        ),
+                    );
+                    self.ospf_install(scope, lsa.clone(), now);
+                    let back = self.ospf_flood(ctx, scope, &lsa, Some(k));
+                    if !back {
+                        acks.push(hdr);
+                    }
+                }
+                Some(Ordering::Equal) => {
+                    let nb = self.rt.ospf.neighbors.get_mut(&k).unwrap();
+                    if nb.retrans.remove(&key).is_none() {
+                        acks.push(hdr); // duplicate: acknowledge
+                    }
+                }
+                Some(Ordering::Less) => {
+                    // we have a newer copy: send it back
+                    if let Some(e) = self.rt.ospf.lsdb.get(&(scope, key)) {
+                        send_back.push(e.to_send(now));
+                    }
+                }
+            }
+        }
+        let ip = self.rt.ospf.neighbors.get(&k).map(|n| n.ip).unwrap_or(ZERO);
+        if !acks.is_empty() {
+            // multicast like the flooding itself, so that DR/BDR acks also
+            // reach the DROTHERs that hold the LSA on a retransmission list
+            let dst = self.ospf_flood_dst(k.0);
+            self.ospf_send(ctx, k.0, dst, OspfBody::Ack(acks));
+        }
+        if !send_back.is_empty() {
+            self.ospf_send(ctx, k.0, ip, OspfBody::Lsu(send_back));
+        }
+        if let Some(nb) = self.rt.ospf.neighbors.get_mut(&k) {
+            if nb.state == NbrState::Loading && nb.requests.is_empty() {
+                nb.state = NbrState::Full;
+                ctx.log(Layer::L3, format!("OSPF: {} から要求したLSAがすべて届いた LOADING → FULL (隣接関係確立)", k.1));
+                self.rt.ospf.originate_pending = true;
+            }
+        }
+    }
+
+    /// Flood `lsa` (RFC 2328 13.3). Returns true when it was sent back out
+    /// of the interface it arrived on.
+    fn ospf_flood(&mut self, ctx: &mut Ctx, scope: u32, lsa: &Lsa, from: Option<(usize, Ipv4Addr)>) -> bool {
+        let now = ctx.now;
+        let key = lsa.key();
+        let hdr = lsa.header();
+        let mut back = false;
+        let n = self.rt.ospf.ifaces.len();
+        for i in 0..n {
+            let o = &self.rt.ospf.ifaces[i];
+            if !o.up() || (scope != AS_SCOPE && o.area != scope) {
+                continue;
+            }
+            let (dr, bdr, is_bdr) = (o.dr, o.bdr, o.state == IfState::Backup);
+            let mut targets = Vec::new();
+            let mut sender_ip = None;
+            for ((fi, r), nb) in self.rt.ospf.neighbors.iter_mut() {
+                if *fi != i || nb.state < NbrState::Exchange {
+                    continue;
+                }
+                if Some((*fi, *r)) == from {
+                    sender_ip = Some(nb.ip);
+                    continue;
+                }
+                if nb.state < NbrState::Full {
+                    if let Some(req) = nb.requests.get(&key) {
+                        match hdr.cmp_with(req) {
+                            Ordering::Less => continue,
+                            Ordering::Equal => {
+                                nb.requests.remove(&key);
+                                continue;
+                            }
+                            Ordering::Greater => {
+                                nb.requests.remove(&key);
+                            }
+                        }
+                    }
+                }
+                targets.push((*fi, *r));
+            }
+            if targets.is_empty() {
+                continue;
+            }
+            if let Some((fi, _)) = from {
+                if fi == i {
+                    // the DR/BDR already flooded it to everybody here
+                    let sip = sender_ip.unwrap_or(ZERO);
+                    if sip == dr || sip == bdr || is_bdr {
+                        continue;
+                    }
+                    back = true;
+                }
+            }
+            for t in targets {
+                if let Some(nb) = self.rt.ospf.neighbors.get_mut(&t) {
+                    nb.retrans.insert(key, now);
+                }
+            }
+            let dst = self.ospf_flood_dst(i);
+            let mut l = lsa.clone();
+            l.age = (lsa.age + 1).min(MAX_AGE);
+            self.ospf_send(ctx, i, dst, OspfBody::Lsu(vec![l]));
+        }
+        back
+    }
+
+    fn ospf_retransmit(&mut self, ctx: &mut Ctx) {
+        let now = ctx.now;
+        let keys: Vec<(usize, Ipv4Addr)> = self.rt.ospf.neighbors.keys().copied().collect();
+        for k in keys {
+            let nb = &self.rt.ospf.neighbors[&k];
+            let ip = nb.ip;
+            let due = |t: SimTime| now.saturating_sub(t) >= RXMT;
+            let resend_dbd = (nb.state == NbrState::ExStart || (nb.state == NbrState::Exchange && nb.master)) && due(nb.last_dbd_at);
+            if resend_dbd {
+                if let Some(d) = nb.last_dbd.clone() {
+                    ctx.log(Layer::L3, format!("OSPF: {} からDBDの応答がない → 再送", k.1));
+                    self.ospf_send_dbd(ctx, k, d);
+                }
+            }
+            let nb = &self.rt.ospf.neighbors[&k];
+            if nb.state == NbrState::Loading && due(nb.lsr_at) && !nb.requests.is_empty() {
+                ctx.log(Layer::L3, format!("OSPF: {} へのLS Requestの応答がない → 再送", k.1));
+                self.ospf_send_lsr(ctx, k);
+            }
+            let nb = &self.rt.ospf.neighbors[&k];
+            let area = self.rt.ospf.ifaces[k.0].area;
+            let due_keys: Vec<LsaKey> = nb.retrans.iter().filter(|(_, t)| due(**t)).map(|(k, _)| *k).collect();
+            if due_keys.is_empty() {
+                continue;
+            }
+            let mut out = Vec::new();
+            for key in &due_keys {
+                if let Some(e) = self.rt.ospf.lsdb.get(&(scope_of(area, key.0), *key)) {
+                    out.push(e.to_send(now));
+                }
+            }
+            let nb = self.rt.ospf.neighbors.get_mut(&k).unwrap();
+            for key in &due_keys {
+                if out.iter().any(|l| l.key() == *key) {
+                    nb.retrans.insert(*key, now);
+                } else {
+                    nb.retrans.remove(key);
+                }
+            }
+            if !out.is_empty() {
+                let what: Vec<String> = out.iter().map(|l| format!("{} {}", type_name(l.ls_type()), l.id)).collect();
+                ctx.log(Layer::L3, format!("OSPF: {} から確認応答がない → 再送 [{}]", k.1, what.join(", ")));
+                self.ospf_send(ctx, k.0, ip, OspfBody::Lsu(out));
+            }
+        }
+    }
+
+    /// LSA aging: refresh our own LSAs, flush those reaching MaxAge, and
+    /// drop MaxAge copies once everybody acknowledged them.
+    fn ospf_age(&mut self, ctx: &mut Ctx) {
+        let Some(rid) = self.rt.ospf.router_id else { return };
+        let now = ctx.now;
+        let mut refresh = Vec::new();
+        let mut expired = Vec::new();
+        let mut remove = Vec::new();
+        let exchanging = self.ospf_any_exchanging();
+        for ((s, k), e) in &self.rt.ospf.lsdb {
+            let age = e.age(now);
+            if age >= MAX_AGE {
+                let pending = self.rt.ospf.neighbors.values().any(|n| n.retrans.contains_key(k));
+                if e.lsa.age >= MAX_AGE {
+                    if !pending && !exchanging {
+                        remove.push((*s, *k));
+                    }
+                } else {
+                    expired.push((*s, *k));
+                }
+            } else if e.lsa.adv == rid && age >= LS_REFRESH {
+                refresh.push((*s, *k));
+            }
+        }
+        for (s, k) in remove {
+            self.rt.ospf.lsdb.remove(&(s, k));
+        }
+        for (s, k) in expired {
+            let Some(e) = self.rt.ospf.lsdb.get_mut(&(s, k)) else { continue };
+            e.lsa.age = MAX_AGE;
+            e.installed = now;
+            let lsa = e.lsa.clone();
+            ctx.log(Layer::L3, format!("OSPF: {} ID {} が MaxAge (3600秒) に達した → 削除をフラッディング", type_name(k.0), k.1));
+            self.ospf_flood(ctx, s, &lsa, None);
+            self.rt.ospf.spf_pending = true;
+        }
+        for (s, k) in refresh {
+            if let Some(e) = self.rt.ospf.lsdb.get(&(s, k)) {
+                let body = e.lsa.body.clone();
+                ctx.log(Layer::L3, format!("OSPF: 自分の {} ID {} を定期リフレッシュ (30分)", type_name(k.0), k.1));
+                self.ospf_install_self(ctx, s, k.1, body, true);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // origination
+    // ------------------------------------------------------------------
+
+    /// Install and flood one of our own LSAs if its contents changed.
+    fn ospf_install_self(&mut self, ctx: &mut Ctx, scope: u32, id: Ipv4Addr, body: LsaBody, force: bool) {
+        let Some(rid) = self.rt.ospf.router_id else { return };
+        let now = ctx.now;
+        let probe = Lsa { age: 0, id, adv: rid, seq: 0, body };
+        let key = probe.key();
+        if let Some(e) = self.rt.ospf.lsdb.get(&(scope, key)) {
+            if !force && e.lsa.body == probe.body && e.age(now) < MAX_AGE {
+                return;
+            }
+        }
+        let last = self.rt.ospf.last_seq.get(&key).copied();
+        let db = self.rt.ospf.lsdb.get(&(scope, key)).map(|e| e.lsa.seq);
+        let base = [last, db].into_iter().flatten().max_by_key(|s| *s as i32);
+        let seq = match base {
+            Some(s) if (s as i32) >= (INITIAL_SEQ as i32) => s.wrapping_add(1),
+            _ => INITIAL_SEQ,
         };
-        // first-hop address for directly adjacent routers
-        let mut adj_ip: HashMap<Ipv4Addr, Ipv4Addr> = HashMap::new();
-        for ((_, r), nb) in &self.rt.ospf.neighbors {
-            if nb.state == NbrState::Full {
-                adj_ip.entry(*r).or_insert(nb.ip);
-            }
+        self.rt.ospf.last_seq.insert(key, seq);
+        let lsa = Lsa { seq, ..probe };
+        if !force {
+            let detail = lsa.details().join(" / ");
+            ctx.log(
+                Layer::L3,
+                format!(
+                    "OSPF: 自分の {} ID {} を生成 seq 0x{seq:08x} ({}) [{}] → フラッディング",
+                    type_name(key.0),
+                    id,
+                    scope_name(scope),
+                    if detail.is_empty() { "リンクなし".into() } else { detail }
+                ),
+            );
         }
-        let mut dist: HashMap<Ipv4Addr, (u32, Option<Ipv4Addr>)> = HashMap::new();
-        let mut heap = BinaryHeap::new();
-        dist.insert(me, (0, None));
-        heap.push(Reverse((0u32, me)));
-        while let Some(Reverse((d, u))) = heap.pop() {
-            if dist.get(&u).map(|x| x.0 < d).unwrap_or(false) {
-                continue;
-            }
-            let nh_u = dist[&u].1;
-            let Some((lsa, _)) = lsdb.get(&u) else { continue };
-            for k in &lsa.links {
-                let LsaLink::P2p { neighbor: v, metric, .. } = k else { continue };
-                if !links_to(u, *v) {
-                    continue; // two-way check
-                }
-                let nd = d + *metric as u32;
-                let nh = if u == me { adj_ip.get(v).copied() } else { nh_u };
-                if nh.is_none() {
+        self.ospf_install(scope, lsa.clone(), now);
+        self.ospf_flood(ctx, scope, &lsa, None);
+    }
+
+    fn ospf_flush_self(&mut self, ctx: &mut Ctx, scope: u32, key: LsaKey) {
+        let now = ctx.now;
+        let Some(e) = self.rt.ospf.lsdb.get_mut(&(scope, key)) else { return };
+        if e.lsa.age >= MAX_AGE {
+            return;
+        }
+        e.lsa.age = MAX_AGE;
+        e.installed = now;
+        let lsa = e.lsa.clone();
+        ctx.log(Layer::L3, format!("OSPF: 不要になった自分の {} ID {} を MaxAge で削除 (フラッシュ)", type_name(key.0), key.1));
+        for nb in self.rt.ospf.neighbors.values_mut() {
+            nb.retrans.remove(&key);
+        }
+        self.rt.ospf.spf_pending = true;
+        self.ospf_flood(ctx, scope, &lsa, None);
+    }
+
+    fn ospf_is_asbr(&self) -> bool {
+        self.ospf.default_originate || (self.ospf.redistribute_static && self.routes.iter().any(|r| r.dest.prefix > 0))
+    }
+
+    /// Router-LSAs, Network-LSAs and AS-External-LSAs.
+    fn ospf_originate(&mut self, ctx: &mut Ctx) {
+        let Some(rid) = self.rt.ospf.router_id else { return };
+        let areas = self.rt.ospf.areas();
+        let abr = areas.len() >= 2;
+        let asbr = self.ospf_is_asbr();
+        let mut want: BTreeSet<(u32, LsaKey)> = BTreeSet::new();
+        let mut todo: Vec<(u32, Ipv4Addr, LsaBody)> = Vec::new();
+        for &area in &areas {
+            let mut links = Vec::new();
+            for (i, o) in self.rt.ospf.ifaces.iter().enumerate() {
+                if !o.up() || o.area != area {
                     continue;
                 }
-                if dist.get(v).map(|x| nd < x.0).unwrap_or(true) {
-                    dist.insert(*v, (nd, nh));
-                    heap.push(Reverse((nd, *v)));
+                let Some(a) = o.addr else { continue };
+                let full: Vec<&Neighbor> =
+                    self.rt.ospf.neighbors.iter().filter(|((f, _), nb)| *f == i && nb.state == NbrState::Full).map(|(_, nb)| nb).collect();
+                let stub = RouterLink { kind: LinkType::Stub, id: a.network(), data: a.mask(), metric: o.cost };
+                if o.p2p {
+                    for nb in &full {
+                        links.push(RouterLink { kind: LinkType::P2p, id: nb.rid, data: a.addr, metric: o.cost });
+                    }
+                    links.push(stub);
+                } else {
+                    let transit = o.state != IfState::Waiting
+                        && o.dr != ZERO
+                        && ((o.state == IfState::Dr && !full.is_empty()) || full.iter().any(|nb| nb.ip == o.dr));
+                    if transit {
+                        links.push(RouterLink { kind: LinkType::Transit, id: o.dr, data: a.addr, metric: o.cost });
+                    } else {
+                        links.push(stub);
+                    }
+                    if o.state == IfState::Dr && !full.is_empty() {
+                        let mut routers = vec![rid];
+                        routers.extend(full.iter().map(|nb| nb.rid));
+                        want.insert((area, (2, a.addr, rid)));
+                        todo.push((area, a.addr, LsaBody::Network { mask: a.mask(), routers }));
+                    }
+                }
+            }
+            want.insert((area, (1, rid, rid)));
+            todo.insert(0, (area, rid, LsaBody::Router { abr, asbr, links }));
+        }
+        if !areas.is_empty() {
+            if self.ospf.default_originate {
+                want.insert((AS_SCOPE, (5, ZERO, rid)));
+                todo.push((AS_SCOPE, ZERO, LsaBody::External { mask: ZERO, e2: true, metric: 1 }));
+            }
+            if self.ospf.redistribute_static {
+                for r in self.routes.iter().filter(|r| r.dest.prefix > 0) {
+                    let id = r.dest.network();
+                    if want.insert((AS_SCOPE, (5, id, rid))) {
+                        todo.push((AS_SCOPE, id, LsaBody::External { mask: r.dest.mask(), e2: true, metric: 20 }));
+                    }
                 }
             }
         }
+        for (scope, id, body) in todo {
+            self.ospf_install_self(ctx, scope, id, body, false);
+        }
+        let stale: Vec<(u32, LsaKey)> = self
+            .rt
+            .ospf
+            .lsdb
+            .keys()
+            .filter(|(_, k)| k.2 == rid && matches!(k.0, 1 | 2 | 5))
+            .filter(|sk| !want.contains(sk))
+            .copied()
+            .collect();
+        for (s, k) in stale {
+            self.ospf_flush_self(ctx, s, k);
+        }
+    }
+
+    /// Summary-LSAs (type 3 / 4) of an area border router.
+    fn ospf_originate_summaries(&mut self, ctx: &mut Ctx) {
+        let Some(rid) = self.rt.ospf.router_id else { return };
+        let areas = self.rt.ospf.areas();
+        let mut want: BTreeSet<(u32, LsaKey)> = BTreeSet::new();
+        let mut todo: Vec<(u32, Ipv4Addr, LsaBody)> = Vec::new();
+        if areas.len() >= 2 {
+            let spf = self.ospf_compute(ctx.now);
+            for &a in &areas {
+                let mut nets: BTreeMap<(u32, u8), u32> = BTreeMap::new();
+                for ((net, p), (cost, area)) in &spf.area_nets {
+                    if *area != a {
+                        let e = nets.entry((*net, *p)).or_insert(u32::MAX);
+                        *e = (*e).min(*cost);
+                    }
+                }
+                if a != 0 {
+                    for r in spf.routes.iter().filter(|r| r.kind == RouteKind::Inter) {
+                        let e = nets.entry((u32::from(r.dest.network()), r.dest.prefix)).or_insert(u32::MAX);
+                        *e = (*e).min(r.cost);
+                    }
+                }
+                // a prefix that also lives in this area is reached inside it
+                for ((net, p), (_, area)) in &spf.area_nets {
+                    if *area == a {
+                        nets.remove(&(*net, *p));
+                    }
+                }
+                for ((net, p), cost) in nets {
+                    let id = Ipv4Addr::from(net);
+                    want.insert((a, (3, id, rid)));
+                    todo.push((a, id, LsaBody::Summary { mask: mask_of(p), metric: cost }));
+                }
+                for (asbr, (cost, area)) in &spf.asbrs {
+                    if *area != a && *asbr != rid {
+                        want.insert((a, (4, *asbr, rid)));
+                        todo.push((a, *asbr, LsaBody::AsbrSummary { metric: *cost }));
+                    }
+                }
+            }
+        }
+        for (scope, id, body) in todo {
+            self.ospf_install_self(ctx, scope, id, body, false);
+        }
+        let stale: Vec<(u32, LsaKey)> = self
+            .rt
+            .ospf
+            .lsdb
+            .iter()
+            .filter(|((_, k), e)| k.2 == rid && matches!(k.0, 3 | 4) && e.lsa.age < MAX_AGE)
+            .map(|(sk, _)| *sk)
+            .filter(|sk| !want.contains(sk))
+            .collect();
+        for (s, k) in stale {
+            self.ospf_flush_self(ctx, s, k);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // SPF
+    // ------------------------------------------------------------------
+
+    fn ospf_compute(&self, now: SimTime) -> SpfResult {
+        let mut res = SpfResult::default();
+        let Some(me) = self.rt.ospf.router_id else { return res };
+        let live = |e: &LsaEntry| e.age(now) < MAX_AGE;
         let connected: Vec<Ipv4Cidr> = self.ifaces.iter().filter_map(|f| f.addr.map(|a| a.net())).collect();
-        let mut best: BTreeMap<(u32, u8), OspfRoute> = BTreeMap::new();
-        for (r, (d, nh)) in &dist {
-            if *r == me {
-                continue;
-            }
-            let (Some(nh), Some((lsa, _))) = (nh, lsdb.get(r)) else { continue };
-            for k in &lsa.links {
-                let LsaLink::Stub { network, mask, metric } = k else { continue };
-                let prefix = u32::from(*mask).count_ones() as u8;
-                let dest = Ipv4Cidr::new(*network, prefix);
-                if connected.contains(&dest) {
-                    continue;
-                }
-                let cost = d + *metric as u32;
-                let key = (u32::from(*network), prefix);
-                if best.get(&key).map(|b| cost < b.cost).unwrap_or(true) {
-                    best.insert(key, OspfRoute { dest, next_hop: *nh, cost, via_router: *r });
+        let areas = self.rt.ospf.areas();
+        let abr = areas.len() >= 2;
+        // border routers reachable inside each area: (area, rid) → (cost, next hop)
+        let mut borders: HashMap<(u32, Ipv4Addr), (u32, Ipv4Addr, bool, bool)> = HashMap::new();
+        let mut intra: BTreeMap<(u32, u8), OspfRoute> = BTreeMap::new();
+        for o in self.rt.ospf.ifaces.iter().filter(|o| o.up()) {
+            if let Some(a) = o.addr {
+                let e = res.area_nets.entry((u32::from(a.network()), a.prefix)).or_insert((u32::MAX, o.area));
+                if (o.cost as u32) < e.0 {
+                    *e = (o.cost as u32, o.area);
                 }
             }
         }
-        let routes: Vec<OspfRoute> = best.into_values().collect();
-        if routes != self.rt.ospf.routes {
-            let old = &self.rt.ospf.routes;
-            let mut diff = Vec::new();
-            for r in &routes {
-                match old.iter().find(|o| o.dest == r.dest) {
-                    None => diff.push(format!("+{} via {} (コスト {})", r.dest, r.next_hop, r.cost)),
-                    Some(o) if o != r => diff.push(format!("~{} via {} (コスト {})", r.dest, r.next_hop, r.cost)),
+
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+        enum V {
+            R(Ipv4Addr),
+            N(Ipv4Addr),
+        }
+        for &area in &areas {
+            let mut routers: HashMap<Ipv4Addr, &Lsa> = HashMap::new();
+            let mut networks: HashMap<Ipv4Addr, &Lsa> = HashMap::new();
+            for ((s, k), e) in &self.rt.ospf.lsdb {
+                if *s != area || !live(e) {
+                    continue;
+                }
+                match k.0 {
+                    1 => {
+                        routers.insert(k.1, &e.lsa);
+                    }
+                    2 => {
+                        networks.insert(k.1, &e.lsa);
+                    }
                     _ => {}
                 }
             }
-            for o in old {
-                if !routes.iter().any(|r| r.dest == o.dest) {
-                    diff.push(format!("-{}", o.dest));
+            let rlinks = |r: Ipv4Addr| -> &[RouterLink] {
+                match routers.get(&r).map(|l| &l.body) {
+                    Some(LsaBody::Router { links, .. }) => links,
+                    _ => &[],
+                }
+            };
+            // next hop: (interface, gateway) — gateway 0.0.0.0 = directly attached
+            let mut dist: HashMap<V, (u32, Option<(usize, Ipv4Addr)>)> = HashMap::new();
+            let mut done: BTreeSet<V> = BTreeSet::new();
+            let mut heap = BinaryHeap::new();
+            dist.insert(V::R(me), (0, None));
+            heap.push(Reverse((0u32, V::R(me))));
+            while let Some(Reverse((d, u))) = heap.pop() {
+                if !done.insert(u) {
+                    continue;
+                }
+                let nh_u = dist[&u].1;
+                let mut relax = |v: V, nd: u32, nh: Option<(usize, Ipv4Addr)>, heap: &mut BinaryHeap<Reverse<(u32, V)>>| {
+                    if nh.is_none() || done.contains(&v) {
+                        return;
+                    }
+                    if dist.get(&v).map(|x| nd < x.0).unwrap_or(true) {
+                        dist.insert(v, (nd, nh));
+                        heap.push(Reverse((nd, v)));
+                    }
+                };
+                match u {
+                    V::R(r) => {
+                        for l in rlinks(r) {
+                            let nd = d + l.metric as u32;
+                            match l.kind {
+                                LinkType::P2p => {
+                                    if !rlinks(l.id).iter().any(|b| b.kind == LinkType::P2p && b.id == r) {
+                                        continue; // two-way check
+                                    }
+                                    let nh = if r == me {
+                                        self.rt.ospf.ifaces.iter().position(|o| o.up() && o.my_ip() == l.data).and_then(|i| {
+                                            self.rt.ospf.neighbors.get(&(i, l.id)).filter(|n| n.state == NbrState::Full).map(|n| (i, n.ip))
+                                        })
+                                    } else {
+                                        nh_u
+                                    };
+                                    relax(V::R(l.id), nd, nh, &mut heap);
+                                }
+                                LinkType::Transit => {
+                                    let ok = matches!(networks.get(&l.id).map(|n| &n.body), Some(LsaBody::Network { routers, .. }) if routers.contains(&r));
+                                    if !ok {
+                                        continue;
+                                    }
+                                    let nh = if r == me {
+                                        self.rt.ospf.ifaces.iter().position(|o| o.up() && o.my_ip() == l.data).map(|i| (i, ZERO))
+                                    } else {
+                                        nh_u
+                                    };
+                                    relax(V::N(l.id), nd, nh, &mut heap);
+                                }
+                                LinkType::Stub => {}
+                            }
+                        }
+                    }
+                    V::N(n) => {
+                        let Some(LsaBody::Network { routers: att, .. }) = networks.get(&n).map(|l| &l.body) else { continue };
+                        for &r in att {
+                            if r == me {
+                                continue;
+                            }
+                            let Some(back) = rlinks(r).iter().find(|b| b.kind == LinkType::Transit && b.id == n) else { continue };
+                            let nh = match nh_u {
+                                Some((i, gw)) if gw == ZERO => Some((i, back.data)),
+                                x => x,
+                            };
+                            relax(V::R(r), d, nh, &mut heap);
+                        }
+                    }
                 }
             }
-            ctx.log(
-                Layer::L3,
-                format!("OSPF: SPF(ダイクストラ)計算 → OSPFルート {} 本 [{}]", routes.len(), diff.join(", ")),
-            );
-            self.rt.ospf.routes = routes;
+            let mut add = |res: &mut SpfResult, dest: Ipv4Cidr, cost: u32, nh: Option<(usize, Ipv4Addr)>, adv: Ipv4Addr| {
+                let key = (u32::from(dest.network()), dest.prefix);
+                let e = res.area_nets.entry(key).or_insert((u32::MAX, area));
+                if cost < e.0 {
+                    *e = (cost, area);
+                }
+                let Some((_, gw)) = nh else { return };
+                if gw == ZERO || connected.contains(&dest) {
+                    return;
+                }
+                if intra.get(&key).map(|o| cost < o.cost).unwrap_or(true) {
+                    intra.insert(key, OspfRoute { dest, next_hop: gw, cost, via_router: adv, kind: RouteKind::Intra, area });
+                }
+            };
+            let mut order: Vec<_> = dist.iter().filter(|(v, _)| done.contains(v)).collect();
+            order.sort_by_key(|(v, (d, _))| (*d, **v));
+            for (v, (d, nh)) in order {
+                match v {
+                    V::N(n) => {
+                        if let Some(l) = networks.get(n) {
+                            if let LsaBody::Network { mask, .. } = &l.body {
+                                let dest = Ipv4Cidr::new(*n, prefix_of(*mask)).net();
+                                add(&mut res, dest, *d, *nh, l.adv);
+                            }
+                        }
+                    }
+                    V::R(r) => {
+                        for l in rlinks(*r).iter().filter(|l| l.kind == LinkType::Stub) {
+                            let dest = Ipv4Cidr::new(l.id, prefix_of(l.data)).net();
+                            let nh = if *r == me { Some((0, ZERO)) } else { *nh };
+                            add(&mut res, dest, d + l.metric as u32, nh, *r);
+                        }
+                        if *r != me {
+                            if let (Some(LsaBody::Router { abr, asbr, .. }), Some((_, gw))) = (routers.get(r).map(|l| &l.body), nh) {
+                                if *abr || *asbr {
+                                    borders.insert((area, *r), (*d, *gw, *abr, *asbr));
+                                }
+                                if *asbr {
+                                    let e = res.asbrs.entry(*r).or_insert((u32::MAX, area));
+                                    if *d < e.0 {
+                                        *e = (*d, area);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
+        // inter-area routes (an ABR only looks at the backbone's summaries)
+        let examine: Vec<u32> = if abr { areas.iter().copied().filter(|a| *a == 0).collect() } else { areas.iter().copied().collect() };
+        let mut inter: BTreeMap<(u32, u8), OspfRoute> = BTreeMap::new();
+        let mut asbr_inter: HashMap<Ipv4Addr, (u32, Ipv4Addr)> = HashMap::new();
+        for ((s, k), e) in &self.rt.ospf.lsdb {
+            if !examine.contains(s) || !live(e) || k.2 == me {
+                continue;
+            }
+            let Some(&(bc, gw, is_abr, _)) = borders.get(&(*s, k.2)) else { continue };
+            if !is_abr {
+                continue;
+            }
+            match &e.lsa.body {
+                LsaBody::Summary { mask, metric } if *metric < LS_INFINITY => {
+                    let dest = Ipv4Cidr::new(k.1, prefix_of(*mask)).net();
+                    let key = (u32::from(dest.network()), dest.prefix);
+                    if intra.contains_key(&key) || connected.contains(&dest) {
+                        continue;
+                    }
+                    let cost = bc + metric;
+                    if inter.get(&key).map(|o| cost < o.cost).unwrap_or(true) {
+                        inter.insert(key, OspfRoute { dest, next_hop: gw, cost, via_router: k.2, kind: RouteKind::Inter, area: *s });
+                    }
+                }
+                LsaBody::AsbrSummary { metric } if *metric < LS_INFINITY => {
+                    if res.asbrs.contains_key(&k.1) || k.1 == me {
+                        continue;
+                    }
+                    let cost = bc + metric;
+                    if asbr_inter.get(&k.1).map(|o| cost < o.0).unwrap_or(true) {
+                        asbr_inter.insert(k.1, (cost, gw));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // external routes
+        let mut ext: BTreeMap<(u32, u8), (OspfRoute, u32)> = BTreeMap::new();
+        for ((s, k), e) in &self.rt.ospf.lsdb {
+            if *s != AS_SCOPE || !live(e) || k.2 == me {
+                continue;
+            }
+            let LsaBody::External { mask, e2, metric } = &e.lsa.body else { continue };
+            if *metric >= LS_INFINITY {
+                continue;
+            }
+            let reach = borders
+                .iter()
+                .filter(|((_, r), v)| *r == k.2 && v.3)
+                .map(|(_, v)| (v.0, v.1))
+                .min_by_key(|x| x.0)
+                .or_else(|| asbr_inter.get(&k.2).copied());
+            let Some((ac, gw)) = reach else { continue };
+            let dest = Ipv4Cidr::new(k.1, prefix_of(*mask)).net();
+            let key = (u32::from(dest.network()), dest.prefix);
+            if intra.contains_key(&key) || inter.contains_key(&key) || connected.contains(&dest) {
+                continue;
+            }
+            let (kind, cost) = if *e2 { (RouteKind::E2, *metric) } else { (RouteKind::E1, ac + metric) };
+            let cand = (OspfRoute { dest, next_hop: gw, cost, via_router: k.2, kind, area: 0 }, ac);
+            let better = match ext.get(&key) {
+                None => true,
+                Some((o, oac)) => (cand.0.kind, cand.0.cost, cand.1) < (o.kind, o.cost, *oac),
+            };
+            if better {
+                ext.insert(key, cand);
+            }
+        }
+        res.routes = intra.into_values().chain(inter.into_values()).chain(ext.into_values().map(|x| x.0)).collect();
+        res.routes.sort_by_key(|r| (u32::from(r.dest.network()), r.dest.prefix));
+        res
     }
+
+    fn ospf_spf(&mut self, ctx: &mut Ctx) {
+        let res = self.ospf_compute(ctx.now);
+        let routes = res.routes;
+        if routes == self.rt.ospf.routes {
+            return;
+        }
+        let old = &self.rt.ospf.routes;
+        let mut diff = Vec::new();
+        for r in &routes {
+            match old.iter().find(|o| o.dest == r.dest) {
+                None => diff.push(format!("+{} {} via {} (コスト {})", r.kind.code(), r.dest, r.next_hop, r.cost)),
+                Some(o) if o != r => diff.push(format!("~{} {} via {} (コスト {})", r.kind.code(), r.dest, r.next_hop, r.cost)),
+                _ => {}
+            }
+        }
+        for o in old {
+            if !routes.iter().any(|r| r.dest == o.dest) {
+                diff.push(format!("-{}", o.dest));
+            }
+        }
+        ctx.log(Layer::L3, format!("OSPF: SPF(ダイクストラ)計算 → OSPFルート {} 本 [{}]", routes.len(), diff.join(", ")));
+        self.rt.ospf.routes = routes;
+    }
+
+    // ------------------------------------------------------------------
+    // show commands
+    // ------------------------------------------------------------------
 
     pub fn show_ospf_neighbors(&self, now: SimTime) -> String {
         if !self.ospf.enabled {
             return "OSPF 無効\n".into();
         }
         let mut s = format!(
-            "ルータID {}\n隣接ルータID     状態       Dead残り  アドレス         インターフェース\n",
+            "ルータID {}\n隣接ルータID     Pri 状態             Dead残り  アドレス         インターフェース\n",
             self.rt.ospf.router_id.map(|r| r.to_string()).unwrap_or("-".into())
         );
         for ((i, r), nb) in &self.rt.ospf.neighbors {
             let dead = (self.ospf.dead as SimTime * SEC).saturating_sub(now.saturating_sub(nb.last_hello)) / SEC;
+            let o = &self.rt.ospf.ifaces[*i];
+            let role = if o.p2p {
+                "-"
+            } else if nb.ip == o.dr {
+                "DR"
+            } else if nb.ip == o.bdr {
+                "BDR"
+            } else {
+                "DROTHER"
+            };
             let _ = writeln!(
                 s,
-                "{:<16} {:<10} {:>6}s  {:<16} {}",
+                "{:<16} {:>3} {:<16} {:>6}s  {:<16} {}",
                 r.to_string(),
-                nb.state.name(),
+                nb.priority,
+                format!("{}/{role}", nb.state.name()),
                 dead,
                 nb.ip.to_string(),
                 self.ifaces.get(*i).map(|f| f.name.as_str()).unwrap_or("?")
@@ -684,32 +2185,103 @@ impl IpNode {
         s
     }
 
-    pub fn show_ospf_database(&self) -> String {
+    pub fn show_ospf_interfaces(&self) -> String {
         if !self.ospf.enabled {
             return "OSPF 無効\n".into();
         }
-        let mut s = String::from("Router Link States (Area 0)\n");
-        for (r, (l, _)) in &self.rt.ospf.lsdb {
-            let _ = writeln!(s, "広告ルータ {r}  seq 0x{:08x}  リンク {}", l.seq, l.links.len());
-            for k in &l.links {
-                let _ = writeln!(s, "    {}", k.describe());
+        let mut s = String::new();
+        for (i, o) in self.rt.ospf.ifaces.iter().enumerate() {
+            if !o.up() {
+                continue;
+            }
+            let f = &self.ifaces[i];
+            let nbrs: Vec<_> = self.rt.ospf.neighbors.iter().filter(|((fi, _), _)| *fi == i).collect();
+            let adj = nbrs.iter().filter(|(_, n)| n.state == NbrState::Full).count();
+            let _ = writeln!(
+                s,
+                "{} {} エリア {} / {} / コスト {} / 状態 {} / 優先度 {}",
+                f.name,
+                f.addr.map(|a| a.to_string()).unwrap_or_default(),
+                area_str(o.area),
+                if o.p2p { "POINT_TO_POINT" } else { "BROADCAST" },
+                o.cost,
+                o.state.name(),
+                o.priority
+            );
+            if !o.p2p {
+                let _ = writeln!(s, "    DR {} / BDR {}", o.dr, o.bdr);
+            }
+            let _ = writeln!(s, "    隣接ルータ {} 台 / うち FULL {adj} 台", nbrs.len());
+        }
+        if self.rt.ospf.is_abr() {
+            let _ = writeln!(s, "このルータは ABR (エリア境界ルータ)");
+        }
+        if self.ospf_is_asbr() {
+            let _ = writeln!(s, "このルータは ASBR (AS境界ルータ)");
+        }
+        s
+    }
+
+    pub fn show_ospf_database(&self, now: SimTime) -> String {
+        if !self.ospf.enabled {
+            return "OSPF 無効\n".into();
+        }
+        let mut s = format!("OSPF ルータID {}\n", self.rt.ospf.router_id.map(|r| r.to_string()).unwrap_or("-".into()));
+        let mut scopes: Vec<u32> = self.rt.ospf.lsdb.keys().map(|(s, _)| *s).collect();
+        scopes.dedup();
+        for sc in scopes {
+            for t in 1..=5u8 {
+                let v: Vec<&LsaEntry> = self.rt.ospf.lsdb.iter().filter(|((s, k), _)| *s == sc && k.0 == t).map(|(_, e)| e).collect();
+                if v.is_empty() {
+                    continue;
+                }
+                let title = match t {
+                    1 => "Router Link States",
+                    2 => "Net Link States",
+                    3 => "Summary Net Link States",
+                    4 => "Summary ASB Link States",
+                    _ => "Type-5 AS External Link States",
+                };
+                if sc == AS_SCOPE {
+                    let _ = writeln!(s, "\n{title}");
+                } else {
+                    let _ = writeln!(s, "\n{title} (Area {})", area_str(sc));
+                }
+                for e in v {
+                    let age = e.age(now);
+                    let _ = writeln!(
+                        s,
+                        "  ID {:<15} 広告 {:<15} age {:>4}{} seq 0x{:08x}",
+                        e.lsa.id.to_string(),
+                        e.lsa.adv.to_string(),
+                        age,
+                        if age >= MAX_AGE { " (MaxAge)" } else { "" },
+                        e.lsa.seq
+                    );
+                    for d in e.lsa.details() {
+                        let _ = writeln!(s, "      {d}");
+                    }
+                }
             }
         }
         s
     }
 }
 
+#[derive(Default)]
+struct SpfResult {
+    routes: Vec<OspfRoute>,
+    /// every prefix reachable inside an area (connected ones included):
+    /// (network, prefix) → (cost, area)
+    area_nets: BTreeMap<(u32, u8), (u32, u32)>,
+    /// ASBRs reachable inside an area: rid → (cost, area)
+    asbrs: BTreeMap<Ipv4Addr, (u32, u32)>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn lsa_checksum_verifies() {
-        let l = RouterLsa {
-            adv_router: Ipv4Addr::new(1, 1, 1, 1),
-            seq: INITIAL_SEQ,
-            links: vec![LsaLink::Stub { network: Ipv4Addr::new(10, 0, 0, 0), mask: Ipv4Addr::new(255, 0, 0, 0), metric: 10 }],
-        };
-        let b = l.encode();
+    fn verify(b: &[u8]) {
         // Fletcher verification: sums over the checksummed range are 0 mod 255
         let (mut c0, mut c1) = (0u32, 0u32);
         for &x in &b[2..] {
@@ -717,5 +2289,32 @@ mod tests {
             c1 = (c1 + c0) % 255;
         }
         assert_eq!((c0, c1), (0, 0));
+    }
+    #[test]
+    fn lsa_checksum_verifies() {
+        let r = Ipv4Addr::new(1, 1, 1, 1);
+        for body in [
+            LsaBody::Router {
+                abr: true,
+                asbr: false,
+                links: vec![RouterLink { kind: LinkType::Stub, id: Ipv4Addr::new(10, 0, 0, 0), data: Ipv4Addr::new(255, 0, 0, 0), metric: 10 }],
+            },
+            LsaBody::Network { mask: Ipv4Addr::new(255, 255, 255, 0), routers: vec![r, Ipv4Addr::new(2, 2, 2, 2)] },
+            LsaBody::Summary { mask: Ipv4Addr::new(255, 255, 255, 0), metric: 20 },
+            LsaBody::AsbrSummary { metric: 5 },
+            LsaBody::External { mask: ZERO, e2: true, metric: 1 },
+        ] {
+            let l = Lsa { age: 1, id: r, adv: r, seq: INITIAL_SEQ, body };
+            let b = l.encode();
+            verify(&b);
+            assert_eq!(l.header().length as usize, b.len());
+        }
+    }
+    #[test]
+    fn newer_instance_rules() {
+        assert_eq!(compare(INITIAL_SEQ + 1, 10, INITIAL_SEQ, 0), Ordering::Greater);
+        assert_eq!(compare(INITIAL_SEQ, MAX_AGE, INITIAL_SEQ, 100), Ordering::Greater);
+        assert_eq!(compare(INITIAL_SEQ, 10, INITIAL_SEQ, 2000), Ordering::Greater);
+        assert_eq!(compare(INITIAL_SEQ, 10, INITIAL_SEQ, 20), Ordering::Equal);
     }
 }

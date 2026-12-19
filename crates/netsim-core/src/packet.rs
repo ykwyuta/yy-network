@@ -161,8 +161,8 @@ impl EthernetFrame {
     /// GUI can hide from the packet list.
     pub fn is_keepalive(&self) -> bool {
         match &self.payload {
-            EtherPayload::Bpdu(b) => !b.tc,
-            EtherPayload::Ipv4(p) => matches!(p.payload, IpPayload::Ospf(crate::ospf::OspfPacket::Hello(_))),
+            EtherPayload::Bpdu(b) => !b.tc() && !b.proposal() && !b.agreement(),
+            EtherPayload::Ipv4(p) => matches!(&p.payload, IpPayload::Ospf(o) if o.is_hello()),
             _ => false,
         }
     }
@@ -269,9 +269,14 @@ impl EthernetFrame {
             EtherPayload::Bpdu(_) => 0,
             EtherPayload::Raw { ethertype, .. } => *ethertype,
         };
-        let title = if let EtherPayload::Bpdu(_) = &self.payload {
-            l2.push("長さフィールド + LLC (DSAP 0x42 / SSAP 0x42 / UI)".into());
-            "L2 IEEE 802.3 + LLC"
+        let title = if let EtherPayload::Bpdu(b) = &self.payload {
+            if b.vlan.is_some() {
+                l2.push("長さフィールド + LLC/SNAP (OUI 00:00:0c, PID 0x010b = PVST+)".into());
+                "L2 IEEE 802.3 + SNAP"
+            } else {
+                l2.push("長さフィールド + LLC (DSAP 0x42 / SSAP 0x42 / UI)".into());
+                "L2 IEEE 802.3 + LLC"
+            }
         } else {
             l2.push(format!("EtherType: 0x{et:04x}"));
             "L2 Ethernet II"
@@ -391,8 +396,13 @@ impl EthernetFrame {
         match &self.payload {
             EtherPayload::Bpdu(bp) => {
                 let body = bp.encode();
-                b.extend_from_slice(&((body.len() + 3) as u16).to_be_bytes());
-                b.extend_from_slice(&[0x42, 0x42, 0x03]);
+                let llc: &[u8] = if bp.vlan.is_some() {
+                    &[0xaa, 0xaa, 0x03, 0x00, 0x00, 0x0c, 0x01, 0x0b]
+                } else {
+                    &[0x42, 0x42, 0x03]
+                };
+                b.extend_from_slice(&((body.len() + llc.len()) as u16).to_be_bytes());
+                b.extend_from_slice(llc);
                 b.extend_from_slice(&body);
             }
             EtherPayload::Arp(a) => {

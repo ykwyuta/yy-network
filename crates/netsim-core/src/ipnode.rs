@@ -43,6 +43,19 @@ pub struct L3Iface {
     pub ospf: bool,
     #[serde(default = "default_ospf_cost")]
     pub ospf_cost: u16,
+    /// OSPF area of this interface (0 = backbone).
+    #[serde(default)]
+    pub ospf_area: u32,
+    /// DR election priority (0 = never DR/BDR).
+    #[serde(default = "default_ospf_priority")]
+    pub ospf_priority: u8,
+    /// `ip ospf network point-to-point`: no DR/BDR election.
+    #[serde(default)]
+    pub ospf_p2p: bool,
+}
+
+fn default_ospf_priority() -> u8 {
+    1
 }
 
 fn default_ospf_cost() -> u16 {
@@ -64,6 +77,9 @@ impl L3Iface {
             enabled: true,
             ospf: false,
             ospf_cost: 10,
+            ospf_area: 0,
+            ospf_priority: 1,
+            ospf_p2p: false,
         }
     }
     pub fn subif(parent: &str, port: usize, vlan: u16, mac: MacAddr) -> Self {
@@ -202,12 +218,19 @@ pub struct IpNode {
     /// Resolver: DNS server this node asks.
     #[serde(default)]
     pub dns_server: Option<Ipv4Addr>,
-    /// Authoritative A records when `services.dns` is on.
+    /// Zone data served when `services.dns` is on.
     #[serde(default)]
     pub dns_records: Vec<crate::resolver::DnsRecord>,
+    /// Zones this server is authoritative for ("" or "." = the root).
+    /// Empty: authoritative for the exact record names only.
+    #[serde(default)]
+    pub dns_zones: Vec<String>,
     /// Upstream server for names we are not authoritative for.
     #[serde(default)]
     pub dns_forwarder: Option<Ipv4Addr>,
+    /// Root servers for iterative resolution (used without a forwarder).
+    #[serde(default)]
+    pub dns_root_hints: Vec<Ipv4Addr>,
     #[serde(skip)]
     pub rt: IpRuntime,
 }
@@ -341,7 +364,7 @@ impl IpNode {
                     RouteHit {
                         iface: i,
                         next_hop: r.next_hop,
-                        desc: format!("O {} via {} [110/{}]", r.dest.net(), r.next_hop, r.cost),
+                        desc: format!("{} {} via {} [110/{}]", r.kind.code(), r.dest.net(), r.next_hop, r.cost),
                     },
                 ));
             }
@@ -380,8 +403,8 @@ impl IpNode {
 
     fn receive_on(&mut self, ctx: &mut Ctx, ifx: usize, frame: EthernetFrame) {
         let my_mac = self.ifaces[ifx].mac;
-        let ospf_mc = frame.dst == crate::ospf::ALL_SPF_MAC;
-        if frame.dst == crate::stp::STP_MAC {
+        let ospf_mc = frame.dst == crate::ospf::ALL_SPF_MAC || frame.dst == crate::ospf::ALL_DR_MAC;
+        if frame.dst == crate::stp::STP_MAC || frame.dst == crate::stp::PVST_MAC {
             return; // BPDUs are for bridges: a host NIC ignores them silently
         }
         if ospf_mc && !(self.ospf.enabled && self.ifaces[ifx].ospf) {
@@ -487,7 +510,10 @@ impl IpNode {
             self.nat_inbound(ctx, ifx, &mut p);
         }
         if p.dst.is_multicast() {
-            if p.dst == crate::ospf::ALL_SPF_ROUTERS && self.ospf.enabled && self.ifaces[ifx].ospf {
+            if (p.dst == crate::ospf::ALL_SPF_ROUTERS || p.dst == crate::ospf::ALL_D_ROUTERS)
+                && self.ospf.enabled
+                && self.ifaces[ifx].ospf
+            {
                 self.local_deliver(ctx, ifx, p);
             }
             return; // multicast is never routed here
@@ -547,7 +573,7 @@ impl IpNode {
     }
 
     /// Hand a packet to L2: resolve the next hop with ARP and encapsulate.
-    fn output(&mut self, ctx: &mut Ctx, ifx: usize, next_hop: Ipv4Addr, p: Ipv4Packet, forwarded: bool) {
+    pub(crate) fn output(&mut self, ctx: &mut Ctx, ifx: usize, next_hop: Ipv4Addr, p: Ipv4Packet, forwarded: bool) {
         if self.is_broadcast_for(ifx, p.dst) {
             self.emit(ctx, ifx, MacAddr::BROADCAST, EtherPayload::Ipv4(p));
             return;
@@ -816,7 +842,7 @@ impl IpNode {
             }
             IpPayload::Ospf(o) => {
                 if self.ospf.enabled && self.ifaces[ifx].ospf {
-                    self.ospf_input(ctx, ifx, p.src, o.clone());
+                    self.ospf_input(ctx, ifx, p.src, p.dst, o.clone());
                 } else {
                     ctx.log(Layer::L3, "OSPFが無効なインターフェース → 破棄".to_string());
                 }
@@ -1046,7 +1072,7 @@ impl IpNode {
         let now = ctx.now;
         let out = match words.as_slice() {
             [] => String::new(),
-            ["help"] | ["?"] => "コマンド:\n  show ip interface | show ip route | show arp | show nat\n  show tcp | show dhcp | show acl | show dns\n  show ip ospf neighbor | show ip ospf database\n  ping <IP|名前> [回数]\n  traceroute <IP|名前>\n  nslookup <名前>\n  exit\n".into(),
+            ["help"] | ["?"] => "コマンド:\n  show ip interface | show ip route | show arp | show nat\n  show tcp | show dhcp | show acl | show dns\n  show ip ospf neighbor | show ip ospf database | show ip ospf interface\n  ping <IP|名前> [回数]\n  traceroute <IP|名前>\n  nslookup [-type=MX] <名前|IP> / dig <名前> [種別]\n  exit\n".into(),
             ["exit"] | ["quit"] | ["logout"] => return ("切断します。\n".into(), true, false),
             ["show", "ip", "int", ..] | ["show", "ip", "interface", ..] | ["show", "interfaces"] | ["ipconfig"] | ["ip", "a"] => {
                 self.show_interfaces()
@@ -1059,7 +1085,10 @@ impl IpNode {
             ["show", "acl"] | ["show", "access-lists"] => self.show_acl(),
             ["show", "dns"] | ["show", "hosts"] => self.show_dns(now),
             ["show", "ip", "ospf", "nei", ..] | ["show", "ip", "ospf", "neighbor", ..] => self.show_ospf_neighbors(now),
-            ["show", "ip", "ospf", "data", ..] | ["show", "ip", "ospf", "database", ..] => self.show_ospf_database(),
+            ["show", "ip", "ospf", "data", ..] | ["show", "ip", "ospf", "database", ..] => self.show_ospf_database(now),
+            ["show", "ip", "ospf", "int", ..] | ["show", "ip", "ospf", "interface", ..] | ["show", "ip", "ospf"] => {
+                self.show_ospf_interfaces()
+            }
             ["ping", target, rest @ ..] => {
                 let count = rest.first().and_then(|c| c.parse().ok()).unwrap_or(4u16).clamp(1, 100);
                 let head = self.run_target(ctx, target, AfterResolve::Ping { count, notify: Some(key) });
@@ -1069,8 +1098,26 @@ impl IpNode {
                 let head = self.run_target(ctx, target, AfterResolve::Trace { notify: Some(key) });
                 return (head, false, true);
             }
-            ["nslookup" | "host" | "dig", target] => {
-                let head = self.run_target(ctx, target, AfterResolve::Lookup { notify: Some(key) });
+            ["nslookup" | "host" | "dig", ..] => {
+                let mut qtype = crate::dns::TYPE_A;
+                let mut target = None;
+                for a in &words[1..] {
+                    if let Some(t) = a.strip_prefix("-type=").or_else(|| a.strip_prefix("-q=")).or_else(|| a.strip_prefix("-t=")) {
+                        match crate::dns::type_from_name(t) {
+                            Some(q) => qtype = q,
+                            None => return (format!("不明なレコード種別: {t}\n"), false, false),
+                        }
+                    } else if let (Some(_), Some(q)) = (target, crate::dns::type_from_name(a)) {
+                        qtype = q;
+                    } else {
+                        target = Some(*a);
+                    }
+                }
+                let Some(target) = target else { return ("使い方: nslookup [-type=A|AAAA|MX|NS|CNAME|PTR|TXT] <名前|IP>\n".into(), false, false) };
+                if target.parse::<Ipv4Addr>().is_ok() {
+                    qtype = crate::dns::TYPE_PTR;
+                }
+                let head = self.run_target(ctx, target, AfterResolve::Lookup { notify: Some(key), qtype });
                 return (head, false, true);
             }
             _ => format!("不明なコマンド: {line}  ('help' で一覧)\n"),
@@ -1575,7 +1622,7 @@ impl IpNode {
     }
 
     pub fn show_routes(&self) -> String {
-        let mut s = String::from("コード: C 直接接続, S スタティック, * デフォルト, O OSPF\n");
+        let mut s = String::from("コード: C 直接接続, S スタティック, * デフォルト, O OSPF (IA エリア間, E1/E2 外部)\n");
         for i in &self.ifaces {
             if let (Some(a), true) = (i.addr, i.enabled) {
                 let _ = writeln!(s, "C    {:<18} 直接接続 {}", a.net().to_string(), i.name);
@@ -1595,11 +1642,13 @@ impl IpNode {
             let via = self.lookup(r.next_hop).map(|h| self.ifaces[h.iface].name.clone()).unwrap_or("到達不能".into());
             let _ = writeln!(
                 s,
-                "O    {:<18} via {} [110/{}] ({via}, 広告元 {})",
+                "{:<5}{:<18} via {} [110/{}] ({via}, 広告元 {}{})",
+                r.kind.code(),
                 r.dest.net().to_string(),
                 r.next_hop,
                 r.cost,
-                r.via_router
+                r.via_router,
+                r.kind.note()
             );
         }
         s
