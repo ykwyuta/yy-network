@@ -29,6 +29,7 @@ pub mod bridge;
 pub mod device;
 pub mod dhcp;
 pub mod dns;
+pub mod dnssec;
 pub mod frag;
 pub mod ipnode;
 pub mod nat;

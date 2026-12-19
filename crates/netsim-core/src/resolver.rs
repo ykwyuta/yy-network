@@ -559,7 +559,7 @@ impl IpNode {
             .and_then(|r| r.data.target().map(|t| t.to_string()))
             .unwrap_or_else(|| if zone.is_empty() { "ns.root".into() } else { format!("ns.{zone}") });
         let rname = if zone.is_empty() { "hostmaster".to_string() } else { format!("hostmaster.{zone}") };
-        Rr::new(zone, NEGATIVE_TTL, RData::Soa { mname, rname, serial: 1, minimum: NEGATIVE_TTL })
+        Rr::new(zone, NEGATIVE_TTL, RData::Soa { mname, rname, serial: 1, refresh: 3600, minimum: NEGATIVE_TTL })
     }
 
     fn auth_answer(&self, qname: &str, qtype: u16) -> Option<AuthAnswer> {
