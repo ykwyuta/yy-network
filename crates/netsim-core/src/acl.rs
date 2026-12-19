@@ -49,19 +49,22 @@ impl AclRule {
 
     pub fn matches(&self, p: &Ipv4Packet) -> bool {
         let proto_ok = matches!(
-            (self.proto, &p.payload),
+            (self.proto, p.payload.proto()),
             (AclProto::Any, _)
-                | (AclProto::Icmp, IpPayload::Icmp(_))
-                | (AclProto::Tcp, IpPayload::Tcp(_))
-                | (AclProto::Udp, IpPayload::Udp(_))
+                | (AclProto::Icmp, crate::packet::PROTO_ICMP)
+                | (AclProto::Tcp, crate::packet::PROTO_TCP)
+                | (AclProto::Udp, crate::packet::PROTO_UDP)
         );
         if !proto_ok || !self.src.contains(p.src) || !self.dst.contains(p.dst) {
             return false;
         }
         if let Some((lo, hi)) = self.dst_ports {
-            let port = match &p.payload {
-                IpPayload::Tcp(t) => t.dst_port,
-                IpPayload::Udp(u) => u.dst_port,
+            let port = match p.l4() {
+                Some(IpPayload::Tcp(t)) => t.dst_port,
+                Some(IpPayload::Udp(u)) => u.dst_port,
+                // non-initial fragment: no ports to check. Like IOS, a
+                // permit rule lets it through on its L3 fields alone.
+                None => return self.action == AclAction::Permit,
                 _ => return false,
             };
             return port >= lo && port <= hi;
@@ -115,7 +118,7 @@ pub type FlowKey = (u8, Ipv4Addr, u16, Ipv4Addr, u16);
 
 pub fn flow_key(p: &Ipv4Packet) -> Option<FlowKey> {
     let proto = p.payload.proto();
-    match &p.payload {
+    match p.l4()? {
         IpPayload::Tcp(t) => Some((proto, p.src, t.src_port, p.dst, t.dst_port)),
         IpPayload::Udp(u) => Some((proto, p.src, u.src_port, p.dst, u.dst_port)),
         IpPayload::Icmp(IcmpPacket::EchoRequest { id, .. }) => Some((proto, p.src, *id, p.dst, 0)),

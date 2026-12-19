@@ -1,6 +1,6 @@
 //! Application-layer programs that run on top of the simulated TCP stack.
 
-use std::net::Ipv4Addr;
+
 
 #[derive(Clone, Debug)]
 pub enum App {
@@ -125,8 +125,18 @@ pub fn http_request_complete(req: &[u8]) -> Option<String> {
     }
 }
 
-pub fn http_response(device: &str, server_ip: Ipv4Addr, client_ip: Ipv4Addr, request_line: &str, message: &str, now: &str) -> Vec<u8> {
+pub fn http_response(device: &str, server_ip: std::net::IpAddr, client_ip: std::net::IpAddr, request_line: &str, message: &str, now: &str) -> Vec<u8> {
     let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+    if let Some(n) = path.strip_prefix("/download/").and_then(|n| n.parse::<usize>().ok()) {
+        // bulk data for watching TCP flow / congestion control
+        let n = n.min(20_000_000);
+        let mut r = format!(
+            "HTTP/1.1 200 OK\r\nServer: yy-network/{device}\r\nContent-Type: application/octet-stream\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        r.extend((0..n).map(|i| b'a' + (i % 26) as u8));
+        return r;
+    }
     let msg = if message.is_empty() {
         String::new()
     } else {

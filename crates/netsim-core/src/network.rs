@@ -56,8 +56,18 @@ pub struct Link {
     pub delay_us: u64,
     pub bandwidth_mbps: f64,
     pub up: bool,
+    /// Transmit queue limit per direction (frames); excess is tail-dropped.
+    #[serde(default = "default_queue")]
+    pub queue_frames: u32,
+    /// Random loss rate in percent.
+    #[serde(default)]
+    pub loss_percent: f64,
     #[serde(skip)]
     busy_until: [SimTime; 2],
+}
+
+fn default_queue() -> u32 {
+    100
 }
 
 impl Link {
@@ -108,6 +118,7 @@ struct Arrival {
     trace_id: u64,
     to: (DeviceId, usize),
     frame: EthernetFrame,
+    lost: bool,
 }
 
 #[derive(Default)]
@@ -126,6 +137,7 @@ pub struct NetRuntime {
     pub frames_sent: u64,
     pub frames_dropped: u64,
     overload_logged: SimTime,
+    rng: u64,
     /// Incremented every time the topology/config changes (for the GUI).
     pub revision: u64,
 }
@@ -192,7 +204,7 @@ impl Network {
         let id = self.alloc_id();
         let (da, db) = (self.devices[&a.0].dtype, self.devices[&b.0].dtype);
         let delay_us = if da == DeviceType::Internet || db == DeviceType::Internet { 2 * MS } else { MS };
-        self.links.insert(id, Link { id, a, b, delay_us, bandwidth_mbps: 100.0, up: true, busy_until: [0; 2] });
+        self.links.insert(id, Link { id, a, b, delay_us, bandwidth_mbps: 100.0, up: true, queue_frames: 100, loss_percent: 0.0, busy_until: [0; 2] });
         self.devices.get_mut(&a.0).unwrap().ports[a.1].link = Some(id);
         self.devices.get_mut(&b.0).unwrap().ports[b.1].link = Some(id);
         self.rt.revision += 1;
@@ -417,6 +429,18 @@ impl Network {
         let dir = if link.a == (dev, port) { 0 } else { 1 };
         let bits = frame.wire_len() as f64 * 8.0 + 160.0; // preamble + IFG
         let tx = (bits / link.bandwidth_mbps.max(0.001)) as SimTime; // µs
+        let backlog = link.busy_until[dir].saturating_sub(now);
+        let (qf, loss) = (link.queue_frames, link.loss_percent);
+        if qf > 0 && backlog > tx.max(1) * qf as SimTime {
+            self.rt.frames_dropped += 1;
+            self.push_log(Some(dev), Layer::Phy, format!("{pname}: 送信キューが満杯 ({qf} フレーム) → テールドロップ (輻輳)"), cause);
+            return;
+        }
+        let lost = loss > 0.0 && {
+            self.rt.rng = self.rt.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.rt.rng >> 33) as f64 / (1u64 << 31) as f64) * 100.0 < loss
+        };
+        let link = self.links.get_mut(&lid).unwrap();
         let start = now.max(link.busy_until[dir]);
         link.busy_until[dir] = start + tx;
         let t_end = start + tx + link.delay_us;
@@ -444,7 +468,7 @@ impl Network {
         }
         self.rt.seq += 1;
         let seq = self.rt.seq;
-        self.rt.events.insert(seq, Arrival { trace_id: id, to, frame });
+        self.rt.events.insert(seq, Arrival { trace_id: id, to, frame, lost });
         self.rt.queue.push(Reverse((t_end, seq)));
         self.rt.frames_sent += 1;
     }
@@ -499,6 +523,13 @@ impl Network {
         if !link_ok || !self.devices.contains_key(&dev) {
             if let Some(t) = self.trace_get_mut(ev.trace_id) {
                 t.status = TraceStatus::Dropped("リンク断".into());
+            }
+            self.rt.frames_dropped += 1;
+            return;
+        }
+        if ev.lost {
+            if let Some(t) = self.trace_get_mut(ev.trace_id) {
+                t.status = TraceStatus::Dropped("回線エラーで消失 (ロス率設定)".into());
             }
             self.rt.frames_dropped += 1;
             return;
@@ -577,9 +608,14 @@ impl Network {
 
     /// Ping `target` (IP address or host name) from `dev`.
     pub fn ping(&mut self, dev: DeviceId, target: impl std::fmt::Display, count: u16) {
+        self.ping_ex(dev, target, count, 32, false);
+    }
+
+    /// Ping with a payload size and the Don't Fragment flag.
+    pub fn ping_ex(&mut self, dev: DeviceId, target: impl std::fmt::Display, count: u16, size: usize, df: bool) {
         let t = target.to_string();
         self.run_ip(dev, |ip, ctx| {
-            ip.run_target(ctx, &t, AfterResolve::Ping { count, notify: None });
+            ip.run_target(ctx, &t, AfterResolve::Ping { count, size, df, notify: None });
         });
     }
 
@@ -594,6 +630,15 @@ impl Network {
         let t = target.to_string();
         self.run_ip(dev, |ip, ctx| {
             ip.run_target(ctx, &t, AfterResolve::Http { port, path: "/".into() });
+        });
+    }
+
+    /// HTTP GET of a given path (e.g. "/download/100000" for bulk data).
+    pub fn http_get_path(&mut self, dev: DeviceId, target: impl std::fmt::Display, port: u16, path: &str) {
+        let t = target.to_string();
+        let path = path.to_string();
+        self.run_ip(dev, |ip, ctx| {
+            ip.run_target(ctx, &t, AfterResolve::Http { port, path });
         });
     }
 

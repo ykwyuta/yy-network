@@ -117,7 +117,7 @@ impl DnsRecord {
 /// What to do once a name has been resolved.
 #[derive(Clone, Debug)]
 pub enum AfterResolve {
-    Ping { count: u16, notify: Option<ConnKey> },
+    Ping { count: u16, size: usize, df: bool, notify: Option<ConnKey> },
     Trace { notify: Option<ConnKey> },
     Http { port: u16, path: String },
     Lookup { notify: Option<ConnKey>, qtype: u16 },
@@ -357,8 +357,8 @@ impl IpNode {
 
     fn execute(&mut self, ctx: &mut Ctx, ip: Ipv4Addr, _name: Option<&str>, then: AfterResolve) -> String {
         match then {
-            AfterResolve::Ping { count, notify } => self.start_ping(ctx, ip, count, false, notify),
-            AfterResolve::Trace { notify } => self.start_ping(ctx, ip, 30, true, notify),
+            AfterResolve::Ping { count, size, df, notify } => self.start_ping(ctx, ip, count, size, df, false, notify),
+            AfterResolve::Trace { notify } => self.start_ping(ctx, ip, 30, 32, false, true, notify),
             AfterResolve::Http { port, path } => {
                 self.http_get(ctx, ip, port, &path);
                 String::new()

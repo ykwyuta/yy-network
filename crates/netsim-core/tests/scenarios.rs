@@ -533,3 +533,79 @@ fn pvst_blocks_a_different_link_per_vlan() {
     assert!(has(&n, "PC-A10", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC-A10"));
     assert!(has(&n, "PC-B20", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC-B20"));
 }
+
+#[test]
+fn tcp_congestion_control_over_a_slow_link() {
+    let mut n = presets::build("routing");
+    // R1-R2 becomes a 2 Mbps bottleneck with a short queue on R2's side
+    let l = link_between(&n, "R1", "R2");
+    {
+        let lk = n.links.get_mut(&l).unwrap();
+        lk.bandwidth_mbps = 2.0;
+        lk.queue_frames = 8;
+    }
+    let pc1 = n.device_by_name("PC1").unwrap();
+    n.http_get_path(pc1, "10.2.0.10", 80, "/download/300000");
+    run(&mut n, 30);
+    let pc = logs(&n, "PC1");
+    let sv = logs(&n, "SV1");
+    let all = [pc.clone(), sv.clone()].concat();
+    assert!(all.iter().any(|l| l.contains("スロースタート")), "{sv:#?}");
+    assert!(
+        all.iter().any(|l| l.contains("高速再送") || l.contains("再送タイムアウト")),
+        "{sv:#?}"
+    );
+    assert!(has(&n, "R2", "テールドロップ") || has(&n, "R1", "テールドロップ"));
+    // the whole body arrived despite the losses
+    assert!(pc.iter().any(|l| l.contains("HTTP応答受信: HTTP/1.1 200 OK") && l.contains("bytes")), "{pc:#?}");
+    let got = pc.iter().find(|l| l.contains("HTTP応答受信")).unwrap();
+    let n_bytes: usize = got.split('(').nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(n_bytes > 300_000, "{got}");
+}
+
+fn set_mtu(n: &mut netsim_core::network::Network, dev: &str, iface: usize, mtu: u16) {
+    let d = n.device_by_name(dev).unwrap();
+    n.ip_mut(d).unwrap().ifaces[iface].mtu = mtu;
+}
+
+#[test]
+fn ip_fragmentation_and_reassembly() {
+    let mut n = presets::build("routing");
+    set_mtu(&mut n, "R1", 1, 576);
+    set_mtu(&mut n, "R2", 0, 576);
+    let pc1 = n.device_by_name("PC1").unwrap();
+    n.ping_ex(pc1, "10.2.0.10", 2, 1400, false);
+    run(&mut n, 5);
+    assert!(has(&n, "R1", "個のフラグメントに分割"), "{:#?}", logs(&n, "R1"));
+    assert!(has(&n, "SV1", "フラグメント再構築完了"), "{:#?}", logs(&n, "SV1"));
+    // the reply is fragmented by R2 and rebuilt by PC1
+    assert!(has(&n, "R2", "個のフラグメントに分割"));
+    assert!(has(&n, "PC1", "フラグメント再構築完了"));
+    assert!(has(&n, "PC1", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC1"));
+}
+
+#[test]
+fn dont_fragment_gets_icmp_frag_needed() {
+    let mut n = presets::build("routing");
+    set_mtu(&mut n, "R1", 1, 576);
+    let pc1 = n.device_by_name("PC1").unwrap();
+    n.ping_ex(pc1, "10.2.0.10", 1, 1400, true);
+    run(&mut n, 5);
+    assert!(has(&n, "R1", "DF=1 (分割禁止)"), "{:#?}", logs(&n, "R1"));
+    assert!(has(&n, "PC1", "ネクストホップMTU 576"), "{:#?}", logs(&n, "PC1"));
+}
+
+#[test]
+fn tcp_path_mtu_discovery() {
+    let mut n = presets::build("routing");
+    set_mtu(&mut n, "R1", 1, 576);
+    set_mtu(&mut n, "R2", 0, 576);
+    let pc1 = n.device_by_name("PC1").unwrap();
+    n.http_get_path(pc1, "10.2.0.10", 80, "/download/20000");
+    run(&mut n, 10);
+    assert!(has(&n, "SV1", "Path MTU Discovery"), "{:#?}", logs(&n, "SV1"));
+    let pc = logs(&n, "PC1");
+    assert!(pc.iter().any(|l| l.contains("HTTP応答受信: HTTP/1.1 200 OK")), "{pc:#?}");
+    // no router had to fragment TCP (DF set)
+    assert!(!has(&n, "R2", "個のフラグメントに分割"));
+}

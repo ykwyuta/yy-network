@@ -57,6 +57,9 @@ pub struct Ipv4Packet {
     pub ttl: u8,
     pub id: u16,
     pub dscp: u8,
+    /// Don't Fragment flag.
+    #[serde(default)]
+    pub df: bool,
     pub payload: IpPayload,
 }
 
@@ -66,15 +69,37 @@ pub enum IpPayload {
     Udp(UdpDatagram),
     Tcp(TcpSegment),
     Ospf(crate::ospf::OspfPacket),
+    /// A piece of a fragmented datagram.
+    Fragment(IpFragment),
     Raw { proto: u8, data: Vec<u8> },
+}
+
+/// One IPv4 fragment. `data` is the exact slice of the original payload
+/// bytes; the first fragment also carries the structured original payload so
+/// that the receiver can rebuild the datagram once every byte has arrived.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IpFragment {
+    pub proto: u8,
+    /// Byte offset in the original payload (a multiple of 8).
+    pub offset: u16,
+    /// More Fragments flag.
+    pub more: bool,
+    pub data: Vec<u8>,
+    pub whole: Option<Box<IpPayload>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum IcmpPacket {
     EchoRequest { id: u16, seq: u16, data: Vec<u8> },
     EchoReply { id: u16, seq: u16, data: Vec<u8> },
-    /// code: 0 net, 1 host, 3 port, 13 administratively prohibited
-    DestUnreachable { code: u8, original: Vec<u8> },
+    /// code: 0 net, 1 host, 3 port, 4 fragmentation needed, 13 administratively prohibited
+    DestUnreachable {
+        code: u8,
+        original: Vec<u8>,
+        /// Next-hop MTU (code 4 only, RFC 1191).
+        #[serde(default)]
+        mtu: u16,
+    },
     TimeExceeded { original: Vec<u8> },
 }
 
@@ -122,6 +147,9 @@ pub struct TcpSegment {
     pub ack: u32,
     pub flags: TcpFlags,
     pub window: u16,
+    /// MSS option (SYN segments).
+    #[serde(default)]
+    pub mss: Option<u16>,
     pub payload: Vec<u8>,
 }
 
@@ -184,7 +212,7 @@ impl EthernetFrame {
                         ProtoClass::Udp
                     }
                 }
-                IpPayload::Raw { .. } => ProtoClass::Other,
+                IpPayload::Fragment(_) | IpPayload::Raw { .. } => ProtoClass::Other,
             },
             EtherPayload::Raw { .. } => ProtoClass::Other,
         }
@@ -212,6 +240,9 @@ impl EthernetFrame {
                         }
                         IcmpPacket::EchoReply { id, seq, .. } => {
                             format!("ICMP Echo reply id={id} seq={seq}")
+                        }
+                        IcmpPacket::DestUnreachable { code: 4, mtu, .. } => {
+                            format!("ICMP Destination unreachable (Fragmentation needed, MTU={mtu})")
                         }
                         IcmpPacket::DestUnreachable { code, .. } => {
                             format!("ICMP Destination unreachable ({})", unreach_name(*code))
@@ -242,9 +273,17 @@ impl EthernetFrame {
                         t.payload.len()
                     ),
                     IpPayload::Ospf(o) => o.summary(),
+                    IpPayload::Fragment(f) => format!(
+                        "IP Fragment ({}) offset={} len={}{}",
+                        proto_name(f.proto),
+                        f.offset,
+                        f.data.len(),
+                        if f.more { " MF" } else { " (最後)" }
+                    ),
                     IpPayload::Raw { proto, data } => format!("IP proto={proto} len={}", data.len()),
                 };
-                format!("{} → {} {} TTL={}", ip.src, ip.dst, l4, ip.ttl)
+                let df = if ip.df { " DF" } else { "" };
+                format!("{} → {} {} TTL={}{df}", ip.src, ip.dst, l4, ip.ttl)
             }
             EtherPayload::Raw { ethertype, data } => {
                 format!("EtherType 0x{ethertype:04x} len={}", data.len())
@@ -305,6 +344,16 @@ impl EthernetFrame {
                         format!("TTL: {}", ip.ttl),
                         format!("ID: 0x{:04x}", ip.id),
                         format!("DSCP: {}", ip.dscp),
+                        format!(
+                            "フラグ: DF={} MF={}  フラグメントオフセット: {}",
+                            ip.df as u8,
+                            matches!(&ip.payload, IpPayload::Fragment(f) if f.more) as u8,
+                            match &ip.payload {
+                                IpPayload::Fragment(f) => f.offset,
+                                _ => 0,
+                            }
+                        ),
+                        format!("全長: {} bytes", ip.total_len()),
                         format!("プロトコル: {} ({})", proto, proto_name(proto)),
                     ],
                 ));
@@ -322,9 +371,12 @@ impl EthernetFrame {
                                 v.push(format!("ID: {id}  シーケンス: {seq}"));
                                 v.push(format!("データ: {} bytes", data.len()));
                             }
-                            IcmpPacket::DestUnreachable { code, original } => {
+                            IcmpPacket::DestUnreachable { code, original, mtu } => {
                                 v.push("タイプ: 3 (Destination unreachable)".into());
                                 v.push(format!("コード: {code} ({})", unreach_name(*code)));
+                                if *code == 4 {
+                                    v.push(format!("ネクストホップMTU: {mtu} (送信側はこれ以下のサイズに分割する: Path MTU Discovery)"));
+                                }
                                 v.push(format!("元パケット: {} bytes", original.len()));
                             }
                             IcmpPacket::TimeExceeded { original } => {
@@ -360,7 +412,8 @@ impl EthernetFrame {
                                 format!("シーケンス番号: {}", t.seq),
                                 format!("確認応答番号: {}", t.ack),
                                 format!("フラグ: [{}]", t.flags.names()),
-                                format!("ウィンドウ: {}", t.window),
+                                format!("ウィンドウ: {} (受信側が受け取れる残りバイト数)", t.window),
+                                t.mss.map(|m| format!("オプション: MSS {m}")).unwrap_or_else(|| "オプション: なし".into()),
                                 format!("ペイロード: {} bytes", t.payload.len()),
                             ],
                         ));
@@ -369,6 +422,20 @@ impl EthernetFrame {
                         }
                     }
                     IpPayload::Ospf(o) => out.push(("L3 OSPFv2".into(), o.describe())),
+                    IpPayload::Fragment(f) => out.push((
+                        "IPフラグメント".into(),
+                        vec![
+                            format!("元のプロトコル: {} ({})", f.proto, proto_name(f.proto)),
+                            format!("オフセット: {} bytes (ヘッダ上は {}×8)", f.offset, f.offset / 8),
+                            format!("MF (後続あり): {}", f.more),
+                            format!("この断片のデータ: {} bytes", f.data.len()),
+                            if f.offset == 0 {
+                                "先頭の断片: L4ヘッダを含む".into()
+                            } else {
+                                "途中/最後の断片: L4ヘッダ(ポート番号)を含まない".into()
+                            },
+                        ],
+                    )),
                     IpPayload::Raw { data, .. } => {
                         out.push(("データ".into(), vec![format!("{} bytes", data.len())]))
                     }
@@ -445,6 +512,7 @@ impl IpPayload {
             IpPayload::Udp(_) => PROTO_UDP,
             IpPayload::Tcp(_) => PROTO_TCP,
             IpPayload::Ospf(_) => crate::ospf::PROTO_OSPF,
+            IpPayload::Fragment(f) => f.proto,
             IpPayload::Raw { proto, .. } => *proto,
         }
     }
@@ -452,12 +520,73 @@ impl IpPayload {
 
 impl Ipv4Packet {
     pub fn new(src: Ipv4Addr, dst: Ipv4Addr, payload: IpPayload) -> Self {
-        Ipv4Packet { src, dst, ttl: 64, id: 0, dscp: 0, payload }
+        Ipv4Packet { src, dst, ttl: 64, id: 0, dscp: 0, df: false, payload }
+    }
+
+    /// The upper-layer payload, looking inside a first fragment.
+    pub fn l4(&self) -> Option<&IpPayload> {
+        match &self.payload {
+            IpPayload::Fragment(f) => f.whole.as_deref(),
+            p => Some(p),
+        }
+    }
+
+    pub fn is_fragment(&self) -> bool {
+        matches!(self.payload, IpPayload::Fragment(_))
+    }
+
+    /// Payload bytes after the IP header.
+    pub fn payload_bytes(&self) -> Vec<u8> {
+        match &self.payload {
+            IpPayload::Icmp(i) => i.encode(),
+            IpPayload::Udp(u) => u.encode(self.src, self.dst),
+            IpPayload::Tcp(t) => t.encode(self.src, self.dst),
+            IpPayload::Ospf(o) => o.encode(),
+            IpPayload::Fragment(f) => f.data.clone(),
+            IpPayload::Raw { data, .. } => data.clone(),
+        }
+    }
+
+    pub fn total_len(&self) -> usize {
+        20 + match &self.payload {
+            IpPayload::Fragment(f) => f.data.len(),
+            IpPayload::Raw { data, .. } => data.len(),
+            IpPayload::Udp(u) => 8 + u.payload.len(),
+            IpPayload::Tcp(t) => 20 + if t.mss.is_some() { 4 } else { 0 } + t.payload.len(),
+            _ => self.payload_bytes().len(),
+        }
+    }
+
+    /// Split into fragments that fit `mtu` (RFC 791). A fragment may be
+    /// fragmented again: offsets stay relative to the original datagram.
+    pub fn fragment(&self, mtu: usize) -> Vec<Ipv4Packet> {
+        let (proto, base, more_after, data, whole) = match &self.payload {
+            IpPayload::Fragment(f) => (f.proto, f.offset as usize, f.more, f.data.clone(), f.whole.clone()),
+            other => (other.proto(), 0, false, self.payload_bytes(), Some(Box::new(other.clone()))),
+        };
+        let max = ((mtu.max(68) - 20) / 8) * 8;
+        let mut out = Vec::new();
+        let mut off = 0;
+        while off < data.len() {
+            let end = (off + max).min(data.len());
+            let last = end == data.len();
+            let mut p = self.clone();
+            p.payload = IpPayload::Fragment(IpFragment {
+                proto,
+                offset: (base + off) as u16,
+                more: !last || more_after,
+                data: data[off..end].to_vec(),
+                whole: if off == 0 { whole.clone() } else { None },
+            });
+            out.push(p);
+            off = end;
+        }
+        out
     }
 
     /// (src_port, dst_port) of TCP/UDP, or (id, id) for ICMP echo.
     pub fn ports(&self) -> Option<(u16, u16)> {
-        match &self.payload {
+        match self.l4()? {
             IpPayload::Tcp(t) => Some((t.src_port, t.dst_port)),
             IpPayload::Udp(u) => Some((u.src_port, u.dst_port)),
             IpPayload::Icmp(IcmpPacket::EchoRequest { id, .. })
@@ -468,20 +597,21 @@ impl Ipv4Packet {
 
     pub fn encode(&self) -> Vec<u8> {
         let proto = self.payload.proto();
-        let l4 = match &self.payload {
-            IpPayload::Icmp(i) => i.encode(),
-            IpPayload::Udp(u) => u.encode(self.src, self.dst),
-            IpPayload::Tcp(t) => t.encode(self.src, self.dst),
-            IpPayload::Ospf(o) => o.encode(),
-            IpPayload::Raw { data, .. } => data.clone(),
-        };
+        let l4 = self.payload_bytes();
+        let mut flags: u16 = if self.df { 0x4000 } else { 0 };
+        if let IpPayload::Fragment(f) = &self.payload {
+            flags |= (f.offset / 8) & 0x1fff;
+            if f.more {
+                flags |= 0x2000;
+            }
+        }
         let total = 20 + l4.len();
         let mut h = Vec::with_capacity(total);
         h.push(0x45);
         h.push(self.dscp << 2);
         h.extend_from_slice(&(total as u16).to_be_bytes());
         h.extend_from_slice(&self.id.to_be_bytes());
-        h.extend_from_slice(&0x4000u16.to_be_bytes()); // DF
+        h.extend_from_slice(&flags.to_be_bytes());
         h.push(self.ttl);
         h.push(proto);
         h.extend_from_slice(&[0, 0]);
@@ -505,8 +635,9 @@ impl IcmpPacket {
                 b.extend_from_slice(&seq.to_be_bytes());
                 b.extend_from_slice(data);
             }
-            IcmpPacket::DestUnreachable { code, original } => {
-                b.extend_from_slice(&[3, *code, 0, 0, 0, 0, 0, 0]);
+            IcmpPacket::DestUnreachable { code, original, mtu } => {
+                b.extend_from_slice(&[3, *code, 0, 0, 0, 0]);
+                b.extend_from_slice(&mtu.to_be_bytes());
                 b.extend_from_slice(original);
             }
             IcmpPacket::TimeExceeded { original } => {
@@ -553,16 +684,21 @@ impl UdpDatagram {
 
 impl TcpSegment {
     pub fn encode(&self, src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
-        let len = 20 + self.payload.len();
+        let hl = if self.mss.is_some() { 24 } else { 20 };
+        let len = hl + self.payload.len();
         let mut b = Vec::with_capacity(len);
         b.extend_from_slice(&self.src_port.to_be_bytes());
         b.extend_from_slice(&self.dst_port.to_be_bytes());
         b.extend_from_slice(&self.seq.to_be_bytes());
         b.extend_from_slice(&self.ack.to_be_bytes());
-        b.push(5 << 4);
+        b.push(((hl / 4) as u8) << 4);
         b.push(self.flags.0);
         b.extend_from_slice(&self.window.to_be_bytes());
         b.extend_from_slice(&[0, 0, 0, 0]);
+        if let Some(m) = self.mss {
+            b.extend_from_slice(&[2, 4]);
+            b.extend_from_slice(&m.to_be_bytes());
+        }
         b.extend_from_slice(&self.payload);
         let c = checksum(&b, pseudo_sum(src, dst, PROTO_TCP, len));
         b[16..18].copy_from_slice(&c.to_be_bytes());
@@ -601,6 +737,7 @@ pub fn unreach_name(code: u8) -> &'static str {
         0 => "ネットワーク到達不能",
         1 => "ホスト到達不能",
         3 => "ポート到達不能",
+        4 => "フラグメント化が必要だがDFが設定されている",
         13 => "管理上禁止",
         _ => "その他",
     }
@@ -687,6 +824,7 @@ mod tests {
             ack: 0,
             flags: TcpFlags(TcpFlags::SYN),
             window: 1000,
+            mss: Some(1460),
             payload: b"hello".to_vec(),
         };
         let b = t.encode(src, dst);

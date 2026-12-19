@@ -16,7 +16,7 @@ use crate::{fmt_time, SimTime, MS, SEC};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 const ARP_TIMEOUT: SimTime = 300 * SEC;
 const ARP_RETRY: SimTime = SEC;
@@ -52,6 +52,13 @@ pub struct L3Iface {
     /// `ip ospf network point-to-point`: no DR/BDR election.
     #[serde(default)]
     pub ospf_p2p: bool,
+    /// IP MTU of the interface (bytes, IP header included).
+    #[serde(default = "default_mtu")]
+    pub mtu: u16,
+}
+
+fn default_mtu() -> u16 {
+    1500
 }
 
 fn default_ospf_priority() -> u8 {
@@ -80,6 +87,7 @@ impl L3Iface {
             ospf_area: 0,
             ospf_priority: 1,
             ospf_p2p: false,
+            mtu: 1500,
         }
     }
     pub fn subif(parent: &str, port: usize, vlan: u16, mac: MacAddr) -> Self {
@@ -168,6 +176,8 @@ pub struct PingSession {
     pub sent: u16,
     pub received: u16,
     pub traceroute: bool,
+    pub size: usize,
+    pub df: bool,
     next_send: SimTime,
     outstanding: HashMap<u16, SimTime>,
     rtts: Vec<SimTime>,
@@ -195,6 +205,8 @@ pub struct IpRuntime {
     pub dns: crate::resolver::DnsRuntime,
     /// CLI sessions whose background command finished: print the prompt.
     pub(crate) cli_finish: Vec<ConnKey>,
+    /// IPv4 reassembly buffers.
+    pub(crate) frags: HashMap<crate::frag::FragKey, crate::frag::FragBuf>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -503,6 +515,12 @@ impl IpNode {
     }
 
     fn handle_ip(&mut self, ctx: &mut Ctx, ifx: usize, mut p: Ipv4Packet, _l2_bcast: bool) {
+        if self.needs_reassembly(ifx, &p) {
+            match self.reassemble(ctx, p) {
+                Some(q) => p = q,
+                None => return,
+            }
+        }
         if !self.acl_check(ctx, ifx, true, &p) {
             return;
         }
@@ -542,7 +560,7 @@ impl IpNode {
         }
         let Some(hit) = self.lookup(p.dst) else {
             ctx.log(Layer::L3, format!("宛先 {} へのルートなし → ICMP Network Unreachable", p.dst));
-            self.send_icmp_error(ctx, in_ifx, &p, IcmpPacket::DestUnreachable { code: 0, original: vec![] });
+            self.send_icmp_error(ctx, in_ifx, &p, IcmpPacket::DestUnreachable { code: 0, original: vec![], mtu: 0 });
             return;
         };
         p.ttl -= 1;
@@ -574,6 +592,12 @@ impl IpNode {
 
     /// Hand a packet to L2: resolve the next hop with ARP and encapsulate.
     pub(crate) fn output(&mut self, ctx: &mut Ctx, ifx: usize, next_hop: Ipv4Addr, p: Ipv4Packet, forwarded: bool) {
+        for f in self.fit_mtu(ctx, ifx, p, forwarded) {
+            self.output_one(ctx, ifx, next_hop, f, forwarded);
+        }
+    }
+
+    fn output_one(&mut self, ctx: &mut Ctx, ifx: usize, next_hop: Ipv4Addr, p: Ipv4Packet, forwarded: bool) {
         if self.is_broadcast_for(ifx, p.dst) {
             self.emit(ctx, ifx, MacAddr::BROADCAST, EtherPayload::Ipv4(p));
             return;
@@ -653,7 +677,7 @@ impl IpNode {
         true
     }
 
-    fn send_icmp_error(&mut self, ctx: &mut Ctx, in_ifx: usize, orig: &Ipv4Packet, kind: IcmpPacket) {
+    pub(crate) fn send_icmp_error(&mut self, ctx: &mut Ctx, in_ifx: usize, orig: &Ipv4Packet, kind: IcmpPacket) {
         if matches!(
             orig.payload,
             IpPayload::Icmp(IcmpPacket::DestUnreachable { .. } | IcmpPacket::TimeExceeded { .. })
@@ -667,7 +691,7 @@ impl IpNode {
         let original = bytes[..bytes.len().min(28)].to_vec();
         let icmp = match kind {
             IcmpPacket::TimeExceeded { .. } => IcmpPacket::TimeExceeded { original },
-            IcmpPacket::DestUnreachable { code, .. } => IcmpPacket::DestUnreachable { code, original },
+            IcmpPacket::DestUnreachable { code, mtu, .. } => IcmpPacket::DestUnreachable { code, original, mtu },
             other => other,
         };
         let src = self.ifaces[in_ifx].addr.map(|a| a.addr).unwrap_or(Ipv4Addr::UNSPECIFIED);
@@ -769,7 +793,7 @@ impl IpNode {
     // local delivery
     // ------------------------------------------------------------------
 
-    fn local_deliver(&mut self, ctx: &mut Ctx, ifx: usize, p: Ipv4Packet) {
+    pub(crate) fn local_deliver(&mut self, ctx: &mut Ctx, ifx: usize, p: Ipv4Packet) {
         let bcast = self.is_broadcast_for(ifx, p.dst);
         match &p.payload {
             IpPayload::Icmp(icmp) => match icmp {
@@ -797,7 +821,20 @@ impl IpNode {
                         IcmpPacket::DestUnreachable { code, .. } => unreach_name(*code).to_string(),
                         _ => unreachable!(),
                     };
+                    let what = match icmp {
+                        IcmpPacket::DestUnreachable { code: 4, mtu, .. } => format!("{what} (ネクストホップMTU {mtu})"),
+                        _ => what,
+                    };
                     ctx.log(Layer::L3, format!("ICMPエラー受信 from {}: {what}", p.src));
+                    if let IcmpPacket::DestUnreachable { code: 4, mtu, .. } = icmp {
+                        if original.len() >= 24 && original[9] == PROTO_TCP {
+                            let a = Ipv4Addr::new(original[12], original[13], original[14], original[15]);
+                            let b = Ipv4Addr::new(original[16], original[17], original[18], original[19]);
+                            let sp = u16::from_be_bytes([original[20], original[21]]);
+                            let dp = u16::from_be_bytes([original[22], original[23]]);
+                            self.tcp_path_mtu(ctx, (a.into(), sp, b.into(), dp), *mtu as usize);
+                        }
+                    }
                     if original.len() >= 28 && original[9] == PROTO_ICMP {
                         let id = u16::from_be_bytes([original[24], original[25]]);
                         let seq = u16::from_be_bytes([original[26], original[27]]);
@@ -832,7 +869,7 @@ impl IpNode {
                 }
                 if !bcast {
                     ctx.log(Layer::L4, format!("UDPポート {} は待ち受けていない → ICMP Port Unreachable", u.dst_port));
-                    self.send_icmp_error(ctx, ifx, &p, IcmpPacket::DestUnreachable { code: 3, original: vec![] });
+                    self.send_icmp_error(ctx, ifx, &p, IcmpPacket::DestUnreachable { code: 3, original: vec![], mtu: 0 });
                 }
             }
             IpPayload::Tcp(_) => {
@@ -846,6 +883,9 @@ impl IpNode {
                 } else {
                     ctx.log(Layer::L3, "OSPFが無効なインターフェース → 破棄".to_string());
                 }
+            }
+            IpPayload::Fragment(_) => {
+                ctx.log(Layer::L3, "再構築されていないフラグメント → 破棄".to_string());
             }
             IpPayload::Raw { proto, .. } => {
                 ctx.log(Layer::L3, format!("未対応プロトコル {proto} → 破棄"));
@@ -867,13 +907,52 @@ impl IpNode {
     }
 
     fn send_tcp(&mut self, ctx: &mut Ctx, key: ConnKey, seg: TcpSegment) {
-        let p = Ipv4Packet::new(key.0, key.2, IpPayload::Tcp(seg));
-        self.send_ip(ctx, p);
+        match (key.0, key.2) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                let mut p = Ipv4Packet::new(a, b, IpPayload::Tcp(seg));
+                p.df = true; // Path MTU Discovery
+                self.send_ip(ctx, p);
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) => self.send_tcp6(ctx, a, b, seg),
+            _ => {}
+        }
+    }
+
+    /// MSS we announce for a connection: outgoing interface MTU - 40.
+    pub(crate) fn tcp_mss(&self, dst: IpAddr) -> usize {
+        let mtu = match dst {
+            IpAddr::V4(d) => self.lookup(d).map(|h| self.ifaces[h.iface].mtu as usize),
+            IpAddr::V6(d) => self.lookup6(d).map(|h| self.ifaces[h.iface].mtu as usize),
+        };
+        let hdr = if dst.is_ipv6() { 60 } else { 40 };
+        mtu.unwrap_or(1500).saturating_sub(hdr).clamp(200, tcp::MSS)
+    }
+
+    /// ICMP "fragmentation needed" for one of our connections: lower the MSS
+    /// and resend what is in flight (RFC 1191).
+    fn tcp_path_mtu(&mut self, ctx: &mut Ctx, key: ConnKey, mtu: usize) {
+        let hdr = if key.0.is_ipv6() { 60 } else { 40 };
+        let Some((c, _)) = self.rt.conns.get_mut(&key) else { return };
+        let old = c.mss;
+        if c.reduce_mss(mtu.saturating_sub(hdr).max(68)) {
+            ctx.log(
+                Layer::L4,
+                format!(
+                    "Path MTU Discovery: 経路MTU {mtu} → TCP {}:{} の MSS を {old} から {} に下げて再送",
+                    key.2, key.3, c.mss
+                ),
+            );
+            self.poll_conn(ctx, key);
+        }
     }
 
     fn tcp_input(&mut self, ctx: &mut Ctx, p: Ipv4Packet) {
         let IpPayload::Tcp(seg) = p.payload else { return };
-        let key: ConnKey = (p.dst, seg.dst_port, p.src, seg.src_port);
+        let key: ConnKey = (p.dst.into(), seg.dst_port, p.src.into(), seg.src_port);
+        self.tcp_segment_in(ctx, key, seg);
+    }
+
+    pub(crate) fn tcp_segment_in(&mut self, ctx: &mut Ctx, key: ConnKey, seg: TcpSegment) {
         if let Some((mut conn, mut app)) = self.rt.conns.remove(&key) {
             let (segs, evs) = conn.on_segment(&seg, ctx.now);
             for s in segs {
@@ -885,12 +964,16 @@ impl IpNode {
         if seg.flags.has(TcpFlags::SYN) && !seg.flags.has(TcpFlags::ACK) {
             if let Some(app) = self.listening(seg.dst_port) {
                 let iss = self.rand();
-                let (conn, synack) = TcpConn::accept(key, iss, &seg, ctx.now);
+                let mss = self.tcp_mss(key.2);
+                let (conn, synack) = TcpConn::accept(key, iss, &seg, ctx.now, mss);
                 ctx.log(
                     Layer::L4,
                     format!(
-                        "TCP SYN受信 {}:{} → ポート {} は LISTEN → SYN+ACK を返送 (3ウェイハンドシェイク)",
-                        p.src, seg.src_port, seg.dst_port
+                        "TCP SYN受信 {}:{} (MSS {}) → ポート {} は LISTEN → SYN+ACK (MSS {mss}) を返送 (3ウェイハンドシェイク)",
+                        key.2,
+                        seg.src_port,
+                        seg.mss.map(|m| m.to_string()).unwrap_or("-".into()),
+                        seg.dst_port
                     ),
                 );
                 self.rt.conns.insert(key, (conn, app));
@@ -914,6 +997,7 @@ impl IpNode {
                     Layer::L4,
                     format!("TCP {}:{} ⇄ {}:{} 状態 {} → {}", key.0, key.1, key.2, key.3, a.name(), b.name()),
                 ),
+                TcpEvent::Info(t) => ctx.log(Layer::L4, format!("TCP {}:{} → {}:{} {t}", key.0, key.1, key.2, key.3)),
                 TcpEvent::Opened => actions.extend(self.app_open(ctx, key, app)),
                 TcpEvent::Data(d) => actions.extend(self.app_data(ctx, key, app, &d)),
                 TcpEvent::PeerClosed => actions.extend(self.app_peer_closed(ctx, key, app)),
@@ -943,11 +1027,13 @@ impl IpNode {
             self.send_tcp(ctx, key, s);
         }
         for ev in evs2 {
-            if let TcpEvent::StateChange(a, b) = ev {
-                ctx.log(
+            match ev {
+                TcpEvent::StateChange(a, b) => ctx.log(
                     Layer::L4,
                     format!("TCP {}:{} ⇄ {}:{} 状態 {} → {}", key.0, key.1, key.2, key.3, a.name(), b.name()),
-                );
+                ),
+                TcpEvent::Info(t) => ctx.log(Layer::L4, format!("TCP {}:{} → {}:{} {t}", key.0, key.1, key.2, key.3)),
+                _ => {}
             }
         }
         if !conn.is_closed() {
@@ -1072,7 +1158,7 @@ impl IpNode {
         let now = ctx.now;
         let out = match words.as_slice() {
             [] => String::new(),
-            ["help"] | ["?"] => "コマンド:\n  show ip interface | show ip route | show arp | show nat\n  show tcp | show dhcp | show acl | show dns\n  show ip ospf neighbor | show ip ospf database | show ip ospf interface\n  ping <IP|名前> [回数]\n  traceroute <IP|名前>\n  nslookup [-type=MX] <名前|IP> / dig <名前> [種別]\n  exit\n".into(),
+            ["help"] | ["?"] => "コマンド:\n  show ip interface | show ip route | show arp | show nat\n  show tcp | show dhcp | show acl | show dns\n  show ip ospf neighbor | show ip ospf database | show ip ospf interface\n  ping <IP|名前> [回数] [-l サイズ] [-f (DF)]\n  traceroute <IP|名前>\n  nslookup [-type=MX] <名前|IP> / dig <名前> [種別]\n  exit\n".into(),
             ["exit"] | ["quit"] | ["logout"] => return ("切断します。\n".into(), true, false),
             ["show", "ip", "int", ..] | ["show", "ip", "interface", ..] | ["show", "interfaces"] | ["ipconfig"] | ["ip", "a"] => {
                 self.show_interfaces()
@@ -1089,9 +1175,22 @@ impl IpNode {
             ["show", "ip", "ospf", "int", ..] | ["show", "ip", "ospf", "interface", ..] | ["show", "ip", "ospf"] => {
                 self.show_ospf_interfaces()
             }
-            ["ping", target, rest @ ..] => {
-                let count = rest.first().and_then(|c| c.parse().ok()).unwrap_or(4u16).clamp(1, 100);
-                let head = self.run_target(ctx, target, AfterResolve::Ping { count, notify: Some(key) });
+            ["ping", args @ ..] => {
+                let (mut count, mut size, mut df, mut target) = (4u16, 32usize, false, None);
+                let mut it = args.iter();
+                while let Some(a) = it.next() {
+                    match *a {
+                        "-n" | "-c" => count = it.next().and_then(|c| c.parse().ok()).unwrap_or(4),
+                        "-l" | "-s" | "size" => size = it.next().and_then(|c| c.parse().ok()).unwrap_or(32),
+                        "-f" | "df-bit" => df = true,
+                        x if target.is_none() => target = Some(x),
+                        x => count = x.parse().unwrap_or(4),
+                    }
+                }
+                let Some(target) = target else { return ("使い方: ping <IP|名前> [回数] [-l サイズ] [-f]\n".into(), false, false) };
+                let count = count.clamp(1, 100);
+                let size = size.min(65000);
+                let head = self.run_target(ctx, target, AfterResolve::Ping { count, size, df, notify: Some(key) });
                 return (head, false, true);
             }
             ["traceroute" | "tracert" | "trace", target] => {
@@ -1129,13 +1228,23 @@ impl IpNode {
     // ping / traceroute
     // ------------------------------------------------------------------
 
-    pub fn start_ping(&mut self, ctx: &mut Ctx, target: Ipv4Addr, count: u16, traceroute: bool, notify: Option<ConnKey>) -> String {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_ping(
+        &mut self,
+        ctx: &mut Ctx,
+        target: Ipv4Addr,
+        count: u16,
+        size: usize,
+        df: bool,
+        traceroute: bool,
+        notify: Option<ConnKey>,
+    ) -> String {
         self.rt.next_ping_id = self.rt.next_ping_id.wrapping_add(1).max(1);
         let id = (self.rt.next_ping_id as u32 * 97 + (self.rand() & 0xff)) as u16;
         let head = if traceroute {
             format!("traceroute {target} (最大30ホップ)\n")
         } else {
-            format!("ping {target}: 32 bytes x {count}\n")
+            format!("ping {target}: {size} bytes x {count}{}\n", if df { " (DF=1 分割禁止)" } else { "" })
         };
         ctx.log(Layer::App, head.trim_end().to_string());
         self.rt.pings.push(PingSession {
@@ -1145,6 +1254,8 @@ impl IpNode {
             sent: 0,
             received: 0,
             traceroute,
+            size,
+            df,
             next_send: ctx.now,
             outstanding: HashMap::new(),
             rtts: vec![],
@@ -1242,14 +1353,15 @@ impl IpNode {
                 let s = &mut self.rt.pings[i];
                 s.sent += 1;
                 let seq = s.sent;
-                let (id, target, tr) = (s.id, s.target, s.traceroute);
+                let (id, target, tr, size, df) = (s.id, s.target, s.traceroute, s.size, s.df);
                 s.outstanding.insert(seq, now);
                 s.next_send = if tr { now + PING_TIMEOUT } else { now + SEC };
                 let mut p = Ipv4Packet::new(
                     Ipv4Addr::UNSPECIFIED,
                     target,
-                    IpPayload::Icmp(IcmpPacket::EchoRequest { id, seq, data: b"abcdefghijklmnopqrstuvwabcdefghi".to_vec() }),
+                    IpPayload::Icmp(IcmpPacket::EchoRequest { id, seq, data: (0..size).map(|i| b'a' + (i % 23) as u8).collect() }),
                 );
+                p.df = df;
                 if tr {
                     p.ttl = seq as u8;
                 }
@@ -1308,9 +1420,10 @@ impl IpNode {
             }
         };
         let sport = self.ephemeral_port();
-        let key = (src, sport, dst, dport);
+        let key: ConnKey = (src.into(), sport, dst.into(), dport);
         let iss = self.rand();
-        let (conn, syn) = TcpConn::connect(key, iss, ctx.now);
+        let mss = self.tcp_mss(key.2);
+        let (conn, syn) = TcpConn::connect(key, iss, ctx.now, mss);
         ctx.log(Layer::L4, format!("TCP接続開始 {src}:{sport} → {dst}:{dport} (SYN送信, 状態 SYN_SENT)"));
         self.rt.conns.insert(key, (conn, app));
         self.send_tcp(ctx, key, syn);
@@ -1550,7 +1663,7 @@ impl IpNode {
             ctx.log(Layer::L2, format!("ARP解決失敗: {ip} が応答しない → {} 個のパケットを破棄", dead.len()));
             for d in dead {
                 if d.forwarded {
-                    self.send_icmp_error(ctx, d.iface, &d.pkt, IcmpPacket::DestUnreachable { code: 1, original: vec![] });
+                    self.send_icmp_error(ctx, d.iface, &d.pkt, IcmpPacket::DestUnreachable { code: 1, original: vec![], mtu: 0 });
                 }
             }
         }
@@ -1581,6 +1694,7 @@ impl IpNode {
             self.poll_conn(ctx, k);
         }
         self.run_pings(ctx);
+        self.frag_tick(ctx);
         self.ospf_tick(ctx);
         self.dns_tick(ctx);
         for k in std::mem::take(&mut self.rt.cli_finish) {
@@ -1710,6 +1824,9 @@ impl IpNode {
                 format!("{}:{}", c.key.2, c.key.3),
                 c.state.name()
             );
+            if matches!(c.state, crate::tcp::TcpState::Established | crate::tcp::TcpState::CloseWait | crate::tcp::TcpState::FinWait1) {
+                let _ = writeln!(s, "    {}", c.window_info());
+            }
         }
         let mut l = vec![];
         if self.services.echo {
