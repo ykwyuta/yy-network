@@ -22,6 +22,7 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("pvst", "Rapid-PVST+: VLANごとのスパニングツリーで負荷分散"),
     ("ospf", "OSPF: 4台のルータが経路を交換"),
     ("ospf-area", "OSPF マルチエリア: DR/BDR選出・ABR・外部経路"),
+    ("rip", "RIPv2: 距離ベクタ型ルーティングとポイズンリバース"),
 ];
 
 pub fn build(name: &str) -> Network {
@@ -34,6 +35,7 @@ pub fn build(name: &str) -> Network {
         "stp" => stp(),
         "ospf" => ospf(),
         "ospf-area" => ospf_area(),
+        "rip" => rip(),
         "pvst" => pvst(),
         _ => nat(),
     }
@@ -450,6 +452,28 @@ fn ospf() -> Network {
     n.link(r2, 1, r3, 2);
     n.link(r3, 1, r4, 2);
     n.link(r4, 1, r1, 2);
+    n
+}
+
+/// RIPv2 on the same ring as the OSPF preset (timers shortened for the demo).
+fn rip() -> Network {
+    let mut n = ospf();
+    for d in n.devices.values_mut() {
+        if let Some(node) = d.ip.as_mut() {
+            if node.ospf.enabled {
+                node.ospf = Default::default();
+                node.rip.enabled = true;
+                node.rip.update = 10;
+                node.rip.invalid = 60;
+                node.rip.flush = 80;
+                for i in node.ifaces.iter_mut() {
+                    i.rip = i.ospf;
+                    i.ospf = false;
+                    i.ospf_p2p = false;
+                }
+            }
+        }
+    }
     n
 }
 

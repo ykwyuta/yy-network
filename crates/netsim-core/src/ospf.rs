@@ -672,7 +672,8 @@ impl RouteKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OspfRoute {
     pub dest: Ipv4Cidr,
-    pub next_hop: Ipv4Addr,
+    /// Equal-cost next hops (ECMP), sorted.
+    pub next_hops: Vec<Ipv4Addr>,
     pub cost: u32,
     /// Router that advertised the destination (or the ABR / ASBR).
     pub via_router: Ipv4Addr,
@@ -1892,7 +1893,7 @@ impl IpNode {
         let areas = self.rt.ospf.areas();
         let abr = areas.len() >= 2;
         // border routers reachable inside each area: (area, rid) → (cost, next hop)
-        let mut borders: HashMap<(u32, Ipv4Addr), (u32, Ipv4Addr, bool, bool)> = HashMap::new();
+        let mut borders: HashMap<(u32, Ipv4Addr), (u32, Vec<Ipv4Addr>, bool, bool)> = HashMap::new();
         let mut intra: BTreeMap<(u32, u8), OspfRoute> = BTreeMap::new();
         for o in self.rt.ospf.ifaces.iter().filter(|o| o.up()) {
             if let Some(a) = o.addr {
@@ -1932,23 +1933,34 @@ impl IpNode {
                 }
             };
             // next hop: (interface, gateway) — gateway 0.0.0.0 = directly attached
-            let mut dist: HashMap<V, (u32, Option<(usize, Ipv4Addr)>)> = HashMap::new();
+            // Each vertex keeps the set of equal-cost first hops (ECMP).
+            let mut dist: HashMap<V, (u32, Vec<(usize, Ipv4Addr)>)> = HashMap::new();
             let mut done: BTreeSet<V> = BTreeSet::new();
             let mut heap = BinaryHeap::new();
-            dist.insert(V::R(me), (0, None));
+            dist.insert(V::R(me), (0, vec![]));
             heap.push(Reverse((0u32, V::R(me))));
             while let Some(Reverse((d, u))) = heap.pop() {
                 if !done.insert(u) {
                     continue;
                 }
-                let nh_u = dist[&u].1;
-                let mut relax = |v: V, nd: u32, nh: Option<(usize, Ipv4Addr)>, heap: &mut BinaryHeap<Reverse<(u32, V)>>| {
-                    if nh.is_none() || done.contains(&v) {
+                let nh_u = dist[&u].1.clone();
+                let mut relax = |v: V, nd: u32, nh: Vec<(usize, Ipv4Addr)>, heap: &mut BinaryHeap<Reverse<(u32, V)>>| {
+                    if nh.is_empty() || done.contains(&v) {
                         return;
                     }
-                    if dist.get(&v).map(|x| nd < x.0).unwrap_or(true) {
-                        dist.insert(v, (nd, nh));
-                        heap.push(Reverse((nd, v)));
+                    match dist.get_mut(&v) {
+                        Some(x) if nd == x.0 => {
+                            for h in nh {
+                                if !x.1.contains(&h) {
+                                    x.1.push(h);
+                                }
+                            }
+                        }
+                        Some(x) if nd > x.0 => {}
+                        _ => {
+                            dist.insert(v, (nd, nh));
+                            heap.push(Reverse((nd, v)));
+                        }
                     }
                 };
                 match u {
@@ -1963,9 +1975,9 @@ impl IpNode {
                                     let nh = if r == me {
                                         self.rt.ospf.ifaces.iter().position(|o| o.up() && o.my_ip() == l.data).and_then(|i| {
                                             self.rt.ospf.neighbors.get(&(i, l.id)).filter(|n| n.state == NbrState::Full).map(|n| (i, n.ip))
-                                        })
+                                        }).into_iter().collect()
                                     } else {
-                                        nh_u
+                                        nh_u.clone()
                                     };
                                     relax(V::R(l.id), nd, nh, &mut heap);
                                 }
@@ -1975,9 +1987,9 @@ impl IpNode {
                                         continue;
                                     }
                                     let nh = if r == me {
-                                        self.rt.ospf.ifaces.iter().position(|o| o.up() && o.my_ip() == l.data).map(|i| (i, ZERO))
+                                        self.rt.ospf.ifaces.iter().position(|o| o.up() && o.my_ip() == l.data).map(|i| (i, ZERO)).into_iter().collect()
                                     } else {
-                                        nh_u
+                                        nh_u.clone()
                                     };
                                     relax(V::N(l.id), nd, nh, &mut heap);
                                 }
@@ -1992,27 +2004,35 @@ impl IpNode {
                                 continue;
                             }
                             let Some(back) = rlinks(r).iter().find(|b| b.kind == LinkType::Transit && b.id == n) else { continue };
-                            let nh = match nh_u {
-                                Some((i, gw)) if gw == ZERO => Some((i, back.data)),
-                                x => x,
-                            };
+                            let nh = nh_u.iter().map(|&(i, gw)| if gw == ZERO { (i, back.data) } else { (i, gw) }).collect();
                             relax(V::R(r), d, nh, &mut heap);
                         }
                     }
                 }
             }
-            let mut add = |res: &mut SpfResult, dest: Ipv4Cidr, cost: u32, nh: Option<(usize, Ipv4Addr)>, adv: Ipv4Addr| {
+            let mut add = |res: &mut SpfResult, dest: Ipv4Cidr, cost: u32, nh: &[(usize, Ipv4Addr)], adv: Ipv4Addr| {
                 let key = (u32::from(dest.network()), dest.prefix);
                 let e = res.area_nets.entry(key).or_insert((u32::MAX, area));
                 if cost < e.0 {
                     *e = (cost, area);
                 }
-                let Some((_, gw)) = nh else { return };
-                if gw == ZERO || connected.contains(&dest) {
+                let gws = gw_list(nh);
+                if gws.is_empty() || nh.iter().any(|h| h.1 == ZERO) || connected.contains(&dest) {
                     return;
                 }
-                if intra.get(&key).map(|o| cost < o.cost).unwrap_or(true) {
-                    intra.insert(key, OspfRoute { dest, next_hop: gw, cost, via_router: adv, kind: RouteKind::Intra, area });
+                match intra.get_mut(&key) {
+                    Some(o) if cost == o.cost => {
+                        for g in gws {
+                            if !o.next_hops.contains(&g) {
+                                o.next_hops.push(g);
+                            }
+                        }
+                        o.next_hops.sort();
+                    }
+                    Some(o) if cost > o.cost => {}
+                    _ => {
+                        intra.insert(key, OspfRoute { dest, next_hops: gws, cost, via_router: adv, kind: RouteKind::Intra, area });
+                    }
                 }
             };
             let mut order: Vec<_> = dist.iter().filter(|(v, _)| done.contains(v)).collect();
@@ -2023,20 +2043,21 @@ impl IpNode {
                         if let Some(l) = networks.get(n) {
                             if let LsaBody::Network { mask, .. } = &l.body {
                                 let dest = Ipv4Cidr::new(*n, prefix_of(*mask)).net();
-                                add(&mut res, dest, *d, *nh, l.adv);
+                                add(&mut res, dest, *d, nh, l.adv);
                             }
                         }
                     }
                     V::R(r) => {
                         for l in rlinks(*r).iter().filter(|l| l.kind == LinkType::Stub) {
                             let dest = Ipv4Cidr::new(l.id, prefix_of(l.data)).net();
-                            let nh = if *r == me { Some((0, ZERO)) } else { *nh };
-                            add(&mut res, dest, d + l.metric as u32, nh, *r);
+                            let nh: Vec<(usize, Ipv4Addr)> = if *r == me { vec![(0, ZERO)] } else { nh.clone() };
+                            add(&mut res, dest, d + l.metric as u32, &nh, *r);
                         }
                         if *r != me {
-                            if let (Some(LsaBody::Router { abr, asbr, .. }), Some((_, gw))) = (routers.get(r).map(|l| &l.body), nh) {
+                            let gws = gw_list(nh);
+                            if let (Some(LsaBody::Router { abr, asbr, .. }), false) = (routers.get(r).map(|l| &l.body), gws.is_empty()) {
                                 if *abr || *asbr {
-                                    borders.insert((area, *r), (*d, *gw, *abr, *asbr));
+                                    borders.insert((area, *r), (*d, gws, *abr, *asbr));
                                 }
                                 if *asbr {
                                     let e = res.asbrs.entry(*r).or_insert((u32::MAX, area));
@@ -2053,12 +2074,12 @@ impl IpNode {
         // inter-area routes (an ABR only looks at the backbone's summaries)
         let examine: Vec<u32> = if abr { areas.iter().copied().filter(|a| *a == 0).collect() } else { areas.iter().copied().collect() };
         let mut inter: BTreeMap<(u32, u8), OspfRoute> = BTreeMap::new();
-        let mut asbr_inter: HashMap<Ipv4Addr, (u32, Ipv4Addr)> = HashMap::new();
+        let mut asbr_inter: HashMap<Ipv4Addr, (u32, Vec<Ipv4Addr>)> = HashMap::new();
         for ((s, k), e) in &self.rt.ospf.lsdb {
             if !examine.contains(s) || !live(e) || k.2 == me {
                 continue;
             }
-            let Some(&(bc, gw, is_abr, _)) = borders.get(&(*s, k.2)) else { continue };
+            let Some((bc, gw, is_abr, _)) = borders.get(&(*s, k.2)).cloned() else { continue };
             if !is_abr {
                 continue;
             }
@@ -2070,8 +2091,19 @@ impl IpNode {
                         continue;
                     }
                     let cost = bc + metric;
-                    if inter.get(&key).map(|o| cost < o.cost).unwrap_or(true) {
-                        inter.insert(key, OspfRoute { dest, next_hop: gw, cost, via_router: k.2, kind: RouteKind::Inter, area: *s });
+                    match inter.get_mut(&key) {
+                        Some(o) if o.cost == cost => {
+                            for g in &gw {
+                                if !o.next_hops.contains(g) {
+                                    o.next_hops.push(*g);
+                                }
+                            }
+                            o.next_hops.sort();
+                        }
+                        Some(o) if o.cost < cost => {}
+                        _ => {
+                            inter.insert(key, OspfRoute { dest, next_hops: gw, cost, via_router: k.2, kind: RouteKind::Inter, area: *s });
+                        }
                     }
                 }
                 LsaBody::AsbrSummary { metric } if *metric < LS_INFINITY => {
@@ -2099,9 +2131,9 @@ impl IpNode {
             let reach = borders
                 .iter()
                 .filter(|((_, r), v)| *r == k.2 && v.3)
-                .map(|(_, v)| (v.0, v.1))
+                .map(|(_, v)| (v.0, v.1.clone()))
                 .min_by_key(|x| x.0)
-                .or_else(|| asbr_inter.get(&k.2).copied());
+                .or_else(|| asbr_inter.get(&k.2).cloned());
             let Some((ac, gw)) = reach else { continue };
             let dest = Ipv4Cidr::new(k.1, prefix_of(*mask)).net();
             let key = (u32::from(dest.network()), dest.prefix);
@@ -2109,7 +2141,7 @@ impl IpNode {
                 continue;
             }
             let (kind, cost) = if *e2 { (RouteKind::E2, *metric) } else { (RouteKind::E1, ac + metric) };
-            let cand = (OspfRoute { dest, next_hop: gw, cost, via_router: k.2, kind, area: 0 }, ac);
+            let cand = (OspfRoute { dest, next_hops: gw, cost, via_router: k.2, kind, area: 0 }, ac);
             let better = match ext.get(&key) {
                 None => true,
                 Some((o, oac)) => (cand.0.kind, cand.0.cost, cand.1) < (o.kind, o.cost, *oac),
@@ -2133,8 +2165,8 @@ impl IpNode {
         let mut diff = Vec::new();
         for r in &routes {
             match old.iter().find(|o| o.dest == r.dest) {
-                None => diff.push(format!("+{} {} via {} (コスト {})", r.kind.code(), r.dest, r.next_hop, r.cost)),
-                Some(o) if o != r => diff.push(format!("~{} {} via {} (コスト {})", r.kind.code(), r.dest, r.next_hop, r.cost)),
+                None => diff.push(format!("+{} {} via {} (コスト {})", r.kind.code(), r.dest, join_ips(&r.next_hops), r.cost)),
+                Some(o) if o != r => diff.push(format!("~{} {} via {} (コスト {})", r.kind.code(), r.dest, join_ips(&r.next_hops), r.cost)),
                 _ => {}
             }
         }
@@ -2317,4 +2349,15 @@ mod tests {
         assert_eq!(compare(INITIAL_SEQ, 10, INITIAL_SEQ, 2000), Ordering::Greater);
         assert_eq!(compare(INITIAL_SEQ, 10, INITIAL_SEQ, 20), Ordering::Equal);
     }
+}
+
+fn gw_list(nh: &[(usize, Ipv4Addr)]) -> Vec<Ipv4Addr> {
+    let mut v: Vec<Ipv4Addr> = nh.iter().map(|h| h.1).filter(|g| *g != ZERO).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+pub(crate) fn join_ips(v: &[Ipv4Addr]) -> String {
+    v.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" / ")
 }

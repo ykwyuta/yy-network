@@ -41,6 +41,9 @@ pub struct L3Iface {
     /// OSPF runs on this interface.
     #[serde(default)]
     pub ospf: bool,
+    /// RIP runs on this interface.
+    #[serde(default)]
+    pub rip: bool,
     #[serde(default = "default_ospf_cost")]
     pub ospf_cost: u16,
     /// OSPF area of this interface (0 = backbone).
@@ -83,6 +86,7 @@ impl L3Iface {
             acl_out: None,
             enabled: true,
             ospf: false,
+            rip: false,
             ospf_cost: 10,
             ospf_area: 0,
             ospf_priority: 1,
@@ -202,6 +206,7 @@ pub struct IpRuntime {
     rng: u64,
     next_ping_id: u16,
     pub ospf: crate::ospf::OspfRuntime,
+    pub rip: crate::rip::RipRuntime,
     pub dns: crate::resolver::DnsRuntime,
     /// CLI sessions whose background command finished: print the prompt.
     pub(crate) cli_finish: Vec<ConnKey>,
@@ -227,6 +232,8 @@ pub struct IpNode {
     pub bridge: Vec<crate::bridge::BridgeMapping>,
     #[serde(default)]
     pub ospf: crate::ospf::OspfConfig,
+    #[serde(default)]
+    pub rip: crate::rip::RipConfig,
     /// Resolver: DNS server this node asks.
     #[serde(default)]
     pub dns_server: Option<Ipv4Addr>,
@@ -324,66 +331,6 @@ impl IpNode {
     // routing
     // ------------------------------------------------------------------
 
-    /// Longest-prefix-match route lookup.
-    pub fn lookup(&self, dst: Ipv4Addr) -> Option<RouteHit> {
-        let mut best: Option<(u8, RouteHit)> = None;
-        for (i, ifc) in self.ifaces.iter().enumerate() {
-            if !ifc.enabled {
-                continue;
-            }
-            if let Some(a) = ifc.addr {
-                if a.contains(dst) && best.as_ref().map(|b| a.prefix > b.0).unwrap_or(true) {
-                    best = Some((
-                        a.prefix,
-                        RouteHit { iface: i, next_hop: dst, desc: format!("C {} 直接接続 {}", a.net(), ifc.name) },
-                    ));
-                }
-            }
-        }
-        for r in &self.routes {
-            if !r.dest.contains(dst) {
-                continue;
-            }
-            if best.as_ref().map(|b| r.dest.prefix <= b.0).unwrap_or(false) {
-                continue;
-            }
-            // resolve next hop to a connected interface
-            let via = self.ifaces.iter().enumerate().filter(|(_, i)| i.enabled).find_map(|(i, ifc)| {
-                ifc.addr.filter(|a| a.contains(r.next_hop)).map(|_| i)
-            });
-            if let Some(i) = via {
-                let kind = if r.dest.prefix == 0 { "S* デフォルト" } else { "S スタティック" };
-                best = Some((
-                    r.dest.prefix,
-                    RouteHit {
-                        iface: i,
-                        next_hop: r.next_hop,
-                        desc: format!("{kind} {} via {}", r.dest.net(), r.next_hop),
-                    },
-                ));
-            }
-        }
-        for r in &self.rt.ospf.routes {
-            if !r.dest.contains(dst) || best.as_ref().map(|b| r.dest.prefix <= b.0).unwrap_or(false) {
-                continue;
-            }
-            let via = self.ifaces.iter().enumerate().filter(|(_, i)| i.enabled).find_map(|(i, ifc)| {
-                ifc.addr.filter(|a| a.contains(r.next_hop)).map(|_| i)
-            });
-            if let Some(i) = via {
-                best = Some((
-                    r.dest.prefix,
-                    RouteHit {
-                        iface: i,
-                        next_hop: r.next_hop,
-                        desc: format!("{} {} via {} [110/{}]", r.kind.code(), r.dest.net(), r.next_hop, r.cost),
-                    },
-                ));
-            }
-        }
-        best.map(|b| b.1)
-    }
-
     // ------------------------------------------------------------------
     // ingress
     // ------------------------------------------------------------------
@@ -419,10 +366,13 @@ impl IpNode {
         if frame.dst == crate::stp::STP_MAC || frame.dst == crate::stp::PVST_MAC {
             return; // BPDUs are for bridges: a host NIC ignores them silently
         }
-        if ospf_mc && !(self.ospf.enabled && self.ifaces[ifx].ospf) {
+        let rip_mc = frame.dst == crate::rip::RIP_MAC;
+        if (ospf_mc && !(self.ospf.enabled && self.ifaces[ifx].ospf))
+            || (rip_mc && !(self.rip.enabled && self.ifaces[ifx].rip))
+        {
             return; // multicast we did not join: NIC filters it silently
         }
-        if frame.dst != my_mac && !frame.dst.is_broadcast() && !ospf_mc {
+        if frame.dst != my_mac && !frame.dst.is_broadcast() && !ospf_mc && !rip_mc {
             ctx.log(
                 Layer::L2,
                 format!("宛先MAC {} は自分({})宛てではない → NICで破棄", frame.dst, my_mac),
@@ -533,6 +483,8 @@ impl IpNode {
                 && self.ifaces[ifx].ospf
             {
                 self.local_deliver(ctx, ifx, p);
+            } else if p.dst == crate::rip::RIP_GROUP && self.rip.enabled && self.ifaces[ifx].rip {
+                self.local_deliver(ctx, ifx, p);
             }
             return; // multicast is never routed here
         }
@@ -558,7 +510,7 @@ impl IpNode {
             self.send_icmp_error(ctx, in_ifx, &p, IcmpPacket::TimeExceeded { original: vec![] });
             return;
         }
-        let Some(hit) = self.lookup(p.dst) else {
+        let Some(hit) = self.lookup_from(Some(p.src), p.dst) else {
             ctx.log(Layer::L3, format!("宛先 {} へのルートなし → ICMP Network Unreachable", p.dst));
             self.send_icmp_error(ctx, in_ifx, &p, IcmpPacket::DestUnreachable { code: 0, original: vec![], mtu: 0 });
             return;
@@ -651,7 +603,7 @@ impl IpNode {
             self.local_deliver(ctx, ifx, p);
             return true;
         }
-        let Some(hit) = self.lookup(p.dst) else {
+        let Some(hit) = self.lookup_from((!p.src.is_unspecified()).then_some(p.src), p.dst) else {
             ctx.log(Layer::L3, format!("宛先 {} へのルートがない (デフォルトゲートウェイ未設定?) → 送信不可", p.dst));
             return false;
         };
@@ -852,6 +804,9 @@ impl IpNode {
                             self.dhcp_server_input(ctx, ifx, m);
                         }
                     }
+                    return;
+                }
+                if self.rip_input(ctx, ifx, &p, u) {
                     return;
                 }
                 if !bcast && self.dns_udp_input(ctx, &p, u) {
@@ -1158,7 +1113,7 @@ impl IpNode {
         let now = ctx.now;
         let out = match words.as_slice() {
             [] => String::new(),
-            ["help"] | ["?"] => "コマンド:\n  show ip interface | show ip route | show arp | show nat\n  show tcp | show dhcp | show acl | show dns\n  show ip ospf neighbor | show ip ospf database | show ip ospf interface\n  ping <IP|名前> [回数] [-l サイズ] [-f (DF)]\n  traceroute <IP|名前>\n  nslookup [-type=MX] <名前|IP> / dig <名前> [種別]\n  exit\n".into(),
+            ["help"] | ["?"] => "コマンド:\n  show ip interface | show ip route | show arp | show nat\n  show tcp | show dhcp | show acl | show dns\n  show ip ospf neighbor | show ip ospf database | show ip ospf interface\n  show ip rip | show ip bgp | show ip bgp summary\n  ping <IP|名前> [回数] [-l サイズ] [-f (DF)]\n  traceroute <IP|名前>\n  nslookup [-type=MX] <名前|IP> / dig <名前> [種別]\n  exit\n".into(),
             ["exit"] | ["quit"] | ["logout"] => return ("切断します。\n".into(), true, false),
             ["show", "ip", "int", ..] | ["show", "ip", "interface", ..] | ["show", "interfaces"] | ["ipconfig"] | ["ip", "a"] => {
                 self.show_interfaces()
@@ -1170,6 +1125,7 @@ impl IpNode {
             ["show", "dhcp"] => self.show_dhcp(now),
             ["show", "acl"] | ["show", "access-lists"] => self.show_acl(),
             ["show", "dns"] | ["show", "hosts"] => self.show_dns(now),
+            ["show", "ip", "rip", ..] => self.show_rip(now),
             ["show", "ip", "ospf", "nei", ..] | ["show", "ip", "ospf", "neighbor", ..] => self.show_ospf_neighbors(now),
             ["show", "ip", "ospf", "data", ..] | ["show", "ip", "ospf", "database", ..] => self.show_ospf_database(now),
             ["show", "ip", "ospf", "int", ..] | ["show", "ip", "ospf", "interface", ..] | ["show", "ip", "ospf"] => {
@@ -1696,6 +1652,7 @@ impl IpNode {
         self.run_pings(ctx);
         self.frag_tick(ctx);
         self.ospf_tick(ctx);
+        self.rip_tick(ctx);
         self.dns_tick(ctx);
         for k in std::mem::take(&mut self.rt.cli_finish) {
             if let Some((c, App::Cli(st))) = self.rt.conns.get_mut(&k) {
@@ -1730,39 +1687,6 @@ impl IpNode {
                 format!("{:?}", i.nat),
                 i.acl_in.as_deref().unwrap_or("-"),
                 i.acl_out.as_deref().unwrap_or("-")
-            );
-        }
-        s
-    }
-
-    pub fn show_routes(&self) -> String {
-        let mut s = String::from("コード: C 直接接続, S スタティック, * デフォルト, O OSPF (IA エリア間, E1/E2 外部)\n");
-        for i in &self.ifaces {
-            if let (Some(a), true) = (i.addr, i.enabled) {
-                let _ = writeln!(s, "C    {:<18} 直接接続 {}", a.net().to_string(), i.name);
-            }
-        }
-        for r in &self.routes {
-            let via = self.lookup(r.next_hop).map(|h| self.ifaces[h.iface].name.clone()).unwrap_or("到達不能".into());
-            let _ = writeln!(
-                s,
-                "{}   {:<18} via {} ({via})",
-                if r.dest.prefix == 0 { "S*" } else { "S " },
-                r.dest.net().to_string(),
-                r.next_hop
-            );
-        }
-        for r in &self.rt.ospf.routes {
-            let via = self.lookup(r.next_hop).map(|h| self.ifaces[h.iface].name.clone()).unwrap_or("到達不能".into());
-            let _ = writeln!(
-                s,
-                "{:<5}{:<18} via {} [110/{}] ({via}, 広告元 {}{})",
-                r.kind.code(),
-                r.dest.net().to_string(),
-                r.next_hop,
-                r.cost,
-                r.via_router,
-                r.kind.note()
             );
         }
         s

@@ -609,3 +609,50 @@ fn tcp_path_mtu_discovery() {
     // no router had to fragment TCP (DF set)
     assert!(!has(&n, "R2", "個のフラグメントに分割"));
 }
+
+#[test]
+fn rip_learns_routes_and_reroutes() {
+    let mut n = presets::build("rip");
+    run(&mut n, 25);
+    let r1 = n.device_by_name("R1").unwrap();
+    let routes = n.devices[&r1].ip.as_ref().unwrap().show_routes();
+    assert!(routes.contains("R    192.168.3.0/24"), "{routes}\n{:#?}", logs(&n, "R1"));
+    assert!(routes.contains("[120/2]"), "{routes}");
+    assert!(routes.contains("R    10.0.23.0/30"), "{routes}");
+    let pc1 = n.device_by_name("PC1").unwrap();
+    n.ping(pc1, "192.168.3.11", 2);
+    run(&mut n, 4);
+    assert!(has(&n, "PC1", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC1"));
+    // poison reverse: R2 advertises R1's LAN back to R1 as unreachable
+    assert!(has(&n, "R1", "RIP: 10.0.12.2 から Response"), "{:#?}", logs(&n, "R1"));
+
+    // which way does R1 go? cut that link
+    let first = n.devices[&r1].ip.as_ref().unwrap().lookup(ip("10.0.23.1")).unwrap().next_hop;
+    let (peer, other) = if first == ip("10.0.12.2") { ("R2", ip("10.0.41.1")) } else { ("R4", ip("10.0.12.2")) };
+    let l = link_between(&n, "R1", peer);
+    n.links.get_mut(&l).unwrap().up = false;
+    run(&mut n, 15);
+    assert!(has(&n, "R1", "トリガードアップデート"));
+    let rt = n.devices[&r1].ip.as_ref().unwrap();
+    let hit = rt.lookup(ip("192.168.3.11")).unwrap();
+    assert_eq!(hit.next_hop, other, "{}\n{}", rt.show_routes(), rt.show_rip(n.rt.now));
+    n.ping(pc1, "192.168.3.11", 2);
+    run(&mut n, 4);
+    let l = logs(&n, "PC1");
+    assert_eq!(l.iter().filter(|s| s.contains("受信 2, 損失 0%")).count(), 2, "{l:#?}");
+}
+
+#[test]
+fn rip_invalid_timer_expires_silent_neighbour() {
+    let mut n = presets::build("rip");
+    run(&mut n, 25);
+    // R3 stops speaking RIP without any link going down
+    let r3 = n.device_by_name("R3").unwrap();
+    n.ip_mut(r3).unwrap().rip.enabled = false;
+    run(&mut n, 90);
+    assert!(has(&n, "R2", "invalidタイマー"), "{:#?}", logs(&n, "R2"));
+    assert!(has(&n, "R2", "flushタイマー"));
+    let r1 = n.device_by_name("R1").unwrap();
+    let routes = n.devices[&r1].ip.as_ref().unwrap().show_routes();
+    assert!(!routes.contains("192.168.3.0"), "{routes}");
+}

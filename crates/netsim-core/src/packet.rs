@@ -254,6 +254,8 @@ impl EthernetFrame {
                             format!("DHCP {} xid=0x{:08x}", d.msg_type_name(), d.xid)
                         } else if let Some(d) = dns_of(u) {
                             d.summary()
+                        } else if let Some(r) = crate::rip::RipMessage::of(u) {
+                            r.summary()
                         } else {
                             format!(
                                 "UDP {} → {} len={}",
@@ -399,6 +401,8 @@ impl EthernetFrame {
                             out.push(("L7 DHCP".into(), d.describe()));
                         } else if let Some(d) = dns_of(u) {
                             out.push(("L7 DNS".into(), d.describe()));
+                        } else if let Some(r) = crate::rip::RipMessage::of(u) {
+                            out.push(("RIPv2".into(), r.describe()));
                         } else if !u.payload.is_empty() {
                             out.push(("L7 データ".into(), vec![preview(&u.payload)]));
                         }
