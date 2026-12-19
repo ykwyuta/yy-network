@@ -3,13 +3,13 @@
 
 use crate::bridge::{BridgeIn, BridgeOut, BridgeRuntime};
 use crate::device::{Ctx, Device, DeviceId, DeviceType};
+use crate::resolver::AfterResolve;
 use crate::ipnode::IpNode;
 use crate::packet::EthernetFrame;
 use crate::{SimTime, MS};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
-use std::net::Ipv4Addr;
 
 pub type LinkId = u32;
 
@@ -246,6 +246,18 @@ impl Network {
                 }
             }
         }
+        for d in self.devices.values_mut() {
+            let id = d.id;
+            let n = d.ports.len();
+            if let Some(sw) = &mut d.switch {
+                if sw.bridge_mac == crate::addr::MacAddr::ZERO {
+                    sw.bridge_mac = crate::addr::MacAddr::generate(id, 0);
+                }
+                while sw.stp.ports.len() < n {
+                    sw.stp.ports.push(Default::default());
+                }
+            }
+        }
         let max = self.devices.keys().chain(self.links.keys()).copied().max().unwrap_or(0);
         self.next_id = self.next_id.max(max + 1);
         self.rt.revision += 1;
@@ -281,6 +293,7 @@ impl Network {
         for d in self.devices.values_mut() {
             if let Some(sw) = &mut d.switch {
                 sw.mac_table.clear();
+                sw.stp_rt = Default::default();
             }
             if let Some(ip) = &mut d.ip {
                 ip.rt = Default::default();
@@ -453,6 +466,11 @@ impl Network {
         let dev = self.devices.get_mut(&id)?;
         let mut ctx = Ctx::new(self.rt.now);
         ctx.dev_name = dev.name.clone();
+        ctx.port_up = dev
+            .ports
+            .iter()
+            .map(|p| p.enabled && p.link.and_then(|l| self.links.get(&l)).map(|l| l.up).unwrap_or(false))
+            .collect();
         let r = f(dev, &mut ctx);
         dev.flush_ip(&mut ctx);
         for (layer, text) in ctx.logs {
@@ -557,20 +575,34 @@ impl Network {
     // user actions
     // ------------------------------------------------------------------
 
-    pub fn ping(&mut self, dev: DeviceId, target: Ipv4Addr, count: u16) {
+    /// Ping `target` (IP address or host name) from `dev`.
+    pub fn ping(&mut self, dev: DeviceId, target: impl std::fmt::Display, count: u16) {
+        let t = target.to_string();
         self.run_ip(dev, |ip, ctx| {
-            ip.start_ping(ctx, target, count, false, None);
+            ip.run_target(ctx, &t, AfterResolve::Ping { count, notify: None });
         });
     }
 
-    pub fn traceroute(&mut self, dev: DeviceId, target: Ipv4Addr) {
+    pub fn traceroute(&mut self, dev: DeviceId, target: impl std::fmt::Display) {
+        let t = target.to_string();
         self.run_ip(dev, |ip, ctx| {
-            ip.start_ping(ctx, target, 30, true, None);
+            ip.run_target(ctx, &t, AfterResolve::Trace { notify: None });
         });
     }
 
-    pub fn http_get(&mut self, dev: DeviceId, target: Ipv4Addr, port: u16) {
-        self.run_ip(dev, |ip, ctx| ip.http_get(ctx, target, port, "/"));
+    pub fn http_get(&mut self, dev: DeviceId, target: impl std::fmt::Display, port: u16) {
+        let t = target.to_string();
+        self.run_ip(dev, |ip, ctx| {
+            ip.run_target(ctx, &t, AfterResolve::Http { port, path: "/".into() });
+        });
+    }
+
+    /// Resolve a name through DNS (result appears in the log).
+    pub fn nslookup(&mut self, dev: DeviceId, name: impl std::fmt::Display) {
+        let t = name.to_string();
+        self.run_ip(dev, |ip, ctx| {
+            ip.run_target(ctx, &t, AfterResolve::Lookup { notify: None });
+        });
     }
 
     pub fn dhcp_renew(&mut self, dev: DeviceId, iface: usize) {

@@ -217,3 +217,125 @@ fn trace_ids_are_contiguous() {
     let last = n.rt.trace.back().unwrap().id;
     assert_eq!(n.trace_get(last).unwrap().id, last);
 }
+
+fn link_between(n: &Network, a: &str, b: &str) -> u32 {
+    let (a, b) = (n.device_by_name(a).unwrap(), n.device_by_name(b).unwrap());
+    let l = n
+        .links
+        .values()
+        .find(|l| (l.a.0 == a && l.b.0 == b) || (l.a.0 == b && l.b.0 == a))
+        .unwrap();
+    l.id
+}
+
+fn stp_states(n: &Network) -> Vec<(String, usize, netsim_core::stp::PortState, netsim_core::stp::PortRole)> {
+    let mut v = Vec::new();
+    for d in n.devices.values() {
+        if let Some(sw) = &d.switch {
+            for p in 0..d.ports.len() {
+                if d.ports[p].link.is_some() {
+                    v.push((d.name.clone(), p, sw.port_state(p), sw.stp_rt.ports[p].role));
+                }
+            }
+        }
+    }
+    v
+}
+
+#[test]
+fn stp_breaks_loop_and_reconverges() {
+    use netsim_core::stp::{PortRole, PortState};
+    let mut n = presets::build("stp");
+    run(&mut n, 30);
+    let st = stp_states(&n);
+    let blocked: Vec<_> = st.iter().filter(|s| s.2 == PortState::Blocking).collect();
+    assert_eq!(blocked.len(), 1, "{st:#?}");
+    // SW1 (priority 4096) is the root, so the blocked port is on the SW2-SW3 link
+    let sw1 = n.device_by_name("SW1").unwrap();
+    assert!(n.devices[&sw1].switch.as_ref().unwrap().is_root_bridge());
+    assert_eq!(blocked[0].3, PortRole::Alternate);
+    assert_ne!(blocked[0].0, "SW1");
+
+    let sent_before = n.rt.frames_sent;
+    let pc1 = n.device_by_name("PC1").unwrap();
+    n.ping(pc1, "192.168.10.12", 3);
+    run(&mut n, 5);
+    assert!(has(&n, "PC1", "受信 3, 損失 0%"), "{:#?}", logs(&n, "PC1"));
+    // no broadcast storm: a handful of frames, not thousands
+    assert!(n.rt.frames_sent - sent_before < 200, "{}", n.rt.frames_sent - sent_before);
+
+    // Cut SW1-SW3: the alternate port must take over
+    let l = link_between(&n, "SW1", "SW3");
+    n.links.get_mut(&l).unwrap().up = false;
+    run(&mut n, 30);
+    let st = stp_states(&n);
+    assert!(!st.iter().any(|s| s.2 == PortState::Blocking), "{st:#?}");
+    n.ping(pc1, "192.168.10.12", 2);
+    run(&mut n, 5);
+    assert!(has(&n, "PC1", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC1"));
+}
+
+#[test]
+fn dns_names_local_forwarded_and_nxdomain() {
+    let mut n = presets::build("nat");
+    n.start_dhcp_clients();
+    run(&mut n, 3);
+    let pc1 = n.device_by_name("PC1").unwrap();
+    assert_eq!(n.devices[&pc1].ip.as_ref().unwrap().dns_server, Some(ip("192.168.1.1")));
+    n.ping(pc1, "web.lan", 2);
+    run(&mut n, 4);
+    assert!(has(&n, "PC1", "web.lan → 192.168.1.10"), "{:#?}", logs(&n, "PC1"));
+    assert!(has(&n, "PC1", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC1"));
+    // forwarded to the ISP resolver through NAT
+    n.nslookup(pc1, "isp.example");
+    run(&mut n, 4);
+    assert!(has(&n, "PC1", "isp.example → 203.0.113.254"), "{:#?}", logs(&n, "PC1"));
+    assert!(has(&n, "R1", "フォワーダ"), "{:#?}", logs(&n, "R1"));
+    // cached on R1 now
+    let pc2 = n.device_by_name("PC2").unwrap();
+    n.nslookup(pc2, "isp.example");
+    run(&mut n, 4);
+    assert!(has(&n, "R1", "キャッシュから応答"), "{:#?}", logs(&n, "R1"));
+    // unknown name
+    n.ping(pc1, "nothing.invalid", 1);
+    run(&mut n, 8);
+    assert!(has(&n, "PC1", "nothing.invalid を解決できません (NXDOMAIN)"), "{:#?}", logs(&n, "PC1"));
+}
+
+#[test]
+fn ospf_learns_routes_and_reroutes() {
+    let mut n = presets::build("ospf");
+    run(&mut n, 30);
+    let r1 = n.device_by_name("R1").unwrap();
+    let routes = n.devices[&r1].ip.as_ref().unwrap().show_routes();
+    assert!(routes.contains("O    192.168.3.0/24"), "{routes}\n{:#?}", logs(&n, "R1"));
+    assert!(routes.contains("O    10.0.23.0/30"), "{routes}");
+    let pc1 = n.device_by_name("PC1").unwrap();
+    n.ping(pc1, "192.168.3.11", 2);
+    run(&mut n, 4);
+    assert!(has(&n, "PC1", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC1"));
+
+    // Cut R1-R2 and R1 must go round through R4
+    let l = link_between(&n, "R1", "R2");
+    n.links.get_mut(&l).unwrap().up = false;
+    run(&mut n, 30);
+    let rt = n.devices[&r1].ip.as_ref().unwrap();
+    let hit = rt.lookup(ip("10.0.23.1")).unwrap();
+    assert_eq!(hit.next_hop, ip("10.0.41.1"), "{}", rt.show_routes());
+    n.ping(pc1, "192.168.3.11", 2);
+    run(&mut n, 4);
+    let l = logs(&n, "PC1");
+    assert_eq!(l.iter().filter(|s| s.contains("受信 2, 損失 0%")).count(), 2, "{l:#?}");
+}
+
+#[test]
+fn presets_forward_immediately_without_loops() {
+    // switch ports facing hosts/routers are edge ports: no STP delay
+    for (name, _) in presets::PRESETS.iter().filter(|(n, _)| *n != "stp") {
+        let mut n = presets::build(name);
+        run(&mut n, 1);
+        let st = stp_states(&n);
+        let waiting: Vec<_> = st.iter().filter(|s| s.2 != netsim_core::stp::PortState::Forwarding).collect();
+        assert!(waiting.is_empty(), "{name}: {waiting:#?}");
+    }
+}

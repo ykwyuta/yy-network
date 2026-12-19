@@ -52,6 +52,7 @@ pub struct YyApp {
     pub http_target: String,
     pub http_port: String,
     pub trace_filter: String,
+    pub hide_keepalive: bool,
     pub trace_only_selected: bool,
     pub follow_trace: bool,
     pub log_layers: HashSet<Layer>,
@@ -87,11 +88,15 @@ impl YyApp {
             http_target: "192.168.1.10".into(),
             http_port: "80".into(),
             trace_filter: String::new(),
+            hide_keepalive: true,
             trace_only_selected: false,
             follow_trace: true,
             log_layers: Layer::ALL.iter().copied().collect(),
             log_only_selected: false,
-            status: "サンプル「NAT + 外部公開」を読み込みました。上部の「外部接続」をONにすると実PCから接続できます。".into(),
+            status: match std::env::var("YYNET_PRESET").ok().and_then(|k| presets::PRESETS.iter().find(|p| p.0 == k)) {
+                Some((_, label)) if *label != presets::PRESETS[0].1 => format!("サンプル「{label}」を読み込みました"),
+                _ => "サンプル「NAT + 外部公開」を読み込みました。上部の「外部接続」をONにすると実PCから接続できます。".into(),
+            },
             file: None,
             bridge_sig: String::new(),
             new_subif_vlan: "10".into(),
@@ -316,6 +321,9 @@ impl YyApp {
             netsim_core::packet::ProtoClass::Tcp,
             netsim_core::packet::ProtoClass::Udp,
             netsim_core::packet::ProtoClass::Dhcp,
+            netsim_core::packet::ProtoClass::Dns,
+            netsim_core::packet::ProtoClass::Stp,
+            netsim_core::packet::ProtoClass::Ospf,
         ] {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());

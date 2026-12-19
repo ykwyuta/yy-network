@@ -48,13 +48,13 @@ impl AclRule {
     }
 
     pub fn matches(&self, p: &Ipv4Packet) -> bool {
-        let proto_ok = match (self.proto, &p.payload) {
-            (AclProto::Any, _) => true,
-            (AclProto::Icmp, IpPayload::Icmp(_)) => true,
-            (AclProto::Tcp, IpPayload::Tcp(_)) => true,
-            (AclProto::Udp, IpPayload::Udp(_)) => true,
-            _ => false,
-        };
+        let proto_ok = matches!(
+            (self.proto, &p.payload),
+            (AclProto::Any, _)
+                | (AclProto::Icmp, IpPayload::Icmp(_))
+                | (AclProto::Tcp, IpPayload::Tcp(_))
+                | (AclProto::Udp, IpPayload::Udp(_))
+        );
         if !proto_ok || !self.src.contains(p.src) || !self.dst.contains(p.dst) {
             return false;
         }

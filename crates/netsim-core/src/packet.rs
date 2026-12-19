@@ -30,6 +30,8 @@ pub struct EthernetFrame {
 pub enum EtherPayload {
     Arp(ArpPacket),
     Ipv4(Ipv4Packet),
+    /// IEEE 802.1D BPDU (802.3 length + LLC encapsulation).
+    Bpdu(crate::stp::Bpdu),
     Raw { ethertype: u16, data: Vec<u8> },
 }
 
@@ -63,6 +65,7 @@ pub enum IpPayload {
     Icmp(IcmpPacket),
     Udp(UdpDatagram),
     Tcp(TcpSegment),
+    Ospf(crate::ospf::OspfPacket),
     Raw { proto: u8, data: Vec<u8> },
 }
 
@@ -134,6 +137,9 @@ pub enum ProtoClass {
     Tcp,
     Udp,
     Dhcp,
+    Dns,
+    Stp,
+    Ospf,
     Other,
 }
 
@@ -151,15 +157,29 @@ impl EthernetFrame {
         }
     }
 
+    /// Periodic control traffic (STP hello BPDUs, OSPF Hellos) that the
+    /// GUI can hide from the packet list.
+    pub fn is_keepalive(&self) -> bool {
+        match &self.payload {
+            EtherPayload::Bpdu(b) => !b.tc,
+            EtherPayload::Ipv4(p) => matches!(p.payload, IpPayload::Ospf(crate::ospf::OspfPacket::Hello(_))),
+            _ => false,
+        }
+    }
+
     pub fn class(&self) -> ProtoClass {
         match &self.payload {
             EtherPayload::Arp(_) => ProtoClass::Arp,
+            EtherPayload::Bpdu(_) => ProtoClass::Stp,
             EtherPayload::Ipv4(ip) => match &ip.payload {
+                IpPayload::Ospf(_) => ProtoClass::Ospf,
                 IpPayload::Icmp(_) => ProtoClass::Icmp,
                 IpPayload::Tcp(_) => ProtoClass::Tcp,
                 IpPayload::Udp(u) => {
                     if matches!(u.src_port, 67 | 68) || matches!(u.dst_port, 67 | 68) {
                         ProtoClass::Dhcp
+                    } else if u.src_port == 53 || u.dst_port == 53 {
+                        ProtoClass::Dns
                     } else {
                         ProtoClass::Udp
                     }
@@ -183,6 +203,7 @@ impl EthernetFrame {
                 ArpOp::Request => format!("ARP Who has {}? Tell {}", a.target_ip, a.sender_ip),
                 ArpOp::Reply => format!("ARP {} is at {}", a.sender_ip, a.sender_mac),
             },
+            EtherPayload::Bpdu(b) => b.summary(),
             EtherPayload::Ipv4(ip) => {
                 let l4 = match &ip.payload {
                     IpPayload::Icmp(i) => match i {
@@ -200,6 +221,8 @@ impl EthernetFrame {
                     IpPayload::Udp(u) => {
                         if let Some(d) = crate::dhcp::DhcpMessage::decode(&u.payload) {
                             format!("DHCP {} xid=0x{:08x}", d.msg_type_name(), d.xid)
+                        } else if let Some(d) = dns_of(u) {
+                            d.summary()
                         } else {
                             format!(
                                 "UDP {} → {} len={}",
@@ -218,6 +241,7 @@ impl EthernetFrame {
                         t.ack,
                         t.payload.len()
                     ),
+                    IpPayload::Ospf(o) => o.summary(),
                     IpPayload::Raw { proto, data } => format!("IP proto={proto} len={}", data.len()),
                 };
                 format!("{} → {} {} TTL={}", ip.src, ip.dst, l4, ip.ttl)
@@ -242,12 +266,20 @@ impl EthernetFrame {
         let et = match &self.payload {
             EtherPayload::Arp(_) => ETHERTYPE_ARP,
             EtherPayload::Ipv4(_) => ETHERTYPE_IPV4,
+            EtherPayload::Bpdu(_) => 0,
             EtherPayload::Raw { ethertype, .. } => *ethertype,
         };
-        l2.push(format!("EtherType: 0x{et:04x}"));
+        let title = if let EtherPayload::Bpdu(_) = &self.payload {
+            l2.push("長さフィールド + LLC (DSAP 0x42 / SSAP 0x42 / UI)".into());
+            "L2 IEEE 802.3 + LLC"
+        } else {
+            l2.push(format!("EtherType: 0x{et:04x}"));
+            "L2 Ethernet II"
+        };
         l2.push(format!("フレーム長: {} bytes", self.wire_len()));
-        out.push(("L2 Ethernet II".to_string(), l2));
+        out.push((title.to_string(), l2));
         match &self.payload {
+            EtherPayload::Bpdu(b) => out.push(("L2 STP BPDU".into(), b.describe())),
             EtherPayload::Arp(a) => out.push((
                 "L2.5 ARP".into(),
                 vec![
@@ -308,6 +340,8 @@ impl EthernetFrame {
                         ));
                         if let Some(d) = crate::dhcp::DhcpMessage::decode(&u.payload) {
                             out.push(("L7 DHCP".into(), d.describe()));
+                        } else if let Some(d) = dns_of(u) {
+                            out.push(("L7 DNS".into(), d.describe()));
                         } else if !u.payload.is_empty() {
                             out.push(("L7 データ".into(), vec![preview(&u.payload)]));
                         }
@@ -329,6 +363,7 @@ impl EthernetFrame {
                             out.push(("L7 データ".into(), vec![preview(&t.payload)]));
                         }
                     }
+                    IpPayload::Ospf(o) => out.push(("L3 OSPFv2".into(), o.describe())),
                     IpPayload::Raw { data, .. } => {
                         out.push(("データ".into(), vec![format!("{} bytes", data.len())]))
                     }
@@ -354,6 +389,12 @@ impl EthernetFrame {
             b.extend_from_slice(&(v & 0x0fff).to_be_bytes());
         }
         match &self.payload {
+            EtherPayload::Bpdu(bp) => {
+                let body = bp.encode();
+                b.extend_from_slice(&((body.len() + 3) as u16).to_be_bytes());
+                b.extend_from_slice(&[0x42, 0x42, 0x03]);
+                b.extend_from_slice(&body);
+            }
             EtherPayload::Arp(a) => {
                 b.extend_from_slice(&ETHERTYPE_ARP.to_be_bytes());
                 b.extend_from_slice(&[0, 1, 8, 0, 6, 4]);
@@ -393,6 +434,7 @@ impl IpPayload {
             IpPayload::Icmp(_) => PROTO_ICMP,
             IpPayload::Udp(_) => PROTO_UDP,
             IpPayload::Tcp(_) => PROTO_TCP,
+            IpPayload::Ospf(_) => crate::ospf::PROTO_OSPF,
             IpPayload::Raw { proto, .. } => *proto,
         }
     }
@@ -420,6 +462,7 @@ impl Ipv4Packet {
             IpPayload::Icmp(i) => i.encode(),
             IpPayload::Udp(u) => u.encode(self.src, self.dst),
             IpPayload::Tcp(t) => t.encode(self.src, self.dst),
+            IpPayload::Ospf(o) => o.encode(),
             IpPayload::Raw { data, .. } => data.clone(),
         };
         let total = 20 + l4.len();
@@ -538,6 +581,7 @@ pub fn proto_name(p: u8) -> &'static str {
         PROTO_ICMP => "ICMP",
         PROTO_TCP => "TCP",
         PROTO_UDP => "UDP",
+        89 => "OSPF",
         _ => "?",
     }
 }
@@ -549,6 +593,14 @@ pub fn unreach_name(code: u8) -> &'static str {
         3 => "ポート到達不能",
         13 => "管理上禁止",
         _ => "その他",
+    }
+}
+
+fn dns_of(u: &UdpDatagram) -> Option<crate::dns::DnsMessage> {
+    if u.src_port == 53 || u.dst_port == 53 {
+        crate::dns::DnsMessage::decode(&u.payload)
+    } else {
+        None
     }
 }
 

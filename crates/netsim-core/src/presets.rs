@@ -5,6 +5,7 @@ use crate::addr::Ipv4Cidr;
 use crate::bridge::BridgeMapping;
 use crate::device::{DeviceId, DeviceType};
 use crate::ipnode::{DhcpPool, L3Iface};
+use crate::resolver::DnsRecord;
 use crate::nat::{NatProto, NatSide, PortForward};
 use crate::network::Network;
 use crate::switch::PortMode;
@@ -17,6 +18,8 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("vlan", "VLAN + ルータ・オン・ア・スティック"),
     ("l3fw", "L3スイッチ + ファイアウォール(ACL/ステートフル)"),
     ("hub", "ハブとスイッチの違い"),
+    ("stp", "STP: ループのあるスイッチ網 (スパニングツリー)"),
+    ("ospf", "OSPF: 4台のルータが経路を交換"),
 ];
 
 pub fn build(name: &str) -> Network {
@@ -26,6 +29,8 @@ pub fn build(name: &str) -> Network {
         "vlan" => vlan(),
         "l3fw" => l3fw(),
         "hub" => hub(),
+        "stp" => stp(),
+        "ospf" => ospf(),
         _ => nat(),
     }
 }
@@ -90,13 +95,33 @@ fn nat() -> Network {
             start: ip("192.168.1.100"),
             end: ip("192.168.1.199"),
             gateway: Some(ip("192.168.1.1")),
-            dns: Some(ip("203.0.113.254")),
+            dns: Some(ip("192.168.1.1")),
             lease_secs: 86400,
         });
     }
     for pc in [pc1, pc2] {
         n.ip_mut(pc).unwrap().ifaces[0].dhcp_client = true;
     }
+    {
+        // R1: DNS server for the LAN (own zone + forwarding to the ISP)
+        let r = n.ip_mut(r1).unwrap();
+        r.services.dns = true;
+        r.dns_records = vec![
+            DnsRecord { name: "web.lan".into(), addr: ip("192.168.1.10") },
+            DnsRecord { name: "router.lan".into(), addr: ip("192.168.1.1") },
+        ];
+        r.dns_forwarder = Some(ip("203.0.113.254"));
+    }
+    {
+        // the "ISP" resolver on the Internet side
+        let i = n.ip_mut(net).unwrap();
+        i.services.dns = true;
+        i.dns_records = vec![
+            DnsRecord { name: "isp.example".into(), addr: ip("203.0.113.254") },
+            DnsRecord { name: "www.yy-network.test".into(), addr: ip("203.0.113.1") },
+        ];
+    }
+    n.ip_mut(sv).unwrap().dns_server = Some(ip("192.168.1.1"));
     n.ip_mut(sv).unwrap().services.http_message =
         "インターネット → R1 (NAT: 203.0.113.1:8080 → 192.168.1.10:80) → SW1 → WebServer の経路で届きました。".into();
     {
@@ -260,6 +285,84 @@ fn hub() -> Network {
         n.addr(pc, 0, &format!("192.168.2.{}/24", 11 + i));
         n.link(s, i, pc, 0);
     }
+    n
+}
+
+/// Three switches wired in a triangle: without STP this loop would turn
+/// every broadcast into a storm.
+fn stp() -> Network {
+    let mut n = Network::new();
+    let s1 = n.dev(DeviceType::Switch, "SW1", 420.0, 90.0);
+    let s2 = n.dev(DeviceType::Switch, "SW2", 220.0, 300.0);
+    let s3 = n.dev(DeviceType::Switch, "SW3", 620.0, 300.0);
+    for (k, s) in [s1, s2, s3].into_iter().enumerate() {
+        let sw = n.devices.get_mut(&s).unwrap().switch.as_mut().unwrap();
+        // shortened timers so convergence is quick to watch
+        sw.stp.hello = 2;
+        sw.stp.max_age = 10;
+        sw.stp.fwd_delay = 4;
+        // SW1 becomes the root bridge
+        sw.stp.priority = if k == 0 { 4096 } else { 32768 };
+    }
+    n.link(s1, 0, s2, 0);
+    n.link(s1, 1, s3, 0);
+    n.link(s2, 1, s3, 1);
+    let pc1 = n.dev(DeviceType::Pc, "PC1", 120.0, 460.0);
+    let pc2 = n.dev(DeviceType::Pc, "PC2", 720.0, 460.0);
+    let sv = n.dev(DeviceType::Server, "SV1", 640.0, 60.0);
+    n.addr(pc1, 0, "192.168.10.11/24");
+    n.addr(pc2, 0, "192.168.10.12/24");
+    n.addr(sv, 0, "192.168.10.100/24");
+    n.link(s2, 2, pc1, 0);
+    n.link(s3, 2, pc2, 0);
+    n.link(s1, 2, sv, 0);
+    n
+}
+
+/// Four routers in a ring running OSPF, with a LAN on R1 and on R3.
+fn ospf() -> Network {
+    let mut n = Network::new();
+    let r1 = n.dev(DeviceType::Router, "R1", 250.0, 120.0);
+    let r2 = n.dev(DeviceType::Router, "R2", 560.0, 120.0);
+    let r3 = n.dev(DeviceType::Router, "R3", 560.0, 360.0);
+    let r4 = n.dev(DeviceType::Router, "R4", 250.0, 360.0);
+    // Gi0/0 LAN, Gi0/1 clockwise link, Gi0/2 counter-clockwise link
+    n.addr(r1, 1, "10.0.12.1/30");
+    n.addr(r2, 2, "10.0.12.2/30");
+    n.addr(r2, 1, "10.0.23.1/30");
+    n.addr(r3, 2, "10.0.23.2/30");
+    n.addr(r3, 1, "10.0.34.1/30");
+    n.addr(r4, 2, "10.0.34.2/30");
+    n.addr(r4, 1, "10.0.41.1/30");
+    n.addr(r1, 2, "10.0.41.2/30");
+    n.addr(r1, 0, "192.168.1.1/24");
+    n.addr(r3, 0, "192.168.3.1/24");
+    for (k, r) in [r1, r2, r3, r4].into_iter().enumerate() {
+        let node = n.ip_mut(r).unwrap();
+        node.ospf.enabled = true;
+        node.ospf.router_id = Some(Ipv4Addr::new(k as u8 + 1, k as u8 + 1, k as u8 + 1, k as u8 + 1));
+        node.ospf.hello = 5;
+        node.ospf.dead = 20;
+        for i in node.ifaces.iter_mut() {
+            i.ospf = i.addr.is_some();
+        }
+    }
+    let s1 = n.dev(DeviceType::Switch, "SW1", 60.0, 120.0);
+    let s3 = n.dev(DeviceType::Switch, "SW3", 760.0, 360.0);
+    let pc1 = n.dev(DeviceType::Pc, "PC1", 60.0, 280.0);
+    let pc3 = n.dev(DeviceType::Pc, "PC3", 760.0, 520.0);
+    n.addr(pc1, 0, "192.168.1.11/24");
+    n.gw(pc1, "192.168.1.1");
+    n.addr(pc3, 0, "192.168.3.11/24");
+    n.gw(pc3, "192.168.3.1");
+    n.link(r1, 0, s1, 0);
+    n.link(s1, 1, pc1, 0);
+    n.link(r3, 0, s3, 0);
+    n.link(s3, 1, pc3, 0);
+    n.link(r1, 1, r2, 2);
+    n.link(r2, 1, r3, 2);
+    n.link(r3, 1, r4, 2);
+    n.link(r4, 1, r1, 2);
     n
 }
 

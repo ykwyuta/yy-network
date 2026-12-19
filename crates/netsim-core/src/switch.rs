@@ -3,7 +3,8 @@
 use crate::addr::MacAddr;
 use crate::device::Ctx;
 use crate::network::Layer;
-use crate::packet::EthernetFrame;
+use crate::packet::{EtherPayload, EthernetFrame};
+use crate::stp::{PortState, PortView, Stp, StpConfig, StpEffects, StpRuntime};
 use crate::{SimTime, SEC};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -57,11 +58,29 @@ pub struct Switch {
     pub aging_secs: u64,
     #[serde(skip)]
     pub mac_table: HashMap<(u16, MacAddr), MacEntry>,
+    /// Bridge MAC address (used in the STP bridge id).
+    #[serde(default)]
+    pub bridge_mac: MacAddr,
+    #[serde(default = "default_stp")]
+    pub stp: StpConfig,
+    #[serde(skip)]
+    pub stp_rt: StpRuntime,
+}
+
+fn default_stp() -> StpConfig {
+    StpConfig::new(0)
 }
 
 impl Switch {
     pub fn new(ports: usize) -> Self {
-        Switch { modes: vec![PortMode::default(); ports], aging_secs: 300, mac_table: HashMap::new() }
+        Switch {
+            modes: vec![PortMode::default(); ports],
+            aging_secs: 300,
+            mac_table: HashMap::new(),
+            bridge_mac: MacAddr::ZERO,
+            stp: StpConfig::new(ports),
+            stp_rt: StpRuntime::default(),
+        }
     }
 
     pub fn mode(&self, port: usize) -> PortMode {
@@ -76,7 +95,76 @@ impl Switch {
         v
     }
 
-    pub fn tick(&mut self, ctx: &mut Ctx) {
+    fn stp(&mut self) -> Stp<'_> {
+        Stp { cfg: &mut self.stp, rt: &mut self.stp_rt, bridge_mac: self.bridge_mac }
+    }
+
+    fn apply(&mut self, ctx: &mut Ctx, fx: StpEffects) {
+        if fx.flush_mac_table && !self.mac_table.is_empty() {
+            let n = self.mac_table.len();
+            self.mac_table.clear();
+            ctx.log(Layer::L2, format!("MACテーブル: {n} エントリをフラッシュ"));
+        }
+    }
+
+    /// STP state of a port (Forwarding when STP is disabled).
+    pub fn port_state(&self, p: usize) -> PortState {
+        if !self.stp.enabled {
+            return PortState::Forwarding;
+        }
+        self.stp_rt.ports.get(p).map(|x| x.state).unwrap_or(PortState::Forwarding)
+    }
+
+    /// Bridge id string "priority.mac".
+    pub fn bridge_id(&self) -> crate::stp::BridgeId {
+        crate::stp::BridgeId { priority: self.stp.priority, mac: self.bridge_mac }
+    }
+
+    /// Text view of the spanning tree (like `show spanning-tree`).
+    pub fn show_stp(&self, port_names: &[String]) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::new();
+        if !self.stp.enabled {
+            return "STP: 無効 (ループがあるとブロードキャストストームになります)\n".into();
+        }
+        let me = self.bridge_id();
+        let root = self.stp_rt.root.unwrap_or(me);
+        let _ = writeln!(s, "ルートブリッジ: {root}{}", if root == me { "  ← このスイッチ" } else { "" });
+        let _ = writeln!(s, "自ブリッジID  : {me}");
+        let _ = writeln!(s, "ルートまでのコスト: {}", self.stp_rt.root_cost);
+        let _ = writeln!(
+            s,
+            "タイマー: Hello {}s / Max Age {}s / Forward Delay {}s",
+            self.stp.hello, self.stp.max_age, self.stp.fwd_delay
+        );
+        let _ = writeln!(s, "ポート     役割        状態        コスト  備考");
+        for (i, p) in self.stp_rt.ports.iter().enumerate() {
+            if !p.up {
+                continue;
+            }
+            let cost = self.stp.ports.get(i).map(|c| c.cost).unwrap_or(19);
+            let note = if p.edge { "エッジ(BPDUなし)".to_string() } else {
+                p.info.as_ref().map(|(b, _)| format!("相手 {} root {} cost {}", b.bridge, b.root, b.root_cost)).unwrap_or_default()
+            };
+            let _ = writeln!(
+                s,
+                "{:<10} {:<11} {:<11} {:<7} {note}",
+                port_names.get(i).cloned().unwrap_or_default(),
+                p.role.name(),
+                p.state.name(),
+                cost
+            );
+        }
+        s
+    }
+
+    pub fn is_root_bridge(&self) -> bool {
+        self.stp.enabled && self.stp_rt.root.is_some() && self.stp_rt.root_port.is_none()
+    }
+
+    pub fn tick(&mut self, ctx: &mut Ctx, pv: &PortView) {
+        let fx = self.stp().tick(ctx, pv);
+        self.apply(ctx, fx);
         let age = self.aging_secs * SEC;
         let now = ctx.now;
         let before = self.mac_table.len();
@@ -136,12 +224,24 @@ impl Switch {
         &mut self,
         ctx: &mut Ctx,
         in_port: usize,
-        port_names: &[String],
-        port_up: &[bool],
+        pv: &PortView,
         svis: &[(u16, MacAddr)],
         frame: EthernetFrame,
     ) -> Option<(u16, EthernetFrame)> {
+        let port_names = pv.names;
         let pname = port_names.get(in_port).cloned().unwrap_or_default();
+        if let EtherPayload::Bpdu(b) = &frame.payload {
+            if self.stp.enabled {
+                let fx = self.stp().receive(ctx, pv, in_port, b.clone());
+                self.apply(ctx, fx);
+                return None;
+            }
+        }
+        let st = self.port_state(in_port);
+        if matches!(st, PortState::Blocking | PortState::Listening | PortState::Disabled) {
+            ctx.log(Layer::L2, format!("STP: {pname} は {} 状態のためデータフレームを破棄 (ループ防止)", st.name()));
+            return None;
+        }
         let vlan = self.ingress_vlan(ctx, in_port, &pname, &frame)?;
 
         // Learning
@@ -179,7 +279,11 @@ impl Switch {
                 to_cpu = Some((vlan, f));
             }
         }
-        self.forward(ctx, Some(in_port), vlan, &frame, port_names, port_up);
+        if st == PortState::Learning {
+            ctx.log(Layer::L2, format!("STP: {pname} は Learning 状態 → MAC学習のみ行い転送しない"));
+            return None;
+        }
+        self.forward(ctx, Some(in_port), vlan, &frame, pv);
         to_cpu
     }
 
@@ -191,9 +295,10 @@ impl Switch {
         in_port: Option<usize>,
         vlan: u16,
         frame: &EthernetFrame,
-        port_names: &[String],
-        port_up: &[bool],
+        pv: &PortView,
     ) {
+        let port_names = pv.names;
+        let port_up = pv.up;
         let known = if frame.dst.is_multicast() {
             None
         } else {
@@ -202,6 +307,9 @@ impl Switch {
         match known {
             Some(p) if Some(p) == in_port => {
                 ctx.log(Layer::L2, format!("フィルタリング: 宛先 {} は受信ポートと同じ → 破棄", frame.dst));
+            }
+            Some(p) if self.port_state(p) != PortState::Forwarding => {
+                ctx.log(Layer::L2, format!("STP: 出力ポート {} が Forwarding でないため破棄", port_names.get(p).cloned().unwrap_or_default()));
             }
             Some(p) => {
                 if let Some(f) = self.egress(p, vlan, frame) {
@@ -220,7 +328,10 @@ impl Switch {
             None => {
                 let mut sent = Vec::new();
                 for p in 0..self.modes.len() {
-                    if Some(p) == in_port || !port_up.get(p).copied().unwrap_or(false) {
+                    if Some(p) == in_port
+                        || !port_up.get(p).copied().unwrap_or(false)
+                        || self.port_state(p) != PortState::Forwarding
+                    {
                         continue;
                     }
                     if let Some(f) = self.egress(p, vlan, frame) {

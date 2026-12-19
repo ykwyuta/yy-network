@@ -8,6 +8,7 @@ use netsim_core::device::{DeviceId, DeviceType};
 use netsim_core::ipnode::{DhcpPool, IpNode, L3Iface, StaticRoute};
 use netsim_core::nat::{NatProto, NatSide, PortForward};
 use netsim_core::network::{LinkId, Network};
+use netsim_core::resolver::DnsRecord;
 use netsim_core::switch::PortMode;
 use netsim_core::{fmt_time, MS};
 use std::net::Ipv4Addr;
@@ -16,9 +17,10 @@ use std::str::FromStr;
 /// Actions that need the whole network (run after the device borrow ends).
 enum Pending {
     Dhcp(DeviceId, usize),
-    Ping(DeviceId, Ipv4Addr, u16),
-    Trace(DeviceId, Ipv4Addr),
-    Http(DeviceId, Ipv4Addr, u16),
+    Ping(DeviceId, String, u16),
+    Trace(DeviceId, String),
+    Http(DeviceId, String, u16),
+    Lookup(DeviceId, String),
     ClearArp(DeviceId),
     ClearMac(DeviceId),
     Remove(DeviceId),
@@ -157,6 +159,7 @@ fn device(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId) {
             Pending::Ping(d, t, c) => net.ping(d, t, c),
             Pending::Trace(d, t) => net.traceroute(d, t),
             Pending::Http(d, t, port) => net.http_get(d, t, port),
+            Pending::Lookup(d, t) => net.nslookup(d, t),
             Pending::ClearArp(d) => {
                 if let Some(ip) = net.ip_mut(d) {
                     ip.rt.arp.clear();
@@ -248,6 +251,44 @@ fn config(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, p
             d.add_port();
         }
     });
+
+    if let Some(sw) = &mut d.switch {
+        egui::CollapsingHeader::new(RichText::new("スパニングツリー (STP, IEEE 802.1D)").strong()).default_open(false).show(ui, |ui| {
+            ui.checkbox(&mut sw.stp.enabled, "STPを有効にする (無効にするとケーブルのループでブロードキャストストームが起きます)");
+            ui.add_enabled_ui(sw.stp.enabled, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("ブリッジ優先度");
+                    let mut pr = sw.stp.priority;
+                    if ui.add(egui::DragValue::new(&mut pr).range(0..=61440).speed(4096.0)).changed() {
+                        sw.stp.priority = (pr / 4096) * 4096;
+                    }
+                    ui.label(RichText::new(format!("ブリッジID {}", sw.bridge_id())).small().weak());
+                });
+                ui.label(RichText::new("優先度とMACアドレスが最小のスイッチがルートブリッジになります (4096 刻み)").small().weak());
+                ui.horizontal(|ui| {
+                    ui.label("Hello");
+                    ui.add(egui::DragValue::new(&mut sw.stp.hello).range(1..=10).suffix(" s"));
+                    ui.label("Max Age");
+                    ui.add(egui::DragValue::new(&mut sw.stp.max_age).range(6..=40).suffix(" s"));
+                    ui.label("Fwd Delay");
+                    ui.add(egui::DragValue::new(&mut sw.stp.fwd_delay).range(2..=30).suffix(" s"));
+                });
+                ui.label("ポートコスト (小さいほどルートへの経路として選ばれやすい)");
+                egui::Grid::new(("stpcost", id)).num_columns(4).show(ui, |ui| {
+                    for (i, pc) in sw.stp.ports.iter_mut().enumerate().take(peers.len()) {
+                        if peers[i] == "-" {
+                            continue;
+                        }
+                        ui.label(&d.ports[i].name);
+                        ui.add(egui::DragValue::new(&mut pc.cost).range(1..=200000));
+                        if i % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            });
+        });
+    }
 
     let port_names: Vec<String> = d.ports.iter().map(|p| p.name.clone()).collect();
     let port_macs: Vec<_> = d.ports.iter().map(|p| p.mac).collect();
@@ -426,10 +467,16 @@ fn ip_config(
         }
     });
 
+    if is_router && dtype != DeviceType::Internet {
+        ospf_config(app, ui, ip, id);
+    }
+    dns_config(app, ui, ip, id);
+
     egui::CollapsingHeader::new(RichText::new("サービス (L4/L7)").strong()).default_open(false).show(ui, |ui| {
         ui.checkbox(&mut ip.services.http, "HTTPサーバ (TCP 80)");
         ui.checkbox(&mut ip.services.telnet, "Telnetコンソール (TCP 23)");
         ui.checkbox(&mut ip.services.echo, "Echoサーバ (TCP/UDP 7)");
+        ui.checkbox(&mut ip.services.dns, "DNSサーバ (UDP 53)");
         ui.label("HTTPで表示するメッセージ");
         ui.text_edit_multiline(&mut ip.services.http_message);
     });
@@ -639,6 +686,82 @@ fn ip_config(
     }
 }
 
+fn ospf_config(app: &mut YyApp, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId) {
+    let edits = &mut app.edits;
+    egui::CollapsingHeader::new(RichText::new("OSPF (動的ルーティング)").strong()).default_open(ip.ospf.enabled).show(ui, |ui| {
+        ui.checkbox(&mut ip.ospf.enabled, "OSPFを有効にする (エリア 0)");
+        ui.add_enabled_ui(ip.ospf.enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("ルータID");
+                let cur = ip.ospf.router_id.map(|r| r.to_string()).unwrap_or_default();
+                edits.field::<Ipv4Addr>(ui, &format!("orid{id}"), cur, 110.0, "自動 (最大のIP)", |v| ip.ospf.router_id = v);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Hello");
+                ui.add(egui::DragValue::new(&mut ip.ospf.hello).range(1..=60).suffix(" s"));
+                ui.label("Dead");
+                ui.add(egui::DragValue::new(&mut ip.ospf.dead).range(2..=240).suffix(" s"));
+            });
+            ui.checkbox(&mut ip.ospf.default_originate, "デフォルトルートを広告 (default-information originate)");
+            ui.label("OSPFを動かすインターフェースとコスト");
+            egui::Grid::new(("ospfif", id)).num_columns(3).show(ui, |ui| {
+                for ifc in ip.ifaces.iter_mut() {
+                    ui.checkbox(&mut ifc.ospf, &ifc.name);
+                    ui.label(ifc.addr.map(|a| a.net().to_string()).unwrap_or("-".into()));
+                    ui.add(egui::DragValue::new(&mut ifc.ospf_cost).range(1..=65535).prefix("コスト "));
+                    ui.end_row();
+                }
+            });
+            ui.label(RichText::new("Hello (224.0.0.5) で隣接ルータを見つけ、LSA を交換し、ダイクストラ法で最短経路を計算します。").small().weak());
+        });
+    });
+}
+
+fn dns_config(app: &mut YyApp, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId) {
+    let edits = &mut app.edits;
+    egui::CollapsingHeader::new(RichText::new("DNS").strong()).default_open(ip.services.dns).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("参照DNSサーバ");
+            let cur = ip.dns_server.map(|d| d.to_string()).unwrap_or_default();
+            edits.field::<Ipv4Addr>(ui, &format!("dnss{id}"), cur, 120.0, "なし", |v| ip.dns_server = v);
+        });
+        ui.checkbox(&mut ip.services.dns, "この機器をDNSサーバにする (UDP 53)");
+        if !ip.services.dns {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label("フォワーダ");
+            let cur = ip.dns_forwarder.map(|d| d.to_string()).unwrap_or_default();
+            edits.field::<Ipv4Addr>(ui, &format!("dnsf{id}"), cur, 120.0, "なし", |v| ip.dns_forwarder = v);
+        });
+        ui.label(RichText::new("自分のゾーンに無い名前はフォワーダへ問い合わせ、結果をキャッシュします").small().weak());
+        ui.label("Aレコード");
+        let mut del = None;
+        egui::Grid::new(("dnsrec", id)).num_columns(3).show(ui, |ui| {
+            for (i, r) in ip.dns_records.iter_mut().enumerate() {
+                ui.add(egui::TextEdit::singleline(&mut r.name).desired_width(140.0));
+                edits.field::<Ipv4Addr>(ui, &format!("dnsa{id}-{i}"), r.addr.to_string(), 110.0, "", |v| {
+                    if let Some(v) = v {
+                        r.addr = v;
+                    }
+                });
+                if ui.small_button("✖").clicked() {
+                    del = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(i) = del {
+            ip.dns_records.remove(i);
+            edits.clear();
+        }
+        if ui.button("＋ レコード追加").clicked() {
+            let addr = ip.primary_ip().unwrap_or(Ipv4Addr::new(192, 168, 1, 1));
+            ip.dns_records.push(DnsRecord { name: format!("host{}.lan", ip.dns_records.len() + 1), addr });
+        }
+    });
+}
+
 fn mono(ui: &mut egui::Ui, title: &str, text: String) {
     ui.label(RichText::new(title).strong());
     egui::Frame::new().fill(Color32::from_rgb(245, 246, 250)).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
@@ -682,6 +805,8 @@ fn state(ui: &mut egui::Ui, net: &mut Network, id: DeviceId, pending: &mut Vec<P
             v.push_str(&format!("VLAN {vl:<5} {}\n", ports.join(", ")));
         }
         mono(ui, "VLAN", v);
+        let names: Vec<String> = d.ports.iter().map(|p| p.name.clone()).collect();
+        mono(ui, "スパニングツリー", sw.show_stp(&names));
         if ui.button("MACテーブル消去").clicked() {
             pending.push(Pending::ClearMac(id));
         }
@@ -695,6 +820,13 @@ fn state(ui: &mut egui::Ui, net: &mut Network, id: DeviceId, pending: &mut Vec<P
         }
         if !ip.rt.nat.by_outside.is_empty() || !ip.port_forwards.is_empty() {
             mono(ui, "NAT変換テーブル", ip.show_nat(now));
+        }
+        if ip.ospf.enabled {
+            mono(ui, "OSPF 隣接ルータ", ip.show_ospf_neighbors(now));
+            mono(ui, "OSPF リンクステートDB (LSDB)", ip.show_ospf_database());
+        }
+        if ip.services.dns || ip.dns_server.is_some() {
+            mono(ui, "DNS", ip.show_dns(now));
         }
         mono(ui, "TCP接続", ip.show_tcp());
         if !ip.dhcp_pools.is_empty() || ip.ifaces.iter().any(|i| i.dhcp_client) {
@@ -715,25 +847,38 @@ fn actions(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, 
             ui.add(egui::TextEdit::singleline(&mut app.ping_target).desired_width(120.0));
             ui.add(egui::DragValue::new(&mut app.ping_count).range(1..=100).suffix(" 回"));
         });
-        let target = app.ping_target.trim().parse::<Ipv4Addr>();
+        let target = app.ping_target.trim().to_string();
+        let ok = !target.is_empty() && !target.contains(' ');
         ui.horizontal(|ui| {
-            if ui.add_enabled(target.is_ok(), egui::Button::new("ping")).clicked() {
-                pending.push(Pending::Ping(id, *target.as_ref().unwrap(), app.ping_count));
+            if ui.add_enabled(ok, egui::Button::new("ping")).clicked() {
+                pending.push(Pending::Ping(id, target.clone(), app.ping_count));
             }
-            if ui.add_enabled(target.is_ok(), egui::Button::new("traceroute")).clicked() {
-                pending.push(Pending::Trace(id, *target.as_ref().unwrap()));
+            if ui.add_enabled(ok, egui::Button::new("traceroute")).clicked() {
+                pending.push(Pending::Trace(id, target.clone()));
+            }
+            let is_name = target.parse::<Ipv4Addr>().is_err();
+            if ui.add_enabled(ok && is_name, egui::Button::new("nslookup")).on_hover_text("DNSで名前解決だけ行う").clicked() {
+                pending.push(Pending::Lookup(id, target.clone()));
             }
         });
+        ui.label(
+            RichText::new(match ip.dns_server {
+                Some(d) => format!("宛先には IPアドレス か ホスト名 (DNSサーバ {d} で解決) を指定できます"),
+                None => "宛先は IPアドレス。ホスト名を使うには設定で参照DNSサーバを指定 (DHCPでも配布されます)".into(),
+            })
+            .small()
+            .weak(),
+        );
         ui.add_space(4.0);
         ui.label(RichText::new("HTTP GET (TCP)").strong());
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut app.http_target).desired_width(120.0));
             ui.label(":");
             ui.add(egui::TextEdit::singleline(&mut app.http_port).desired_width(50.0));
-            let t = app.http_target.trim().parse::<Ipv4Addr>();
+            let t = app.http_target.trim().to_string();
             let p = app.http_port.trim().parse::<u16>();
-            if ui.add_enabled(t.is_ok() && p.is_ok(), egui::Button::new("GET /")).clicked() {
-                pending.push(Pending::Http(id, t.unwrap(), p.unwrap()));
+            if ui.add_enabled(!t.is_empty() && p.is_ok(), egui::Button::new("GET /")).clicked() {
+                pending.push(Pending::Http(id, t, p.unwrap()));
             }
         });
         let dhcp_ifs: Vec<(usize, String)> =
