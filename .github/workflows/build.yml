@@ -1,0 +1,29 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test emulation engine
+        run: cargo test -p netsim-core
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test -p netsim-core
+      - name: Build release
+        run: cargo build --release -p yy-network
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yy-network-windows-x64
+          path: target/release/yy-network.exe

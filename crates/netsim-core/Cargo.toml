@@ -1,0 +1,10 @@
+[package]
+name = "netsim-core"
+description = "Multi-layer network device emulation engine (L1 hub / L2 switch / L3 router, ARP, ICMP, UDP, TCP, DHCP, NAT, ACL)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

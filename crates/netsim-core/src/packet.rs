@@ -1,0 +1,633 @@
+//! Structured packet model for Ethernet / 802.1Q / ARP / IPv4 / ICMP / UDP / TCP.
+//!
+//! Frames are kept structured inside the simulator so that every device can
+//! inspect them cheaply, but every layer can also be encoded into real wire
+//! bytes (with correct checksums) for hex dumps and pcap export.
+
+use crate::addr::MacAddr;
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+use std::net::Ipv4Addr;
+
+pub const ETHERTYPE_IPV4: u16 = 0x0800;
+pub const ETHERTYPE_ARP: u16 = 0x0806;
+pub const ETHERTYPE_VLAN: u16 = 0x8100;
+
+pub const PROTO_ICMP: u8 = 1;
+pub const PROTO_TCP: u8 = 6;
+pub const PROTO_UDP: u8 = 17;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EthernetFrame {
+    pub dst: MacAddr,
+    pub src: MacAddr,
+    /// 802.1Q VLAN id, when the frame is tagged.
+    pub vlan: Option<u16>,
+    pub payload: EtherPayload,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum EtherPayload {
+    Arp(ArpPacket),
+    Ipv4(Ipv4Packet),
+    Raw { ethertype: u16, data: Vec<u8> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArpOp {
+    Request,
+    Reply,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ArpPacket {
+    pub op: ArpOp,
+    pub sender_mac: MacAddr,
+    pub sender_ip: Ipv4Addr,
+    pub target_mac: MacAddr,
+    pub target_ip: Ipv4Addr,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Ipv4Packet {
+    pub src: Ipv4Addr,
+    pub dst: Ipv4Addr,
+    pub ttl: u8,
+    pub id: u16,
+    pub dscp: u8,
+    pub payload: IpPayload,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum IpPayload {
+    Icmp(IcmpPacket),
+    Udp(UdpDatagram),
+    Tcp(TcpSegment),
+    Raw { proto: u8, data: Vec<u8> },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum IcmpPacket {
+    EchoRequest { id: u16, seq: u16, data: Vec<u8> },
+    EchoReply { id: u16, seq: u16, data: Vec<u8> },
+    /// code: 0 net, 1 host, 3 port, 13 administratively prohibited
+    DestUnreachable { code: u8, original: Vec<u8> },
+    TimeExceeded { original: Vec<u8> },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UdpDatagram {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TcpFlags(pub u8);
+
+impl TcpFlags {
+    pub const FIN: u8 = 0x01;
+    pub const SYN: u8 = 0x02;
+    pub const RST: u8 = 0x04;
+    pub const PSH: u8 = 0x08;
+    pub const ACK: u8 = 0x10;
+    pub fn has(&self, f: u8) -> bool {
+        self.0 & f != 0
+    }
+    pub fn names(&self) -> String {
+        let mut v = Vec::new();
+        for (bit, n) in [
+            (Self::SYN, "SYN"),
+            (Self::FIN, "FIN"),
+            (Self::RST, "RST"),
+            (Self::PSH, "PSH"),
+            (Self::ACK, "ACK"),
+        ] {
+            if self.has(bit) {
+                v.push(n);
+            }
+        }
+        v.join(",")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TcpSegment {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: TcpFlags,
+    pub window: u16,
+    pub payload: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
+// Classification helpers
+// ---------------------------------------------------------------------------
+
+/// Coarse protocol class, used for colouring and filtering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProtoClass {
+    Arp,
+    Icmp,
+    Tcp,
+    Udp,
+    Dhcp,
+    Other,
+}
+
+impl EthernetFrame {
+    pub fn ipv4(&self) -> Option<&Ipv4Packet> {
+        match &self.payload {
+            EtherPayload::Ipv4(p) => Some(p),
+            _ => None,
+        }
+    }
+    pub fn ipv4_mut(&mut self) -> Option<&mut Ipv4Packet> {
+        match &mut self.payload {
+            EtherPayload::Ipv4(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn class(&self) -> ProtoClass {
+        match &self.payload {
+            EtherPayload::Arp(_) => ProtoClass::Arp,
+            EtherPayload::Ipv4(ip) => match &ip.payload {
+                IpPayload::Icmp(_) => ProtoClass::Icmp,
+                IpPayload::Tcp(_) => ProtoClass::Tcp,
+                IpPayload::Udp(u) => {
+                    if matches!(u.src_port, 67 | 68) || matches!(u.dst_port, 67 | 68) {
+                        ProtoClass::Dhcp
+                    } else {
+                        ProtoClass::Udp
+                    }
+                }
+                IpPayload::Raw { .. } => ProtoClass::Other,
+            },
+            EtherPayload::Raw { .. } => ProtoClass::Other,
+        }
+    }
+
+    /// Wire length in bytes (without FCS), padded to the Ethernet minimum.
+    pub fn wire_len(&self) -> usize {
+        self.encode().len().max(60)
+    }
+
+    /// One-line human readable summary, like a packet analyser "Info" column.
+    pub fn summary(&self) -> String {
+        let vlan = self.vlan.map(|v| format!("[VLAN {v}] ")).unwrap_or_default();
+        let body = match &self.payload {
+            EtherPayload::Arp(a) => match a.op {
+                ArpOp::Request => format!("ARP Who has {}? Tell {}", a.target_ip, a.sender_ip),
+                ArpOp::Reply => format!("ARP {} is at {}", a.sender_ip, a.sender_mac),
+            },
+            EtherPayload::Ipv4(ip) => {
+                let l4 = match &ip.payload {
+                    IpPayload::Icmp(i) => match i {
+                        IcmpPacket::EchoRequest { id, seq, .. } => {
+                            format!("ICMP Echo request id={id} seq={seq}")
+                        }
+                        IcmpPacket::EchoReply { id, seq, .. } => {
+                            format!("ICMP Echo reply id={id} seq={seq}")
+                        }
+                        IcmpPacket::DestUnreachable { code, .. } => {
+                            format!("ICMP Destination unreachable ({})", unreach_name(*code))
+                        }
+                        IcmpPacket::TimeExceeded { .. } => "ICMP Time exceeded (TTL=0)".into(),
+                    },
+                    IpPayload::Udp(u) => {
+                        if let Some(d) = crate::dhcp::DhcpMessage::decode(&u.payload) {
+                            format!("DHCP {} xid=0x{:08x}", d.msg_type_name(), d.xid)
+                        } else {
+                            format!(
+                                "UDP {} → {} len={}",
+                                u.src_port,
+                                u.dst_port,
+                                u.payload.len()
+                            )
+                        }
+                    }
+                    IpPayload::Tcp(t) => format!(
+                        "TCP {} → {} [{}] seq={} ack={} len={}",
+                        t.src_port,
+                        t.dst_port,
+                        t.flags.names(),
+                        t.seq,
+                        t.ack,
+                        t.payload.len()
+                    ),
+                    IpPayload::Raw { proto, data } => format!("IP proto={proto} len={}", data.len()),
+                };
+                format!("{} → {} {} TTL={}", ip.src, ip.dst, l4, ip.ttl)
+            }
+            EtherPayload::Raw { ethertype, data } => {
+                format!("EtherType 0x{ethertype:04x} len={}", data.len())
+            }
+        };
+        format!("{vlan}{body}")
+    }
+
+    /// Layer-by-layer decoded description: (layer title, field lines).
+    pub fn layers(&self) -> Vec<(String, Vec<String>)> {
+        let mut out = Vec::new();
+        let mut l2 = vec![
+            format!("宛先MAC: {}", self.dst),
+            format!("送信元MAC: {}", self.src),
+        ];
+        if let Some(v) = self.vlan {
+            l2.push(format!("802.1Q タグ: VLAN {v}"));
+        }
+        let et = match &self.payload {
+            EtherPayload::Arp(_) => ETHERTYPE_ARP,
+            EtherPayload::Ipv4(_) => ETHERTYPE_IPV4,
+            EtherPayload::Raw { ethertype, .. } => *ethertype,
+        };
+        l2.push(format!("EtherType: 0x{et:04x}"));
+        l2.push(format!("フレーム長: {} bytes", self.wire_len()));
+        out.push(("L2 Ethernet II".to_string(), l2));
+        match &self.payload {
+            EtherPayload::Arp(a) => out.push((
+                "L2.5 ARP".into(),
+                vec![
+                    format!("オペレーション: {:?}", a.op),
+                    format!("送信元MAC: {}", a.sender_mac),
+                    format!("送信元IP: {}", a.sender_ip),
+                    format!("ターゲットMAC: {}", a.target_mac),
+                    format!("ターゲットIP: {}", a.target_ip),
+                ],
+            )),
+            EtherPayload::Ipv4(ip) => {
+                let proto = ip.payload.proto();
+                out.push((
+                    "L3 IPv4".into(),
+                    vec![
+                        format!("送信元: {}", ip.src),
+                        format!("宛先: {}", ip.dst),
+                        format!("TTL: {}", ip.ttl),
+                        format!("ID: 0x{:04x}", ip.id),
+                        format!("DSCP: {}", ip.dscp),
+                        format!("プロトコル: {} ({})", proto, proto_name(proto)),
+                    ],
+                ));
+                match &ip.payload {
+                    IpPayload::Icmp(i) => {
+                        let mut v = Vec::new();
+                        match i {
+                            IcmpPacket::EchoRequest { id, seq, data } => {
+                                v.push("タイプ: 8 (Echo request)".into());
+                                v.push(format!("ID: {id}  シーケンス: {seq}"));
+                                v.push(format!("データ: {} bytes", data.len()));
+                            }
+                            IcmpPacket::EchoReply { id, seq, data } => {
+                                v.push("タイプ: 0 (Echo reply)".into());
+                                v.push(format!("ID: {id}  シーケンス: {seq}"));
+                                v.push(format!("データ: {} bytes", data.len()));
+                            }
+                            IcmpPacket::DestUnreachable { code, original } => {
+                                v.push("タイプ: 3 (Destination unreachable)".into());
+                                v.push(format!("コード: {code} ({})", unreach_name(*code)));
+                                v.push(format!("元パケット: {} bytes", original.len()));
+                            }
+                            IcmpPacket::TimeExceeded { original } => {
+                                v.push("タイプ: 11 (Time exceeded)".into());
+                                v.push(format!("元パケット: {} bytes", original.len()));
+                            }
+                        }
+                        out.push(("L3 ICMP".into(), v));
+                    }
+                    IpPayload::Udp(u) => {
+                        out.push((
+                            "L4 UDP".into(),
+                            vec![
+                                format!("送信元ポート: {}", u.src_port),
+                                format!("宛先ポート: {}", u.dst_port),
+                                format!("ペイロード: {} bytes", u.payload.len()),
+                            ],
+                        ));
+                        if let Some(d) = crate::dhcp::DhcpMessage::decode(&u.payload) {
+                            out.push(("L7 DHCP".into(), d.describe()));
+                        } else if !u.payload.is_empty() {
+                            out.push(("L7 データ".into(), vec![preview(&u.payload)]));
+                        }
+                    }
+                    IpPayload::Tcp(t) => {
+                        out.push((
+                            "L4 TCP".into(),
+                            vec![
+                                format!("送信元ポート: {}", t.src_port),
+                                format!("宛先ポート: {}", t.dst_port),
+                                format!("シーケンス番号: {}", t.seq),
+                                format!("確認応答番号: {}", t.ack),
+                                format!("フラグ: [{}]", t.flags.names()),
+                                format!("ウィンドウ: {}", t.window),
+                                format!("ペイロード: {} bytes", t.payload.len()),
+                            ],
+                        ));
+                        if !t.payload.is_empty() {
+                            out.push(("L7 データ".into(), vec![preview(&t.payload)]));
+                        }
+                    }
+                    IpPayload::Raw { data, .. } => {
+                        out.push(("データ".into(), vec![format!("{} bytes", data.len())]))
+                    }
+                }
+            }
+            EtherPayload::Raw { data, .. } => {
+                out.push(("データ".into(), vec![format!("{} bytes", data.len())]))
+            }
+        }
+        out
+    }
+
+    // -----------------------------------------------------------------------
+    // Wire encoding
+    // -----------------------------------------------------------------------
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(64);
+        b.extend_from_slice(&self.dst.0);
+        b.extend_from_slice(&self.src.0);
+        if let Some(v) = self.vlan {
+            b.extend_from_slice(&ETHERTYPE_VLAN.to_be_bytes());
+            b.extend_from_slice(&(v & 0x0fff).to_be_bytes());
+        }
+        match &self.payload {
+            EtherPayload::Arp(a) => {
+                b.extend_from_slice(&ETHERTYPE_ARP.to_be_bytes());
+                b.extend_from_slice(&[0, 1, 8, 0, 6, 4]);
+                let op: u16 = match a.op {
+                    ArpOp::Request => 1,
+                    ArpOp::Reply => 2,
+                };
+                b.extend_from_slice(&op.to_be_bytes());
+                b.extend_from_slice(&a.sender_mac.0);
+                b.extend_from_slice(&a.sender_ip.octets());
+                b.extend_from_slice(&a.target_mac.0);
+                b.extend_from_slice(&a.target_ip.octets());
+            }
+            EtherPayload::Ipv4(ip) => {
+                b.extend_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+                b.extend_from_slice(&ip.encode());
+            }
+            EtherPayload::Raw { ethertype, data } => {
+                b.extend_from_slice(&ethertype.to_be_bytes());
+                b.extend_from_slice(data);
+            }
+        }
+        while b.len() < 60 {
+            b.push(0);
+        }
+        b
+    }
+
+    pub fn hex_dump(&self) -> String {
+        hex_dump(&self.encode())
+    }
+}
+
+impl IpPayload {
+    pub fn proto(&self) -> u8 {
+        match self {
+            IpPayload::Icmp(_) => PROTO_ICMP,
+            IpPayload::Udp(_) => PROTO_UDP,
+            IpPayload::Tcp(_) => PROTO_TCP,
+            IpPayload::Raw { proto, .. } => *proto,
+        }
+    }
+}
+
+impl Ipv4Packet {
+    pub fn new(src: Ipv4Addr, dst: Ipv4Addr, payload: IpPayload) -> Self {
+        Ipv4Packet { src, dst, ttl: 64, id: 0, dscp: 0, payload }
+    }
+
+    /// (src_port, dst_port) of TCP/UDP, or (id, id) for ICMP echo.
+    pub fn ports(&self) -> Option<(u16, u16)> {
+        match &self.payload {
+            IpPayload::Tcp(t) => Some((t.src_port, t.dst_port)),
+            IpPayload::Udp(u) => Some((u.src_port, u.dst_port)),
+            IpPayload::Icmp(IcmpPacket::EchoRequest { id, .. })
+            | IpPayload::Icmp(IcmpPacket::EchoReply { id, .. }) => Some((*id, *id)),
+            _ => None,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let proto = self.payload.proto();
+        let l4 = match &self.payload {
+            IpPayload::Icmp(i) => i.encode(),
+            IpPayload::Udp(u) => u.encode(self.src, self.dst),
+            IpPayload::Tcp(t) => t.encode(self.src, self.dst),
+            IpPayload::Raw { data, .. } => data.clone(),
+        };
+        let total = 20 + l4.len();
+        let mut h = Vec::with_capacity(total);
+        h.push(0x45);
+        h.push(self.dscp << 2);
+        h.extend_from_slice(&(total as u16).to_be_bytes());
+        h.extend_from_slice(&self.id.to_be_bytes());
+        h.extend_from_slice(&0x4000u16.to_be_bytes()); // DF
+        h.push(self.ttl);
+        h.push(proto);
+        h.extend_from_slice(&[0, 0]);
+        h.extend_from_slice(&self.src.octets());
+        h.extend_from_slice(&self.dst.octets());
+        let c = checksum(&h, 0);
+        h[10..12].copy_from_slice(&c.to_be_bytes());
+        h.extend_from_slice(&l4);
+        h
+    }
+}
+
+impl IcmpPacket {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        match self {
+            IcmpPacket::EchoRequest { id, seq, data } | IcmpPacket::EchoReply { id, seq, data } => {
+                let t = if matches!(self, IcmpPacket::EchoRequest { .. }) { 8 } else { 0 };
+                b.extend_from_slice(&[t, 0, 0, 0]);
+                b.extend_from_slice(&id.to_be_bytes());
+                b.extend_from_slice(&seq.to_be_bytes());
+                b.extend_from_slice(data);
+            }
+            IcmpPacket::DestUnreachable { code, original } => {
+                b.extend_from_slice(&[3, *code, 0, 0, 0, 0, 0, 0]);
+                b.extend_from_slice(original);
+            }
+            IcmpPacket::TimeExceeded { original } => {
+                b.extend_from_slice(&[11, 0, 0, 0, 0, 0, 0, 0]);
+                b.extend_from_slice(original);
+            }
+        }
+        let c = checksum(&b, 0);
+        b[2..4].copy_from_slice(&c.to_be_bytes());
+        b
+    }
+}
+
+fn pseudo_sum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, len: usize) -> u32 {
+    let s = src.octets();
+    let d = dst.octets();
+    let mut sum = 0u32;
+    sum += u16::from_be_bytes([s[0], s[1]]) as u32;
+    sum += u16::from_be_bytes([s[2], s[3]]) as u32;
+    sum += u16::from_be_bytes([d[0], d[1]]) as u32;
+    sum += u16::from_be_bytes([d[2], d[3]]) as u32;
+    sum += proto as u32;
+    sum += len as u32;
+    sum
+}
+
+impl UdpDatagram {
+    pub fn encode(&self, src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
+        let len = 8 + self.payload.len();
+        let mut b = Vec::with_capacity(len);
+        b.extend_from_slice(&self.src_port.to_be_bytes());
+        b.extend_from_slice(&self.dst_port.to_be_bytes());
+        b.extend_from_slice(&(len as u16).to_be_bytes());
+        b.extend_from_slice(&[0, 0]);
+        b.extend_from_slice(&self.payload);
+        let mut c = checksum(&b, pseudo_sum(src, dst, PROTO_UDP, len));
+        if c == 0 {
+            c = 0xffff;
+        }
+        b[6..8].copy_from_slice(&c.to_be_bytes());
+        b
+    }
+}
+
+impl TcpSegment {
+    pub fn encode(&self, src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
+        let len = 20 + self.payload.len();
+        let mut b = Vec::with_capacity(len);
+        b.extend_from_slice(&self.src_port.to_be_bytes());
+        b.extend_from_slice(&self.dst_port.to_be_bytes());
+        b.extend_from_slice(&self.seq.to_be_bytes());
+        b.extend_from_slice(&self.ack.to_be_bytes());
+        b.push(5 << 4);
+        b.push(self.flags.0);
+        b.extend_from_slice(&self.window.to_be_bytes());
+        b.extend_from_slice(&[0, 0, 0, 0]);
+        b.extend_from_slice(&self.payload);
+        let c = checksum(&b, pseudo_sum(src, dst, PROTO_TCP, len));
+        b[16..18].copy_from_slice(&c.to_be_bytes());
+        b
+    }
+}
+
+/// RFC 1071 internet checksum.
+pub fn checksum(data: &[u8], initial: u32) -> u16 {
+    let mut sum = initial;
+    let mut chunks = data.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    if let [last] = chunks.remainder() {
+        sum += (*last as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+pub fn proto_name(p: u8) -> &'static str {
+    match p {
+        PROTO_ICMP => "ICMP",
+        PROTO_TCP => "TCP",
+        PROTO_UDP => "UDP",
+        _ => "?",
+    }
+}
+
+pub fn unreach_name(code: u8) -> &'static str {
+    match code {
+        0 => "ネットワーク到達不能",
+        1 => "ホスト到達不能",
+        3 => "ポート到達不能",
+        13 => "管理上禁止",
+        _ => "その他",
+    }
+}
+
+fn preview(data: &[u8]) -> String {
+    let s: String = data
+        .iter()
+        .take(120)
+        .map(|&c| {
+            if c == b'\n' {
+                '⏎'
+            } else if (0x20..0x7f).contains(&c) {
+                c as char
+            } else {
+                '.'
+            }
+        })
+        .collect();
+    if data.len() > 120 {
+        format!("{s}…")
+    } else {
+        s
+    }
+}
+
+pub fn hex_dump(data: &[u8]) -> String {
+    let mut s = String::new();
+    for (i, chunk) in data.chunks(16).enumerate() {
+        let _ = write!(s, "{:04x}  ", i * 16);
+        for j in 0..16 {
+            if let Some(b) = chunk.get(j) {
+                let _ = write!(s, "{b:02x} ");
+            } else {
+                s.push_str("   ");
+            }
+            if j == 7 {
+                s.push(' ');
+            }
+        }
+        s.push(' ');
+        for &b in chunk {
+            s.push(if (0x20..0x7f).contains(&b) { b as char } else { '.' });
+        }
+        s.push('\n');
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv4_header_checksum_valid() {
+        let p = Ipv4Packet::new(
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(10, 0, 0, 2),
+            IpPayload::Icmp(IcmpPacket::EchoRequest { id: 1, seq: 1, data: vec![1, 2, 3] }),
+        );
+        let b = p.encode();
+        // checksum over a header containing its checksum is 0
+        assert_eq!(checksum(&b[..20], 0), 0);
+        // icmp checksum
+        assert_eq!(checksum(&b[20..], 0), 0);
+    }
+
+    #[test]
+    fn tcp_checksum_valid() {
+        let src = Ipv4Addr::new(192, 168, 0, 1);
+        let dst = Ipv4Addr::new(192, 168, 0, 2);
+        let t = TcpSegment {
+            src_port: 1234,
+            dst_port: 80,
+            seq: 1,
+            ack: 0,
+            flags: TcpFlags(TcpFlags::SYN),
+            window: 1000,
+            payload: b"hello".to_vec(),
+        };
+        let b = t.encode(src, dst);
+        assert_eq!(checksum(&b, pseudo_sum(src, dst, PROTO_TCP, b.len())), 0);
+    }
+}

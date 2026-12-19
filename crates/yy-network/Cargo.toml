@@ -1,0 +1,13 @@
+[package]
+name = "yy-network"
+description = "Network design & packet-flow emulator (Windows desktop app, pure Rust)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+netsim-core = { path = "../netsim-core" }
+eframe = { version = "0.38", features = ["glow"] }
+rfd = "0.18"
+serde.workspace = true
+serde_json.workspace = true
