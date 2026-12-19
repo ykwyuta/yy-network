@@ -43,6 +43,9 @@ pub fn proto_color(c: ProtoClass) -> Color32 {
         ProtoClass::Tcp => Color32::from_rgb(70, 130, 230),
         ProtoClass::Udp => Color32::from_rgb(160, 100, 220),
         ProtoClass::Dhcp => Color32::from_rgb(240, 120, 50),
+        ProtoClass::Dns => Color32::from_rgb(40, 190, 200),
+        ProtoClass::Stp => Color32::from_rgb(150, 110, 70),
+        ProtoClass::Ospf => Color32::from_rgb(230, 90, 160),
         ProtoClass::Other => Color32::GRAY,
     }
 }
@@ -54,6 +57,9 @@ pub fn proto_label(c: ProtoClass) -> &'static str {
         ProtoClass::Tcp => "TCP",
         ProtoClass::Udp => "UDP",
         ProtoClass::Dhcp => "DHCP",
+        ProtoClass::Dns => "DNS",
+        ProtoClass::Stp => "STP",
+        ProtoClass::Ospf => "OSPF",
         ProtoClass::Other => "他",
     }
 }

@@ -4,6 +4,8 @@ use crate::util;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind};
 use netsim_core::device::{Device, DeviceId, DeviceType};
 use netsim_core::network::TraceStatus;
+use netsim_core::ospf::NbrState;
+use netsim_core::stp::PortState;
 use std::collections::HashSet;
 
 const R: f32 = 26.0;
@@ -225,10 +227,35 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             let pc = Color32::from_gray(90);
             painter.text(pa, Align2::CENTER_CENTER, &da.ports[l.a.1].name, f.clone(), pc);
             painter.text(pb, Align2::CENTER_CENTER, &db.ports[l.b.1].name, f, pc);
-            // port state dots
-            for (pt, dev, port) in [(a + dir * R * zoom, da, l.a.1), (b - dir * R * zoom, db, l.b.1)] {
-                let up = dev.ports[port].enabled && l.up;
-                painter.circle_filled(pt, 3.5, if up { Color32::from_rgb(40, 180, 80) } else { Color32::from_rgb(220, 60, 60) });
+        }
+        // port state dots (STP state on switches)
+        let dir = (b - a).normalized();
+        let n = vec2(-dir.y, dir.x) * 10.0;
+        for (pt, out, dev, port) in [(a + dir * R * zoom, dir, da, l.a.1), (b - dir * R * zoom, -dir, db, l.b.1)] {
+            let up = dev.ports[port].enabled && l.up;
+            let mut col = if up { Color32::from_rgb(40, 180, 80) } else { Color32::from_rgb(220, 60, 60) };
+            let mut role = "";
+            if let (true, Some(sw)) = (up, dev.switch.as_ref().filter(|s| s.stp.enabled)) {
+                if let Some(sp) = sw.stp_instance(app.stp_vlan).and_then(|i| i.ports.get(port)) {
+                    col = match sp.state {
+                        PortState::Forwarding => Color32::from_rgb(40, 180, 80),
+                        PortState::Learning | PortState::Listening => Color32::from_rgb(240, 170, 30),
+                        PortState::Blocking | PortState::Discarding => Color32::from_rgb(230, 110, 20),
+                        PortState::Disabled => Color32::from_rgb(220, 60, 60),
+                    };
+                    if !sp.edge {
+                        role = sp.role.short();
+                    }
+                    if matches!(sp.state, PortState::Blocking | PortState::Discarding) {
+                        // a "blocked" bar across the cable
+                        let c = pt + out * 16.0;
+                        painter.line_segment([c - n, c + n], Stroke::new(3.0, col));
+                    }
+                }
+            }
+            painter.circle_filled(pt, 3.5, col);
+            if !role.is_empty() && zoom > 0.6 {
+                painter.text(pt + out * 30.0 - n * 1.1, Align2::CENTER_CENTER, role, FontId::proportional(10.0), col);
             }
         }
     }
@@ -245,6 +272,24 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         let sel = app.selected == Selection::Device(d.id) || app.connect_from == Some(d.id);
         let hov = hovered_dev == Some(d.id);
         draw_device(&painter, c, R * zoom, d.dtype, sel, hov);
+        let badge = |txt: &str, col: Color32, k: f32| {
+            let at = c + vec2(R * zoom * 0.9, -R * zoom * 0.95 + k * 15.0);
+            let gal = painter.layout_no_wrap(txt.to_string(), FontId::proportional(9.5), Color32::WHITE);
+            let rect = egui::Rect::from_min_size(at, gal.size()).expand2(vec2(3.0, 1.0));
+            painter.rect_filled(rect, 3.0, col);
+            painter.galley(at, gal, Color32::WHITE);
+        };
+        let stp_root = d.switch.as_ref().and_then(|s| s.stp_instance(app.stp_vlan).filter(|i| s.stp.enabled && i.is_root() && i.has_peers()));
+        if stp_root.is_some() {
+            badge("ROOT", Color32::from_rgb(150, 110, 70), 0.0);
+        }
+        if let Some(ip) = d.ip.as_ref().filter(|i| i.ospf.enabled) {
+            let full = ip.rt.ospf.neighbors.values().filter(|n| n.state == NbrState::Full).count();
+            badge(&format!("OSPF {full}"), util::proto_color(netsim_core::packet::ProtoClass::Ospf), 0.0);
+        }
+        if d.ip.as_ref().map(|i| i.services.dns).unwrap_or(false) {
+            badge("DNS", util::proto_color(netsim_core::packet::ProtoClass::Dns), 1.0);
+        }
         painter.text(
             c + vec2(0.0, R * zoom + 4.0),
             Align2::CENTER_TOP,

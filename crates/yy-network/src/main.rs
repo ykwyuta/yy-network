@@ -55,7 +55,9 @@ fn spawn_sim_thread(shared: SharedRef) {
 }
 
 fn main() -> eframe::Result {
-    let mut net = netsim_core::presets::build("nat");
+    // YYNET_PRESET=<name> opens another sample topology at start
+    let preset = std::env::var("YYNET_PRESET").unwrap_or_else(|_| "nat".into());
+    let mut net = netsim_core::presets::build(&preset);
     net.start_dhcp_clients();
     let shared = Arc::new(Mutex::new(Shared {
         net,

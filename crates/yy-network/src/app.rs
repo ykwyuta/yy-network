@@ -49,9 +49,11 @@ pub struct YyApp {
     pub inspector_tab: InspectorTab,
     pub ping_target: String,
     pub ping_count: u16,
+    pub lookup_type: &'static str,
     pub http_target: String,
     pub http_port: String,
     pub trace_filter: String,
+    pub hide_keepalive: bool,
     pub trace_only_selected: bool,
     pub follow_trace: bool,
     pub log_layers: HashSet<Layer>,
@@ -61,6 +63,8 @@ pub struct YyApp {
     pub bridge_sig: String,
     pub new_subif_vlan: String,
     pub show_labels: bool,
+    /// VLAN whose spanning-tree instance the canvas shows (PVST+).
+    pub stp_vlan: u16,
 }
 
 impl YyApp {
@@ -84,18 +88,24 @@ impl YyApp {
             inspector_tab: InspectorTab::Config,
             ping_target: "203.0.113.254".into(),
             ping_count: 4,
+            lookup_type: "A",
             http_target: "192.168.1.10".into(),
             http_port: "80".into(),
             trace_filter: String::new(),
+            hide_keepalive: true,
             trace_only_selected: false,
             follow_trace: true,
             log_layers: Layer::ALL.iter().copied().collect(),
             log_only_selected: false,
-            status: "サンプル「NAT + 外部公開」を読み込みました。上部の「外部接続」をONにすると実PCから接続できます。".into(),
+            status: match std::env::var("YYNET_PRESET").ok().and_then(|k| presets::PRESETS.iter().find(|p| p.0 == k)) {
+                Some((_, label)) if *label != presets::PRESETS[0].1 => format!("サンプル「{label}」を読み込みました"),
+                _ => "サンプル「NAT + 外部公開」を読み込みました。上部の「外部接続」をONにすると実PCから接続できます。".into(),
+            },
             file: None,
             bridge_sig: String::new(),
             new_subif_vlan: "10".into(),
             show_labels: true,
+            stp_vlan: 1,
         }
     }
 
@@ -189,6 +199,10 @@ impl YyApp {
             });
             ui.menu_button("表示", |ui| {
                 ui.checkbox(&mut self.show_labels, "IPアドレス/ポート名を表示");
+                ui.horizontal(|ui| {
+                    ui.label("STP表示VLAN (PVST+)");
+                    ui.add(egui::DragValue::new(&mut self.stp_vlan).range(1..=4094));
+                });
                 if ui.button("表示位置をリセット").clicked() {
                     self.pan = egui::Vec2::ZERO;
                     self.zoom = 1.0;
@@ -316,6 +330,9 @@ impl YyApp {
             netsim_core::packet::ProtoClass::Tcp,
             netsim_core::packet::ProtoClass::Udp,
             netsim_core::packet::ProtoClass::Dhcp,
+            netsim_core::packet::ProtoClass::Dns,
+            netsim_core::packet::ProtoClass::Stp,
+            netsim_core::packet::ProtoClass::Ospf,
         ] {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());

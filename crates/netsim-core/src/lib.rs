@@ -10,6 +10,9 @@
 //!   match, TTL handling, ICMP (echo / unreachable / time exceeded), DHCP,
 //!   static NAT (port forwarding) / PAT, ACLs and a stateful firewall.
 //!   L3 switches combine VLAN switching with SVIs.
+//! * **STP** – IEEE 802.1D spanning tree prevents L2 loops.
+//! * **OSPF** – link-state dynamic routing (Hello, LSA flooding, SPF).
+//! * **DNS** – authoritative/forwarding DNS servers and a stub resolver.
 //! * **L4/L7** – a small TCP implementation (3‑way handshake, sequence /
 //!   acknowledgement numbers, retransmission, FIN/RST) with echo, HTTP and a
 //!   telnet-style device console running on top.
@@ -25,12 +28,22 @@ pub mod apps;
 pub mod bridge;
 pub mod device;
 pub mod dhcp;
+pub mod dns;
+pub mod dnssec;
+pub mod frag;
 pub mod ipnode;
 pub mod nat;
 pub mod network;
+pub mod ospf;
+pub mod ipv6;
 pub mod packet;
 pub mod pcap;
 pub mod presets;
+pub mod resolver;
+pub mod rib;
+pub mod rip;
+pub mod bgp;
+pub mod stp;
 pub mod switch;
 pub mod tcp;
 

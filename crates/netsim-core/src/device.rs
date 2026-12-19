@@ -6,6 +6,7 @@ use crate::bridge::BridgeOut;
 use crate::ipnode::{IpNode, L3Iface, Services};
 use crate::network::{Layer, LinkId};
 use crate::packet::EthernetFrame;
+use crate::stp::PortView;
 use crate::switch::Switch;
 use crate::SimTime;
 use serde::{Deserialize, Serialize};
@@ -121,6 +122,8 @@ pub struct Ctx {
     pub now: SimTime,
     /// Name of the device being processed (used for prompts / banners).
     pub dev_name: String,
+    /// Carrier state of each physical port (enabled, cabled and link up).
+    pub port_up: Vec<bool>,
     /// Frames to send: (physical port, frame).
     pub out: Vec<(usize, EthernetFrame)>,
     /// Frames from the IP stack: (L3 interface index, frame).
@@ -149,7 +152,11 @@ impl Device {
                 link: None,
             })
             .collect();
-        let switch = dtype.has_switch().then(|| Switch::new(n));
+        let switch = dtype.has_switch().then(|| {
+            let mut sw = Switch::new(n);
+            sw.bridge_mac = MacAddr::generate(id, 0);
+            sw
+        });
         let ip = dtype.has_ip().then(|| {
             let mut node = IpNode::default();
             match dtype {
@@ -197,6 +204,7 @@ impl Device {
         self.ports.push(Port { name: name.clone(), mac, enabled: true, link: None });
         if let Some(sw) = &mut self.switch {
             sw.modes.push(Default::default());
+            sw.stp.ports.push(Default::default());
         }
         if matches!(self.dtype, DeviceType::Router | DeviceType::Firewall | DeviceType::Internet) {
             if let Some(ip) = &mut self.ip {
@@ -206,8 +214,18 @@ impl Device {
         i
     }
 
-    fn port_up(&self) -> Vec<bool> {
-        self.ports.iter().map(|p| p.enabled && p.link.is_some()).collect()
+    /// Carrier state per port: the network fills `ctx.port_up` (link present
+    /// and up, port enabled); fall back to local knowledge otherwise.
+    fn port_up(&self, ctx: &Ctx) -> Vec<bool> {
+        if ctx.port_up.len() == self.ports.len() {
+            ctx.port_up.clone()
+        } else {
+            self.ports.iter().map(|p| p.enabled && p.link.is_some()).collect()
+        }
+    }
+
+    fn port_macs(&self) -> Vec<MacAddr> {
+        self.ports.iter().map(|p| p.mac).collect()
     }
 
     fn port_names(&self) -> Vec<String> {
@@ -235,8 +253,9 @@ impl Device {
         }
         if self.dtype == DeviceType::Hub {
             let mut outs = Vec::new();
+            let up = self.port_up(ctx);
             for (i, p) in self.ports.iter().enumerate() {
-                if i != port && p.enabled && p.link.is_some() {
+                if i != port && up[i] {
                     ctx.out.push((i, frame.clone()));
                     outs.push(p.name.clone());
                 }
@@ -244,19 +263,13 @@ impl Device {
             ctx.log(Layer::Phy, format!("リピート: 全ポートへ電気信号を複製 → {}", outs.join(", ")));
             return;
         }
+        let names = self.port_names();
+        let up = self.port_up(ctx);
+        let macs = self.port_macs();
+        let svis = self.svis();
         if let Some(sw) = &mut self.switch {
-            let names = self.ports.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
-            let up = self.ports.iter().map(|p| p.enabled && p.link.is_some()).collect::<Vec<_>>();
-            let svis = match &self.ip {
-                Some(ip) => ip
-                    .ifaces
-                    .iter()
-                    .filter(|i| i.port.is_none())
-                    .filter_map(|i| i.vlan.map(|v| (v, i.mac)))
-                    .collect(),
-                None => Vec::new(),
-            };
-            if let Some((vlan, f)) = sw.receive(ctx, port, &names, &up, &svis, frame) {
+            let pv = PortView { names: &names, macs: &macs, up: &up };
+            if let Some((vlan, f)) = sw.receive(ctx, port, &pv, &svis, frame) {
                 if let Some(ip) = &mut self.ip {
                     ip.receive_svi(ctx, vlan, f);
                 }
@@ -269,8 +282,11 @@ impl Device {
 
     /// Periodic timers.
     pub fn tick(&mut self, ctx: &mut Ctx) {
+        let names = self.port_names();
+        let up = self.port_up(ctx);
+        let macs = self.port_macs();
         if let Some(sw) = &mut self.switch {
-            sw.tick(ctx);
+            sw.tick(ctx, &PortView { names: &names, macs: &macs, up: &up });
         }
         if let Some(ip) = &mut self.ip {
             ip.tick(ctx);
@@ -286,8 +302,8 @@ impl Device {
         }
         let outs = std::mem::take(&mut ctx.iface_out);
         let names = self.port_names();
-        let up = self.port_up();
-        let _ = self.svis();
+        let up = self.port_up(ctx);
+        let macs = self.port_macs();
         for (iface, mut f) in outs {
             let Some(ifc) = self.ip.as_ref().and_then(|ip| ip.ifaces.get(iface)) else { continue };
             match (ifc.port, ifc.vlan) {
@@ -297,7 +313,7 @@ impl Device {
                 }
                 (None, Some(vlan)) => {
                     if let Some(sw) = &mut self.switch {
-                        sw.forward(ctx, None, vlan, &f, &names, &up);
+                        sw.forward(ctx, None, vlan, &f, &PortView { names: &names, macs: &macs, up: &up });
                     }
                 }
                 _ => {}

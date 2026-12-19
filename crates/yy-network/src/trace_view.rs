@@ -15,6 +15,7 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
                 ui.label("フィルタ");
                 ui.add(egui::TextEdit::singleline(&mut app.trace_filter).desired_width(160.0).hint_text("例: TCP, 192.168.1.10, ARP"));
                 ui.checkbox(&mut app.trace_only_selected, "選択中の機器/ケーブルのみ");
+                ui.checkbox(&mut app.hide_keepalive, "定期制御を隠す").on_hover_text("STPの定期BPDU と OSPF Hello を一覧から隠します (キャンバス上には表示されます)");
                 ui.checkbox(&mut app.follow_trace, "自動スクロール");
             }
             BottomTab::Log => {
@@ -62,6 +63,7 @@ fn packet_list(app: &mut YyApp, ui: &mut egui::Ui, net: &Network) {
         .trace
         .iter()
         .filter(|t| t.link != 0)
+        .filter(|t| !app.hide_keepalive || !t.frame.is_keepalive())
         .filter(|t| match app.selected {
             _ if !app.trace_only_selected => true,
             Selection::Device(d) => t.from.0 == d || t.to.0 == d,
