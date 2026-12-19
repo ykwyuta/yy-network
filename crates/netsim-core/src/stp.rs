@@ -13,6 +13,13 @@
 //!   per VLAN with its own bridge priority (extended system id = VLAN),
 //!   BPDUs sent to 01:00:0c:cc:cc:cd with the VLAN tag on trunks.
 //!
+//! * IEEE 802.1s MSTP: VLANs are mapped to a few spanning tree instances
+//!   (MSTI). Bridges with the same region name, revision and VLAN mapping
+//!   (compared through the configuration digest) form a region and exchange
+//!   one BPDU per port that carries the CIST and a record for every MSTI.
+//!   Ports facing another region or an RSTP/STP bridge are boundary ports
+//!   where every MSTI follows the CIST.
+//!
 //! Ports that never receive a BPDU are treated as edge ports (like
 //! PortFast) and forward immediately.
 
@@ -68,6 +75,33 @@ pub struct Bpdu {
     /// PVST+: the VLAN this BPDU belongs to.
     #[serde(default)]
     pub vlan: Option<u16>,
+    /// MSTP (version 3): region identification and the MSTI records.
+    #[serde(default)]
+    pub mst: Option<MstBpdu>,
+    /// Instance that produced this BPDU inside the simulator (not on the wire).
+    #[serde(skip)]
+    pub msti_of: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MstBpdu {
+    pub region: String,
+    pub revision: u16,
+    pub digest: [u8; 16],
+    pub msti: Vec<MstiRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MstiRecord {
+    pub id: u16,
+    pub flags: u8,
+    /// Regional root of this MSTI.
+    pub root: BridgeId,
+    pub cost: u32,
+    /// Upper four bits of the sender's bridge priority for this MSTI.
+    pub bridge_prio: u8,
+    pub port_prio: u8,
+    pub hops: u8,
 }
 
 impl Bpdu {
@@ -82,12 +116,7 @@ impl Bpdu {
     }
 
     fn role_name(&self) -> &'static str {
-        match (self.flags >> 2) & 3 {
-            1 => "Alternate/Backup",
-            2 => "Root",
-            3 => "Designated",
-            _ => "Unknown",
-        }
+        role_of(self.flags)
     }
 
     /// Priority vector: lower is better.
@@ -97,6 +126,11 @@ impl Bpdu {
 
     pub fn summary(&self) -> String {
         let kind = match (self.version, self.vlan) {
+            (3, _) => format!(
+                "MST BPDU [{}] MSTI×{}",
+                self.mst.as_ref().map(|m| m.region.as_str()).unwrap_or(""),
+                self.mst.as_ref().map(|m| m.msti.len()).unwrap_or(0)
+            ),
             (0, None) => "STP Conf.".to_string(),
             (_, None) => "RST BPDU".to_string(),
             (0, Some(v)) => format!("PVST+ VLAN{v}"),
@@ -121,6 +155,7 @@ impl Bpdu {
     pub fn describe(&self) -> Vec<String> {
         let mut v = vec![match self.version {
             0 => "プロトコル: IEEE 802.1D STP (Configuration BPDU, バージョン 0)".to_string(),
+            3 => "プロトコル: IEEE 802.1s MSTP (MST BPDU, バージョン 3) — CIST の情報".to_string(),
             _ => "プロトコル: IEEE 802.1w RSTP (RST BPDU, バージョン 2, タイプ 0x02)".to_string(),
         }];
         if let Some(vl) = self.vlan {
@@ -157,6 +192,28 @@ impl Bpdu {
             format!("Message Age: {} 秒", self.message_age),
             format!("Max Age: {} 秒 / Hello: {} 秒 / Forward Delay: {} 秒", self.max_age, self.hello, self.fwd_delay),
         ]);
+        if let Some(m) = &self.mst {
+            v.push(format!(
+                "MST構成ID: リージョン名 \"{}\" / リビジョン {} / ダイジェスト {}",
+                m.region,
+                m.revision,
+                m.digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            ));
+            v.push("  (名前・リビジョン・VLAN→インスタンス対応表のダイジェストが一致すると同じリージョン)".into());
+            for r in &m.msti {
+                v.push(format!(
+                    "MSTI {}: リージョナルルート {} / コスト {} / ブリッジ優先度 {} / ポート優先度 {} / 残りホップ {} / フラグ 0x{:02x} ({})",
+                    r.id,
+                    r.root,
+                    r.cost,
+                    (r.bridge_prio as u16) << 8,
+                    r.port_prio,
+                    r.hops,
+                    r.flags,
+                    role_of(r.flags)
+                ));
+            }
+        }
         v
     }
 
@@ -179,12 +236,46 @@ impl Bpdu {
         if rst {
             b.push(0); // version 1 length
         }
+        if let (3, Some(m)) = (self.version, &self.mst) {
+            let mut v3 = vec![0u8]; // configuration identifier format selector
+            let mut name = [0u8; 32];
+            for (d, c) in name.iter_mut().zip(m.region.bytes()) {
+                *d = c;
+            }
+            v3.extend_from_slice(&name);
+            v3.extend_from_slice(&m.revision.to_be_bytes());
+            v3.extend_from_slice(&m.digest);
+            v3.extend_from_slice(&0u32.to_be_bytes()); // CIST internal root path cost
+            v3.extend_from_slice(&self.bridge.priority.to_be_bytes());
+            v3.extend_from_slice(&self.bridge.mac.0);
+            v3.push(20); // remaining hops
+            for r in &m.msti {
+                v3.push(r.flags);
+                v3.extend_from_slice(&r.root.priority.to_be_bytes());
+                v3.extend_from_slice(&r.root.mac.0);
+                v3.extend_from_slice(&r.cost.to_be_bytes());
+                v3.push(r.bridge_prio);
+                v3.push(r.port_prio);
+                v3.push(r.hops);
+            }
+            b.extend_from_slice(&(v3.len() as u16).to_be_bytes());
+            b.extend_from_slice(&v3);
+        }
         if let Some(v) = self.vlan {
             // PVST+ originating VLAN TLV
             b.extend_from_slice(&[0, 0, 0, 2]);
             b.extend_from_slice(&v.to_be_bytes());
         }
         b
+    }
+}
+
+fn role_of(flags: u8) -> &'static str {
+    match (flags >> 2) & 3 {
+        1 => "Alternate/Backup",
+        2 => "Root",
+        3 => "Designated",
+        _ => "Unknown",
     }
 }
 
@@ -265,6 +356,8 @@ pub enum StpMode {
     Stp,
     /// IEEE 802.1w
     Rstp,
+    /// IEEE 802.1s
+    Mstp,
 }
 
 impl StpMode {
@@ -272,6 +365,7 @@ impl StpMode {
         match self {
             StpMode::Stp => "STP (IEEE 802.1D)",
             StpMode::Rstp => "RSTP (IEEE 802.1w)",
+            StpMode::Mstp => "MSTP (IEEE 802.1s)",
         }
     }
 }
@@ -304,6 +398,66 @@ pub struct StpConfig {
     pub max_age: u16,
     pub fwd_delay: u16,
     pub ports: Vec<StpPortConfig>,
+    /// MSTP region and instances.
+    #[serde(default)]
+    pub mst: MstConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MstConfig {
+    pub region: String,
+    pub revision: u16,
+    pub instances: Vec<MstInstanceConfig>,
+}
+
+impl Default for MstConfig {
+    fn default() -> Self {
+        MstConfig { region: "REGION1".into(), revision: 1, instances: vec![] }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MstInstanceConfig {
+    /// MSTI number (1-64).
+    pub id: u16,
+    pub vlans: Vec<u16>,
+    pub priority: u16,
+}
+
+impl MstConfig {
+    /// The instance a VLAN is mapped to (0 = CIST/IST).
+    pub fn msti_of(&self, vlan: u16) -> u16 {
+        self.instances.iter().find(|i| i.vlans.contains(&vlan)).map(|i| i.id).unwrap_or(0)
+    }
+
+    /// Configuration digest: HMAC-MD5 over the 4096-entry VLAN→MSTI table
+    /// with the key from IEEE 802.1Q 13.7.
+    pub fn digest(&self) -> [u8; 16] {
+        use md5::{Digest, Md5};
+        const KEY: [u8; 16] = [0x13, 0xac, 0x06, 0xa6, 0x2e, 0x47, 0xfd, 0x51, 0xf9, 0x5d, 0x2b, 0xa2, 0x43, 0xcd, 0x03, 0x46];
+        let mut table = Vec::with_capacity(8192);
+        for v in 0..4096u16 {
+            table.extend_from_slice(&self.msti_of(v).to_be_bytes());
+        }
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        for i in 0..16 {
+            ipad[i] ^= KEY[i];
+            opad[i] ^= KEY[i];
+        }
+        let mut h = Md5::new();
+        h.update(ipad);
+        h.update(&table);
+        let inner = h.finalize();
+        let mut h = Md5::new();
+        h.update(opad);
+        h.update(inner);
+        h.finalize().into()
+    }
+
+    pub fn vlans_of(&self, msti: u16) -> Vec<u16> {
+        self.instances.iter().find(|i| i.id == msti).map(|i| i.vlans.clone()).unwrap_or_default()
+    }
 }
 
 impl StpConfig {
@@ -318,27 +472,45 @@ impl StpConfig {
             max_age: 20,
             fwd_delay: 15,
             ports: vec![StpPortConfig::default(); ports],
+            mst: MstConfig::default(),
         }
     }
 
     /// Configured priority for an instance (0 = the common tree).
+    /// Per-VLAN spanning tree (PVST+ / Rapid-PVST+) is in use.
+    pub fn pvst(&self) -> bool {
+        self.per_vlan && self.mode != StpMode::Mstp
+    }
+
     pub fn priority_for(&self, vlan: u16) -> u16 {
+        if self.mode == StpMode::Mstp {
+            return self.mst.instances.iter().find(|i| i.id == vlan && vlan > 0).map(|i| i.priority).unwrap_or(self.priority);
+        }
         self.vlan_priority.iter().find(|(v, _)| *v == vlan).map(|(_, p)| *p).unwrap_or(self.priority)
     }
 
     /// Bridge ID of an instance: with PVST the VLAN is added as the
     /// extended system ID (e.g. 32768 + VLAN 10 = 32778).
     pub fn bridge_id(&self, mac: MacAddr, vlan: u16) -> BridgeId {
-        let ext = if self.per_vlan { vlan } else { 0 };
+        let ext = if self.per_vlan || self.mode == StpMode::Mstp { vlan } else { 0 };
         BridgeId { priority: self.priority_for(vlan).saturating_add(ext), mac }
     }
 
     pub fn name(&self) -> String {
+        if self.mode == StpMode::Mstp {
+            return format!(
+                "MSTP (IEEE 802.1s) リージョン \"{}\" リビジョン {} / インスタンス {} 個 + CIST",
+                self.mst.region,
+                self.mst.revision,
+                self.mst.instances.len()
+            );
+        }
         match (self.mode, self.per_vlan) {
             (StpMode::Stp, false) => "STP (IEEE 802.1D, 全VLAN共通)".into(),
             (StpMode::Rstp, false) => "RSTP (IEEE 802.1w, 全VLAN共通)".into(),
             (StpMode::Stp, true) => "PVST+ (VLANごとの 802.1D)".into(),
             (StpMode::Rstp, true) => "Rapid-PVST+ (VLANごとの 802.1w)".into(),
+            (StpMode::Mstp, _) => unreachable!(),
         }
     }
 }
@@ -395,6 +567,8 @@ pub struct StpRuntime {
     pub instances: BTreeMap<u16, StpInstance>,
     /// VLANs seen in frames / BPDUs on trunks (PVST creates instances for them).
     pub known_vlans: std::collections::BTreeSet<u16>,
+    /// MSTP: ports facing another region or an RSTP/STP bridge.
+    pub boundary: std::collections::BTreeSet<usize>,
 }
 
 /// Information the STP engine needs about the device's physical ports.
@@ -427,7 +601,13 @@ impl Stp<'_> {
     }
 
     fn tag(&self) -> String {
-        if self.cfg.per_vlan {
+        if self.cfg.mode == StpMode::Mstp {
+            if self.inst.vlan == 0 {
+                "MSTP[CIST]".into()
+            } else {
+                format!("MSTP[MSTI{}]", self.inst.vlan)
+            }
+        } else if self.cfg.pvst() {
             format!("STP[VLAN{}]", self.inst.vlan)
         } else if self.cfg.mode == StpMode::Rstp {
             "RSTP".into()
@@ -447,7 +627,7 @@ impl Stp<'_> {
 
     /// The port runs the rapid (802.1w) state machine.
     fn rapid(&self, p: usize) -> bool {
-        self.cfg.mode == StpMode::Rstp && !self.inst.ports.get(p).map(|x| x.legacy).unwrap_or(false)
+        matches!(self.cfg.mode, StpMode::Rstp | StpMode::Mstp) && !self.inst.ports.get(p).map(|x| x.legacy).unwrap_or(false)
     }
 
     fn member_up(&self, pv: &PortView, p: usize) -> bool {
@@ -462,7 +642,7 @@ impl Stp<'_> {
 
     fn tc_window(&self) -> SimTime {
         match self.cfg.mode {
-            StpMode::Rstp => 2 * self.cfg.hello.max(1) as SimTime * SEC,
+            StpMode::Rstp | StpMode::Mstp => 2 * self.cfg.hello.max(1) as SimTime * SEC,
             StpMode::Stp => (self.cfg.max_age + self.cfg.fwd_delay) as SimTime * SEC,
         }
     }
@@ -615,7 +795,7 @@ impl Stp<'_> {
         }
     }
 
-    fn make_bpdu(&self, ctx: &Ctx, p: usize, agreement: bool) -> Bpdu {
+    pub(crate) fn make_bpdu(&self, ctx: &Ctx, p: usize, agreement: bool) -> Bpdu {
         let me = self.my_id();
         let sp = &self.inst.ports[p];
         let rapid = self.rapid(p);
@@ -635,8 +815,29 @@ impl Stp<'_> {
                 flags |= F_AGREEMENT;
             }
         }
+        let mstp = self.cfg.mode == StpMode::Mstp && rapid;
+        let mst = mstp.then(|| MstBpdu {
+            region: self.cfg.mst.region.clone(),
+            revision: self.cfg.mst.revision,
+            digest: self.cfg.mst.digest(),
+            msti: if self.inst.vlan == 0 {
+                vec![]
+            } else {
+                vec![MstiRecord {
+                    id: self.inst.vlan,
+                    flags,
+                    root: self.inst.root.unwrap_or(me),
+                    cost: self.inst.root_cost,
+                    bridge_prio: ((me.priority >> 8) & 0xf0) as u8,
+                    port_prio: (self.port_id(p) >> 8) as u8,
+                    hops: 20,
+                }]
+            },
+        });
         Bpdu {
-            version: if rapid { 2 } else { 0 },
+            version: if mstp { 3 } else if rapid { 2 } else { 0 },
+            mst,
+            msti_of: self.inst.vlan,
             flags,
             root: self.inst.root.unwrap_or(me),
             root_cost: self.inst.root_cost,
@@ -646,7 +847,7 @@ impl Stp<'_> {
             max_age: self.cfg.max_age,
             hello: self.cfg.hello,
             fwd_delay: self.cfg.fwd_delay,
-            vlan: self.cfg.per_vlan.then_some(self.inst.vlan),
+            vlan: self.cfg.pvst().then_some(self.inst.vlan),
         }
     }
 
@@ -655,7 +856,7 @@ impl Stp<'_> {
             return;
         }
         let b = self.make_bpdu(ctx, p, agreement);
-        let dst = if self.cfg.per_vlan { PVST_MAC } else { STP_MAC };
+        let dst = if self.cfg.pvst() { PVST_MAC } else { STP_MAC };
         let vlan = self.tags.get(p).copied().flatten();
         ctx.out.push((p, EthernetFrame { dst, src: pv.macs[p], vlan, payload: EtherPayload::Bpdu(b) }));
     }
@@ -671,7 +872,7 @@ impl Stp<'_> {
         let tag = self.tag();
         let me = self.my_id();
         let pid = self.port_id(p);
-        let rstp_mode = self.cfg.mode == StpMode::Rstp;
+        let rstp_mode = matches!(self.cfg.mode, StpMode::Rstp | StpMode::Mstp);
         if rstp_mode && b.version < 2 && !self.inst.ports[p].legacy {
             self.inst.ports[p].legacy = true;
             ctx.log(

@@ -4,10 +4,10 @@ use crate::addr::MacAddr;
 use crate::device::Ctx;
 use crate::network::Layer;
 use crate::packet::{EtherPayload, EthernetFrame};
-use crate::stp::{PortState, PortView, Stp, StpConfig, StpEffects, StpInstance, StpRuntime};
+use crate::stp::{Bpdu, MstiRecord, PortState, PortView, Stp, StpConfig, StpEffects, StpInstance, StpMode, StpRuntime, STP_MAC};
 use crate::{SimTime, SEC};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PortMode {
@@ -98,6 +98,13 @@ impl Switch {
     /// Spanning tree instances to run: one per VLAN with PVST, otherwise
     /// the single common tree (key 0).
     pub fn stp_vlans(&self) -> Vec<u16> {
+        if self.stp.mode == StpMode::Mstp {
+            let mut v = vec![0u16];
+            v.extend(self.stp.mst.instances.iter().map(|i| i.id).filter(|i| *i > 0));
+            v.sort();
+            v.dedup();
+            return v;
+        }
         if !self.stp.per_vlan {
             return vec![0];
         }
@@ -119,7 +126,7 @@ impl Switch {
 
     /// PVST: start the instance for a VLAN the first time it is seen.
     fn ensure_instance(&mut self, ctx: &mut Ctx, pv: &PortView, vlan: u16) {
-        if !self.stp.enabled || !self.stp.per_vlan || self.stp_rt.instances.contains_key(&vlan) {
+        if !self.stp.enabled || !self.stp.pvst() || self.stp_rt.instances.contains_key(&vlan) {
             return;
         }
         self.stp_rt.known_vlans.insert(vlan);
@@ -129,7 +136,9 @@ impl Switch {
     }
 
     fn inst_key(&self, vlan: u16) -> u16 {
-        if self.stp.per_vlan {
+        if self.stp.mode == StpMode::Mstp {
+            self.stp.mst.msti_of(vlan)
+        } else if self.stp.per_vlan {
             vlan
         } else {
             0
@@ -140,6 +149,15 @@ impl Switch {
     fn inst_ports(&self, key: u16, n: usize) -> (Vec<bool>, Vec<Option<u16>>) {
         if key == 0 {
             return (vec![true; n], vec![None; n]);
+        }
+        if self.stp.mode == StpMode::Mstp {
+            // an MSTI runs on the internal ports that carry one of its VLANs;
+            // its information rides untagged inside the CIST BPDU
+            let vlans = self.stp.mst.vlans_of(key);
+            let m = (0..n)
+                .map(|p| !self.stp_rt.boundary.contains(&p) && vlans.iter().any(|v| self.mode(p).carries(*v)))
+                .collect();
+            return (m, vec![None; n]);
         }
         let mut m = Vec::with_capacity(n);
         let mut t = Vec::with_capacity(n);
@@ -171,14 +189,23 @@ impl Switch {
             return;
         }
         let before = self.mac_table.len();
-        if key == 0 {
+        if self.stp.mode == StpMode::Mstp {
+            let mst = &self.stp.mst;
+            self.mac_table.retain(|(v, _), _| mst.msti_of(*v) != key);
+        } else if key == 0 {
             self.mac_table.clear();
         } else {
             self.mac_table.retain(|(v, _), _| *v != key);
         }
         let n = before - self.mac_table.len();
         if n > 0 {
-            let scope = if key == 0 { String::new() } else { format!("VLAN {key} の ") };
+            let scope = if self.stp.mode == StpMode::Mstp {
+                if key == 0 { "CIST(IST) の VLAN の ".to_string() } else { format!("MSTI {key} の VLAN の ") }
+            } else if key == 0 {
+                String::new()
+            } else {
+                format!("VLAN {key} の ")
+            };
             ctx.log(Layer::L2, format!("MACテーブル: {scope}{n} エントリをフラッシュ"));
         }
     }
@@ -187,6 +214,10 @@ impl Switch {
     pub fn port_state(&self, p: usize, vlan: u16) -> PortState {
         if !self.stp.enabled {
             return PortState::Forwarding;
+        }
+        if self.stp.mode == StpMode::Mstp && self.stp_rt.boundary.contains(&p) {
+            // at the region boundary every MSTI follows the CIST
+            return self.stp_rt.instances.get(&0).and_then(|i| i.ports.get(p)).map(|x| x.state).unwrap_or(PortState::Forwarding);
         }
         self.stp_instance(vlan).and_then(|i| i.ports.get(p)).map(|x| x.state).unwrap_or(PortState::Forwarding)
     }
@@ -209,6 +240,20 @@ impl Switch {
             return "STP: 無効 (ループがあるとブロードキャストストームになります)\n".into();
         }
         let _ = writeln!(s, "モード: {}", self.stp.name());
+        let mstp = self.stp.mode == StpMode::Mstp;
+        if mstp {
+            let d = self.stp.mst.digest();
+            let _ = writeln!(s, "MST構成ダイジェスト: {}", d.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            for i in &self.stp.mst.instances {
+                let _ = writeln!(s, "  MSTI {} ← VLAN {:?} (優先度 {})", i.id, i.vlans, i.priority);
+            }
+            let _ = writeln!(s, "  CIST(IST) ← その他のVLAN");
+            if !self.stp_rt.boundary.is_empty() {
+                let names: Vec<String> =
+                    self.stp_rt.boundary.iter().map(|p| port_names.get(*p).cloned().unwrap_or_default()).collect();
+                let _ = writeln!(s, "リージョン境界ポート: {} (全MSTIがCISTの状態に従う)", names.join(", "));
+            }
+        }
         let _ = writeln!(
             s,
             "タイマー: Hello {}s / Max Age {}s / Forward Delay {}s",
@@ -218,7 +263,13 @@ impl Switch {
             let me = self.stp.bridge_id(self.bridge_mac, *key);
             let root = inst.root.unwrap_or(me);
             let _ = writeln!(s);
-            if *key != 0 {
+            if mstp {
+                if *key == 0 {
+                    let _ = writeln!(s, "■ CIST (MSTI 0 / IST)");
+                } else {
+                    let _ = writeln!(s, "■ MSTI {key} (VLAN {:?})", self.stp.mst.vlans_of(*key));
+                }
+            } else if *key != 0 {
                 let _ = writeln!(s, "■ VLAN {key}");
             }
             let _ = writeln!(s, "ルートブリッジ: {root}{}", if root == me { "  ← このスイッチ" } else { "" });
@@ -240,6 +291,9 @@ impl Switch {
                 };
                 if p.legacy {
                     note.push_str(" [802.1D互換]");
+                }
+                if mstp && *key == 0 && self.stp_rt.boundary.contains(&i) {
+                    note.push_str(" [リージョン境界]");
                 }
                 let _ = writeln!(
                     s,
@@ -263,10 +317,13 @@ impl Switch {
         let vlans = self.stp_vlans();
         self.stp_rt.instances.retain(|k, _| vlans.contains(k));
         let n = pv.up.len();
+        self.stp_rt.boundary.retain(|p| pv.up.get(*p).copied().unwrap_or(false));
+        let start = ctx.out.len();
         for key in vlans {
             let fx = self.run_stp(key, n, |s| s.tick(ctx, pv));
             self.apply(ctx, key, fx);
         }
+        self.mst_merge(ctx, pv, start);
         let age = self.aging_secs * SEC;
         let now = ctx.now;
         let before = self.mac_table.len();
@@ -275,6 +332,108 @@ impl Switch {
         if n > 0 {
             ctx.log(Layer::L2, format!("MACテーブル: {n} エントリがエージングで削除"));
         }
+    }
+
+    /// MSTP: fold the per-MSTI BPDUs produced since `start` into one MST BPDU
+    /// per port (the CIST part plus one record per MSTI).
+    fn mst_merge(&mut self, ctx: &mut Ctx, pv: &PortView, start: usize) {
+        if self.stp.mode != StpMode::Mstp || ctx.out.len() <= start {
+            return;
+        }
+        let mut recs: BTreeMap<usize, Vec<MstiRecord>> = BTreeMap::new();
+        let mut cist: BTreeMap<usize, usize> = BTreeMap::new();
+        let tail: Vec<(usize, EthernetFrame)> = ctx.out.drain(start..).collect();
+        let mut keep = Vec::new();
+        for (p, f) in tail {
+            if let EtherPayload::Bpdu(b) = &f.payload {
+                if b.msti_of != 0 {
+                    if let Some(m) = &b.mst {
+                        recs.entry(p).or_default().extend(m.msti.iter().cloned());
+                    }
+                    continue;
+                }
+                if b.version == 3 {
+                    cist.insert(p, keep.len());
+                }
+            }
+            keep.push((p, f));
+        }
+        for (p, rs) in recs {
+            let idx = match cist.get(&p) {
+                Some(i) => *i,
+                None => {
+                    let n = pv.up.len();
+                    let b = self.run_stp(0, n, |s| s.make_bpdu(ctx, p, false));
+                    if b.version != 3 {
+                        continue; // legacy neighbour: no MSTI information
+                    }
+                    keep.push((p, EthernetFrame { dst: STP_MAC, src: pv.macs[p], vlan: None, payload: EtherPayload::Bpdu(b) }));
+                    keep.len() - 1
+                }
+            };
+            if let EtherPayload::Bpdu(b) = &mut keep[idx].1.payload {
+                if let Some(m) = &mut b.mst {
+                    for r in rs {
+                        m.msti.retain(|x| x.id != r.id);
+                        m.msti.push(r);
+                    }
+                    m.msti.sort_by_key(|x| x.id);
+                }
+            }
+        }
+        ctx.out.extend(keep);
+    }
+
+    /// MSTP: an MST / RST / STP BPDU arrived.
+    fn mst_receive(&mut self, ctx: &mut Ctx, pv: &PortView, p: usize, b: Bpdu) {
+        let n = pv.up.len();
+        let pname = pv.names.get(p).cloned().unwrap_or_default();
+        let digest = self.stp.mst.digest();
+        let same_region = b.version == 3
+            && b.mst.as_ref().map(|m| m.region == self.stp.mst.region && m.revision == self.stp.mst.revision && m.digest == digest).unwrap_or(false);
+        let was_boundary = self.stp_rt.boundary.contains(&p);
+        if !same_region && !was_boundary {
+            self.stp_rt.boundary.insert(p);
+            let why = match &b.mst {
+                None => format!("相手は {} (MSTPではない)", if b.version == 2 { "RSTP" } else { "STP" }),
+                Some(m) if m.region != self.stp.mst.region => format!("リージョン名が違う (\"{}\")", m.region),
+                Some(m) if m.revision != self.stp.mst.revision => format!("リビジョンが違う ({})", m.revision),
+                Some(_) => "VLAN→インスタンス対応表 (ダイジェスト) が違う".into(),
+            };
+            ctx.log(Layer::L2, format!("MSTP: {pname} は別リージョンとの境界 — {why} → MSTIはこのポートでCISTに従う"));
+        } else if same_region && was_boundary {
+            self.stp_rt.boundary.remove(&p);
+            ctx.log(Layer::L2, format!("MSTP: {pname} で同じリージョンのMST BPDUを受信 → 境界ポートを解除"));
+        }
+        let start = ctx.out.len();
+        let fx = self.run_stp(0, n, |s| s.receive(ctx, pv, p, b.clone()));
+        self.apply(ctx, 0, fx);
+        if same_region {
+            let m = b.mst.clone().unwrap();
+            for r in m.msti {
+                if !self.stp_rt.instances.contains_key(&r.id) {
+                    continue;
+                }
+                let sub = Bpdu {
+                    version: 3,
+                    flags: r.flags,
+                    root: r.root,
+                    root_cost: r.cost,
+                    bridge: crate::stp::BridgeId { priority: ((r.bridge_prio as u16) << 8) | r.id, mac: b.bridge.mac },
+                    port_id: ((r.port_prio as u16) << 8) | (b.port_id & 0xff),
+                    message_age: 0,
+                    max_age: b.max_age,
+                    hello: b.hello,
+                    fwd_delay: b.fwd_delay,
+                    vlan: None,
+                    mst: None,
+                    msti_of: r.id,
+                };
+                let fx = self.run_stp(r.id, n, |s| s.receive(ctx, pv, p, sub));
+                self.apply(ctx, r.id, fx);
+            }
+        }
+        self.mst_merge(ctx, pv, start);
     }
 
     /// Classify the VLAN of an incoming frame. Returns None when the frame
@@ -333,6 +492,10 @@ impl Switch {
         let port_names = pv.names;
         let pname = port_names.get(in_port).cloned().unwrap_or_default();
         if let EtherPayload::Bpdu(b) = &frame.payload {
+            if self.stp.enabled && self.stp.mode == StpMode::Mstp {
+                self.mst_receive(ctx, pv, in_port, b.clone());
+                return None;
+            }
             if self.stp.enabled {
                 let key = if self.stp.per_vlan {
                     // PVST+ BPDUs name their VLAN; IEEE BPDUs belong to the
@@ -365,7 +528,13 @@ impl Switch {
         self.ensure_instance(ctx, pv, vlan);
         let st = self.port_state(in_port, vlan);
         if st.drops() {
-            let v = if self.stp.per_vlan { format!(" (VLAN {vlan})") } else { String::new() };
+            let v = if self.stp.pvst() {
+                format!(" (VLAN {vlan})")
+            } else if self.stp.mode == StpMode::Mstp {
+                format!(" (VLAN {vlan} / MSTI {})", self.inst_key(vlan))
+            } else {
+                String::new()
+            };
             ctx.log(Layer::L2, format!("STP: {pname}{v} は {} 状態のためデータフレームを破棄 (ループ防止)", st.name()));
             return None;
         }

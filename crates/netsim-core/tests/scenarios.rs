@@ -442,7 +442,7 @@ fn ospf_multi_area_dr_bdr_abr_and_externals() {
 #[test]
 fn presets_forward_immediately_without_loops() {
     // switch ports facing hosts/routers are edge ports: no STP delay
-    for (name, _) in presets::PRESETS.iter().filter(|(n, _)| !matches!(*n, "stp" | "pvst")) {
+    for (name, _) in presets::PRESETS.iter().filter(|(n, _)| !matches!(*n, "stp" | "pvst" | "mstp")) {
         let mut n = presets::build(name);
         run(&mut n, 1);
         let st = stp_states(&n);
@@ -536,6 +536,82 @@ fn pvst_blocks_a_different_link_per_vlan() {
     run(&mut n, 3);
     assert!(has(&n, "PC-A10", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC-A10"));
     assert!(has(&n, "PC-B20", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC-B20"));
+}
+
+#[test]
+fn mstp_instances_block_different_links() {
+    use netsim_core::stp::PortState;
+    let mut n = presets::build("mstp");
+    run(&mut n, 2);
+    let sw = |name: &str| n.devices[&n.device_by_name(name).unwrap()].switch.as_ref().unwrap();
+    assert!(sw("SW1").stp_instance(10).unwrap().is_root());
+    assert!(sw("SW2").stp_instance(20).unwrap().is_root());
+    assert!(sw("SW1").stp_instance(1).unwrap().is_root(), "CIST root");
+    // VLAN 10 and 11 share MSTI 1
+    assert_eq!(sw("SW3").stp_instance(10).unwrap().vlan, 1);
+    assert_eq!(sw("SW3").stp_instance(11).unwrap().vlan, 1);
+    let blocked = |vlan| {
+        let st = stp_states_vlan(&n, vlan);
+        let b: Vec<_> = st.iter().filter(|s| s.2 != PortState::Forwarding).map(|s| (s.0.clone(), s.1)).collect();
+        assert_eq!(b.len(), 1, "VLAN {vlan}: {st:#?}");
+        b[0].clone()
+    };
+    let b10 = blocked(10);
+    let b20 = blocked(20);
+    assert_ne!(b10, b20);
+    assert_ne!(b10.0, "SW1");
+    assert_ne!(b20.0, "SW2");
+    // one BPDU per port carries every instance
+    let mst: Vec<_> = n
+        .rt
+        .trace
+        .iter()
+        .filter_map(|t| match &t.frame.payload {
+            netsim_core::packet::EtherPayload::Bpdu(b) => Some(b.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!mst.is_empty());
+    assert!(mst.iter().all(|b| b.version == 3), "only MST BPDUs");
+    assert!(mst.iter().any(|b| b.summary().contains("MST BPDU [CAMPUS] MSTI×2")), "{:?}", mst.last());
+    assert!(mst.iter().all(|b| b.encode().len() >= 102));
+    let show = n.devices[&n.device_by_name("SW3").unwrap()].switch.as_ref().unwrap().show_stp(&["Gi0/0".into(), "Gi0/1".into(), "Gi0/2".into(), "Gi0/3".into()]);
+    for (src, dst) in [("PC-A10", "192.168.10.12"), ("PC-B20", "192.168.20.12")] {
+        let id = n.device_by_name(src).unwrap();
+        n.ping(id, dst, 2);
+    }
+    run(&mut n, 3);
+    assert!(has(&n, "PC-A10", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC-A10"));
+    assert!(has(&n, "PC-B20", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC-B20"));
+    assert!(show.contains("MSTI 1") && show.contains("CIST"), "{show}");
+}
+
+#[test]
+fn mstp_region_mismatch_makes_boundary_port() {
+    use netsim_core::stp::PortState;
+    let mut n = presets::build("mstp");
+    let s3 = n.device_by_name("SW3").unwrap();
+    n.devices.get_mut(&s3).unwrap().switch.as_mut().unwrap().stp.mst.region = "OTHER".into();
+    run(&mut n, 3);
+    assert!(has(&n, "SW3", "別リージョンとの境界"), "{:#?}", logs(&n, "SW3"));
+    let sw3 = n.devices[&s3].switch.as_ref().unwrap();
+    assert_eq!(sw3.stp_rt.boundary.len(), 2);
+    // the loop is still broken: exactly one blocked inter-switch port in every VLAN
+    for vlan in [1, 10, 20] {
+        let mut st = Vec::new();
+        for name in ["SW1", "SW2", "SW3"] {
+            let sw = n.devices[&n.device_by_name(name).unwrap()].switch.as_ref().unwrap();
+            for p in 0..2 {
+                st.push((name, p, sw.port_state(p, vlan)));
+            }
+        }
+        let b = st.iter().filter(|s| s.2 != PortState::Forwarding).count();
+        assert_eq!(b, 1, "VLAN {vlan}: {st:#?}");
+    }
+    let pc = n.device_by_name("PC-A10").unwrap();
+    n.ping(pc, "192.168.10.12", 2);
+    run(&mut n, 3);
+    assert!(has(&n, "PC-A10", "受信 2, 損失 0%"), "{:#?}", logs(&n, "PC-A10"));
 }
 
 #[test]

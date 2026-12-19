@@ -20,6 +20,7 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("hub", "ハブとスイッチの違い"),
     ("stp", "STP: ループのあるスイッチ網 (スパニングツリー)"),
     ("pvst", "Rapid-PVST+: VLANごとのスパニングツリーで負荷分散"),
+    ("mstp", "MSTP: VLANをインスタンスにまとめて負荷分散 (リージョン)"),
     ("ospf", "OSPF: 4台のルータが経路を交換"),
     ("ospf-area", "OSPF マルチエリア: DR/BDR選出・ABR・外部経路"),
     ("rip", "RIPv2: 距離ベクタ型ルーティングとポイズンリバース"),
@@ -41,6 +42,7 @@ pub fn build(name: &str) -> Network {
         "bgp" => bgp(),
         "ospf-vlink" => ospf_vlink(),
         "pvst" => pvst(),
+        "mstp" => mstp(),
         _ => nat(),
     }
 }
@@ -406,6 +408,34 @@ fn pvst() -> Network {
         let pc = n.dev(DeviceType::Pc, name, x, y);
         n.addr(pc, 0, addr);
         n.link(sw, port, pc, 0);
+    }
+    n
+}
+
+/// The PVST+ triangle running MSTP instead: VLANs 10/11 map to MSTI 1
+/// (root SW1) and VLANs 20/21 to MSTI 2 (root SW2), all in region "CAMPUS".
+fn mstp() -> Network {
+    use crate::stp::{MstConfig, MstInstanceConfig, StpMode};
+    let mut n = pvst();
+    let names = ["SW1", "SW2", "SW3"];
+    for (k, name) in names.iter().enumerate() {
+        let id = n.device_by_name(name).unwrap();
+        let sw = n.devices.get_mut(&id).unwrap().switch.as_mut().unwrap();
+        sw.stp.mode = StpMode::Mstp;
+        sw.stp.per_vlan = false;
+        sw.stp.vlan_priority.clear();
+        sw.stp.priority = if k == 0 { 4096 } else { 32768 };
+        sw.stp.mst = MstConfig {
+            region: "CAMPUS".into(),
+            revision: 1,
+            instances: vec![
+                MstInstanceConfig { id: 1, vlans: vec![10, 11], priority: if k == 0 { 4096 } else { 32768 } },
+                MstInstanceConfig { id: 2, vlans: vec![20, 21], priority: if k == 1 { 4096 } else { 32768 } },
+            ],
+        };
+        for p in 0..2 {
+            sw.modes[p] = PortMode::Trunk { native: 1, allowed: vec![1, 10, 11, 20, 21] };
+        }
     }
     n
 }
