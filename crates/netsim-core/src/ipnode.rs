@@ -207,6 +207,7 @@ pub struct IpRuntime {
     next_ping_id: u16,
     pub ospf: crate::ospf::OspfRuntime,
     pub rip: crate::rip::RipRuntime,
+    pub bgp: crate::bgp::BgpRuntime,
     pub dns: crate::resolver::DnsRuntime,
     /// CLI sessions whose background command finished: print the prompt.
     pub(crate) cli_finish: Vec<ConnKey>,
@@ -234,6 +235,8 @@ pub struct IpNode {
     pub ospf: crate::ospf::OspfConfig,
     #[serde(default)]
     pub rip: crate::rip::RipConfig,
+    #[serde(default)]
+    pub bgp: crate::bgp::BgpConfig,
     /// Resolver: DNS server this node asks.
     #[serde(default)]
     pub dns_server: Option<Ipv4Addr>,
@@ -917,7 +920,12 @@ impl IpNode {
             return;
         }
         if seg.flags.has(TcpFlags::SYN) && !seg.flags.has(TcpFlags::ACK) {
-            if let Some(app) = self.listening(seg.dst_port) {
+            let app = if seg.dst_port == crate::bgp::BGP_PORT {
+                self.bgp_accept(ctx, key.2)
+            } else {
+                self.listening(seg.dst_port)
+            };
+            if let Some(app) = app {
                 let iss = self.rand();
                 let mss = self.tcp_mss(key.2);
                 let (conn, synack) = TcpConn::accept(key, iss, &seg, ctx.now, mss);
@@ -957,6 +965,9 @@ impl IpNode {
                 TcpEvent::Data(d) => actions.extend(self.app_data(ctx, key, app, &d)),
                 TcpEvent::PeerClosed => actions.extend(self.app_peer_closed(ctx, key, app)),
                 TcpEvent::Reset | TcpEvent::Closed => {
+                    if let App::Bgp { peer, .. } = app {
+                        self.bgp_conn_down(ctx, key, *peer);
+                    }
                     if let App::Bridge { conn_id } = app {
                         ctx.bridge_out.push(BridgeOut::Close { conn_id: *conn_id });
                     }
@@ -1017,6 +1028,7 @@ impl IpNode {
                 );
                 vec![AppAction::Log(format!("HTTP GET {path} を {}:{} へ送信", key.2, key.3)), AppAction::Write(req.into_bytes())]
             }
+            App::Bgp { peer, .. } => self.bgp_on_open(ctx, key, *peer),
             App::Bridge { conn_id } => {
                 vec![AppAction::Log(format!("外部接続 #{conn_id}: 仮想TCP接続 {}:{} → {}:{} 確立", key.0, key.1, key.2, key.3))]
             }
@@ -1026,6 +1038,7 @@ impl IpNode {
 
     fn app_data(&mut self, ctx: &mut Ctx, key: ConnKey, app: &mut App, d: &[u8]) -> Vec<AppAction> {
         match app {
+            App::Bgp { peer, rx } => self.bgp_on_data(ctx, key, *peer, rx, d),
             App::Echo => vec![
                 AppAction::Log(format!("Echoサーバ: {} bytes を受信 → そのまま返送", d.len())),
                 AppAction::Write(d.to_vec()),
@@ -1087,8 +1100,12 @@ impl IpNode {
         }
     }
 
-    fn app_peer_closed(&mut self, ctx: &mut Ctx, _key: ConnKey, app: &mut App) -> Vec<AppAction> {
+    fn app_peer_closed(&mut self, ctx: &mut Ctx, key: ConnKey, app: &mut App) -> Vec<AppAction> {
         match app {
+            App::Bgp { peer, .. } => {
+                self.bgp_conn_down(ctx, key, *peer);
+                vec![AppAction::Close]
+            }
             App::Bridge { conn_id } => {
                 ctx.log(Layer::App, format!("外部接続 #{conn_id}: 仮想サーバ側が切断"));
                 ctx.bridge_out.push(BridgeOut::Close { conn_id: *conn_id });
@@ -1126,6 +1143,8 @@ impl IpNode {
             ["show", "acl"] | ["show", "access-lists"] => self.show_acl(),
             ["show", "dns"] | ["show", "hosts"] => self.show_dns(now),
             ["show", "ip", "rip", ..] => self.show_rip(now),
+            ["show", "ip", "bgp", "sum", ..] | ["show", "ip", "bgp", "summary", ..] | ["show", "bgp", "summary"] => self.show_bgp_summary(now),
+            ["show", "ip", "bgp", ..] | ["show", "bgp"] => self.show_bgp(),
             ["show", "ip", "ospf", "nei", ..] | ["show", "ip", "ospf", "neighbor", ..] => self.show_ospf_neighbors(now),
             ["show", "ip", "ospf", "data", ..] | ["show", "ip", "ospf", "database", ..] => self.show_ospf_database(now),
             ["show", "ip", "ospf", "int", ..] | ["show", "ip", "ospf", "interface", ..] | ["show", "ip", "ospf"] => {
@@ -1366,7 +1385,7 @@ impl IpNode {
     // TCP clients (GUI / bridge)
     // ------------------------------------------------------------------
 
-    fn open_conn(&mut self, ctx: &mut Ctx, dst: Ipv4Addr, dport: u16, app: App) -> Option<ConnKey> {
+    pub(crate) fn open_conn(&mut self, ctx: &mut Ctx, dst: Ipv4Addr, dport: u16, app: App) -> Option<ConnKey> {
         let src = match self.lookup(dst) {
             Some(h) => self.ifaces[h.iface].addr.map(|a| a.addr)?,
             None if self.is_my_ip(dst) => dst,
@@ -1425,7 +1444,7 @@ impl IpNode {
         }
     }
 
-    fn poll_conn(&mut self, ctx: &mut Ctx, key: ConnKey) {
+    pub(crate) fn poll_conn(&mut self, ctx: &mut Ctx, key: ConnKey) {
         if let Some((conn, mut app)) = self.rt.conns.remove(&key) {
             self.after_tcp(ctx, conn, &mut app, vec![]);
         }
@@ -1653,6 +1672,7 @@ impl IpNode {
         self.frag_tick(ctx);
         self.ospf_tick(ctx);
         self.rip_tick(ctx);
+        self.bgp_tick(ctx);
         self.dns_tick(ctx);
         for k in std::mem::take(&mut self.rt.cli_finish) {
             if let Some((c, App::Cli(st))) = self.rt.conns.get_mut(&k) {
@@ -1740,6 +1760,7 @@ impl IpNode {
                 App::Cli(_) => "telnet".to_string(),
                 App::Bridge { conn_id } => format!("外部接続#{conn_id}"),
                 App::HttpClient { .. } => "http-client".to_string(),
+                App::Bgp { peer, .. } => format!("bgp {peer}"),
             };
             let _ = writeln!(
                 s,

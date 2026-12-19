@@ -265,6 +265,9 @@ impl EthernetFrame {
                             )
                         }
                     }
+                    IpPayload::Tcp(t) if (t.src_port == 179 || t.dst_port == 179) && !crate::bgp::decode_all(&t.payload).is_empty() => {
+                        crate::bgp::decode_all(&t.payload).iter().map(|m| m.summary()).collect::<Vec<_>>().join(" / ")
+                    }
                     IpPayload::Tcp(t) => format!(
                         "TCP {} → {} [{}] seq={} ack={} len={}",
                         t.src_port,
@@ -421,7 +424,12 @@ impl EthernetFrame {
                                 format!("ペイロード: {} bytes", t.payload.len()),
                             ],
                         ));
-                        if !t.payload.is_empty() {
+                        let bgp = if t.src_port == 179 || t.dst_port == 179 { crate::bgp::decode_all(&t.payload) } else { vec![] };
+                        if !bgp.is_empty() {
+                            for m in bgp {
+                                out.push(("L7 BGP-4".into(), m.describe()));
+                            }
+                        } else if !t.payload.is_empty() {
                             out.push(("L7 データ".into(), vec![preview(&t.payload)]));
                         }
                     }

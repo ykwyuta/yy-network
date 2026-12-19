@@ -656,3 +656,65 @@ fn rip_invalid_timer_expires_silent_neighbour() {
     let routes = n.devices[&r1].ip.as_ref().unwrap().show_routes();
     assert!(!routes.contains("192.168.3.0"), "{routes}");
 }
+
+#[test]
+fn bgp_sessions_routes_and_best_path() {
+    let mut n = presets::build("bgp");
+    run(&mut n, 20);
+    let r1 = n.device_by_name("R1").unwrap();
+    let node = n.devices[&r1].ip.as_ref().unwrap();
+    let sum = node.show_bgp_summary(n.rt.now);
+    assert_eq!(node.rt.bgp.peers.values().filter(|p| p.state == netsim_core::bgp::BgpState::Established).count(), 3, "{sum}\n{:#?}", logs(&n, "R1"));
+    assert!(has(&n, "R1", "OpenConfirm"));
+    let routes = node.show_routes();
+    assert!(routes.contains("B    192.168.3.0/24"), "{routes}\n{}", node.show_bgp());
+    // shortest AS path wins: directly from AS65002
+    let hit = node.lookup(ip("192.168.3.11")).unwrap();
+    assert_eq!(hit.next_hop, ip("10.0.13.2"), "{}", node.show_bgp());
+    assert!(node.show_bgp().contains("AS_PATH が短い"), "{}", node.show_bgp());
+    // R2 learns external routes over iBGP with R1 as next hop (next-hop-self)
+    let r2 = n.device_by_name("R2").unwrap();
+    let n2 = n.devices[&r2].ip.as_ref().unwrap();
+    let hit = n2.lookup(ip("192.168.4.11")).unwrap();
+    assert_eq!(hit.next_hop, ip("10.0.12.1"), "{}", n2.show_bgp());
+    assert!(n2.show_routes().contains("[200/"), "{}", n2.show_routes());
+    // R3 must not accept its own AS back (loop prevention), and sees R2's LAN
+    assert!(n.devices[&n.device_by_name("R3").unwrap()].ip.as_ref().unwrap().show_bgp().contains("192.168.2.0/24"));
+    let pc2 = n.device_by_name("PC2").unwrap();
+    n.ping(pc2, "192.168.3.11", 2);
+    n.ping(pc2, "192.168.4.11", 2);
+    run(&mut n, 4);
+    let l = logs(&n, "PC2");
+    assert_eq!(l.iter().filter(|s| s.contains("受信 2, 損失 0%")).count(), 2, "{l:#?}");
+
+    // policy: prefer AS65003 for everything (LOCAL_PREF 200 inbound)
+    n.ip_mut(r1).unwrap().bgp.neighbors[2].local_pref = Some(200);
+    let k = n.ip_mut(r1).unwrap().bgp.neighbors[2].addr;
+    // a route refresh: bounce the session so the new policy applies
+    n.ip_mut(r1).unwrap().bgp.neighbors[2].enabled = false;
+    run(&mut n, 1);
+    n.ip_mut(r1).unwrap().bgp.neighbors[2].enabled = true;
+    run(&mut n, 15);
+    let node = n.devices[&r1].ip.as_ref().unwrap();
+    let hit = node.lookup(ip("192.168.3.11")).unwrap();
+    assert_eq!(hit.next_hop, k, "{}", node.show_bgp());
+    assert!(node.show_bgp().contains("LOCAL_PREF が大きい"));
+
+    // the AS65003 link fails: hold timer / TCP loss → back to the direct path
+    let l = link_between(&n, "R1", "R4");
+    n.links.get_mut(&l).unwrap().up = false;
+    run(&mut n, 40);
+    let node = n.devices[&r1].ip.as_ref().unwrap();
+    let hit = node.lookup(ip("192.168.3.11")).unwrap();
+    assert_eq!(hit.next_hop, ip("10.0.13.2"), "{}\n{}", node.show_bgp(), node.show_bgp_summary(n.rt.now));
+    assert!(has(&n, "R1", "ホールドタイマー満了"), "{:#?}", logs(&n, "R1"));
+}
+
+#[test]
+fn bgp_wrong_remote_as_is_refused() {
+    let mut n = presets::build("bgp");
+    let r3 = n.device_by_name("R3").unwrap();
+    n.ip_mut(r3).unwrap().bgp.neighbors[0].remote_as = 65009;
+    run(&mut n, 15);
+    assert!(has(&n, "R3", "AS番号不一致") || has(&n, "R1", "Bad Peer AS"), "{:#?}", logs(&n, "R3"));
+}

@@ -23,6 +23,7 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("ospf", "OSPF: 4台のルータが経路を交換"),
     ("ospf-area", "OSPF マルチエリア: DR/BDR選出・ABR・外部経路"),
     ("rip", "RIPv2: 距離ベクタ型ルーティングとポイズンリバース"),
+    ("bgp", "BGP-4: 3つのAS間の経路交換 (eBGP / iBGP / 最適経路選択)"),
 ];
 
 pub fn build(name: &str) -> Network {
@@ -36,6 +37,7 @@ pub fn build(name: &str) -> Network {
         "ospf" => ospf(),
         "ospf-area" => ospf_area(),
         "rip" => rip(),
+        "bgp" => bgp(),
         "pvst" => pvst(),
         _ => nat(),
     }
@@ -474,6 +476,59 @@ fn rip() -> Network {
             }
         }
     }
+    n
+}
+
+/// BGP: AS65001 (R1, R2 with iBGP), AS65002 (R3) and AS65003 (R4).
+/// R1 reaches AS65002 directly and through AS65003.
+fn bgp() -> Network {
+    use crate::bgp::BgpNeighbor;
+    let mut n = Network::new();
+    let r1 = n.dev(DeviceType::Router, "R1", 300.0, 200.0);
+    let r2 = n.dev(DeviceType::Router, "R2", 80.0, 200.0);
+    let r3 = n.dev(DeviceType::Router, "R3", 560.0, 80.0);
+    let r4 = n.dev(DeviceType::Router, "R4", 560.0, 340.0);
+    let pc2 = n.dev(DeviceType::Pc, "PC2", 80.0, 380.0);
+    let pc3 = n.dev(DeviceType::Pc, "PC3", 780.0, 80.0);
+    let pc4 = n.dev(DeviceType::Pc, "PC4", 780.0, 340.0);
+    n.addr(r1, 0, "10.0.12.1/30");
+    n.addr(r2, 0, "10.0.12.2/30");
+    n.addr(r1, 1, "10.0.13.1/30");
+    n.addr(r3, 0, "10.0.13.2/30");
+    n.addr(r1, 2, "10.0.14.1/30");
+    n.addr(r4, 0, "10.0.14.2/30");
+    n.addr(r3, 1, "10.0.34.1/30");
+    n.addr(r4, 1, "10.0.34.2/30");
+    n.addr(r2, 1, "192.168.2.1/24");
+    n.addr(r3, 2, "192.168.3.1/24");
+    n.addr(r4, 2, "192.168.4.1/24");
+    for (pc, a, gw) in [(pc2, "192.168.2.11/24", "192.168.2.1"), (pc3, "192.168.3.11/24", "192.168.3.1"), (pc4, "192.168.4.11/24", "192.168.4.1")] {
+        n.addr(pc, 0, a);
+        n.gw(pc, gw);
+    }
+    let cfg = |asn: u32, id: &str, nets: &[&str], nbrs: Vec<BgpNeighbor>| crate::bgp::BgpConfig {
+        enabled: true,
+        asn,
+        router_id: Some(ip(id)),
+        neighbors: nbrs,
+        networks: nets.iter().map(|c| cidr(c)).collect(),
+        hold: 30,
+        connect_retry: 5,
+        ..Default::default()
+    };
+    let mut to_r2 = BgpNeighbor::new(ip("10.0.12.2"), 65001);
+    to_r2.next_hop_self = true;
+    n.ip_mut(r1).unwrap().bgp = cfg(65001, "1.1.1.1", &[], vec![to_r2, BgpNeighbor::new(ip("10.0.13.2"), 65002), BgpNeighbor::new(ip("10.0.14.2"), 65003)]);
+    n.ip_mut(r2).unwrap().bgp = cfg(65001, "2.2.2.2", &["192.168.2.0/24"], vec![BgpNeighbor::new(ip("10.0.12.1"), 65001)]);
+    n.ip_mut(r3).unwrap().bgp = cfg(65002, "3.3.3.3", &["192.168.3.0/24"], vec![BgpNeighbor::new(ip("10.0.13.1"), 65001), BgpNeighbor::new(ip("10.0.34.2"), 65003)]);
+    n.ip_mut(r4).unwrap().bgp = cfg(65003, "4.4.4.4", &["192.168.4.0/24"], vec![BgpNeighbor::new(ip("10.0.14.1"), 65001), BgpNeighbor::new(ip("10.0.34.1"), 65002)]);
+    n.link(r1, 0, r2, 0);
+    n.link(r1, 1, r3, 0);
+    n.link(r1, 2, r4, 0);
+    n.link(r3, 1, r4, 1);
+    n.link(r2, 1, pc2, 0);
+    n.link(r3, 2, pc3, 0);
+    n.link(r4, 2, pc4, 0);
     n
 }
 

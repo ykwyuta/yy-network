@@ -14,6 +14,8 @@ pub enum App {
     Bridge { conn_id: u64 },
     /// HTTP client started from the GUI; logs the response.
     HttpClient { resp: Vec<u8>, path: String },
+    /// BGP session (TCP 179) with a neighbour.
+    Bgp { peer: std::net::Ipv4Addr, rx: Vec<u8> },
 }
 
 #[derive(Clone, Debug, Default)]
