@@ -1,6 +1,6 @@
 # yy-network
 
-**Pure Rust 製の Windows 向けネットワーク設計ツール & 通信エミュレータ**
+**Rust 製の Windows 向けネットワーク設計ツール & 通信エミュレータ**
 
 図を描くだけのツールではありません。配置した機器はそれぞれの層の動作を実際に再現し、
 フレーム / パケットが 1 ホップずつどのように処理されて流れていくのかを観察できます。
@@ -9,23 +9,31 @@
 
 ![screenshot](docs/screenshot.png)
 
+[実践マニュアル](docs/manual.md) では、LAN の基本から障害対応、OSPF・BGP・DNSSEC まで9つのシナリオを順に試せます。アプリの「サンプル」には故障入りの演習も3つ用意しています。
+
+「演習・診断」メニューには、DNS と HTTPS、NAT 越しの UDP、OSPF の迂回を扱う [自動採点つきの演習](docs/manual.md#自動採点つきの演習) が3本あります。構成と通信結果のスナップショット、実 OS との TCP・UDP 通信の診断もここから開けます。端末の「通信経路」からは直近のコマンドが通ったホップを確認できます。
+
 ## 主な機能
 
 | 層 | 再現している動作 |
 |----|------------------|
-| L1 | ケーブル (伝搬遅延・帯域・送信キュー)、リンク断、ポート shutdown、ハブのリピート |
+| L1 | ケーブル (伝搬遅延・帯域・送信キュー・損失率)、リンク断、ポート shutdown、ハブのリピート |
 | L2 | スイッチの MAC アドレス学習 / エージング / 未知ユニキャスト・ブロードキャストのフラッディング / フィルタリング、IEEE 802.1Q (access / trunk, native VLAN, allowed VLAN)、NIC の宛先 MAC フィルタ |
 | L2 | **STP (IEEE 802.1D)**: BPDU 交換、ルートブリッジ選出、ポート役割 (Root / Designated / Alternate)、状態遷移 (Blocking → Listening → Learning → Forwarding)、Max Age、トポロジ変更 (TC) による MAC テーブルのフラッシュ、エッジポート自動判定 |
 | L2 | **RSTP (IEEE 802.1w)**: Proposal / Agreement による即時転送 (sync)、Discarding / Learning / Forwarding、Alternate / Backup ポート、ルートポート喪失時の Alternate への瞬時切替、3×Hello での情報エージング、TC の即時伝搬、802.1D 機器との混在時はポート単位で旧 STP にフォールバック |
 | L2 | **PVST+ / Rapid-PVST+**: VLAN ごとのスパニングツリー (システム ID 拡張付きブリッジ ID、VLAN ごとの優先度)、SNAP + VLAN TLV 付き BPDU (01:00:0c:cc:cc:cd)、VLAN ごとに別のリンクをブロックする負荷分散 |
+| L2 | **MSTP (IEEE 802.1s)**: リージョン、CIST と MST インスタンスへの VLAN 割り当て、リージョン境界でのポート処理 |
 | L2.5 | ARP (要求・応答・キャッシュ・再送・解決失敗時の ICMP Host Unreachable、解決待ちキュー) |
 | L3 | IPv4 転送、最長一致ルーティング (直接接続 / スタティック / デフォルト)、TTL 減算、ICMP Echo / Time Exceeded / Destination Unreachable、ルータ・オン・ア・スティック (サブインターフェース)、L3 スイッチ (SVI) |
-| L3 | **OSPFv2 (マルチエリア)**: Hello (224.0.0.5) による隣接検出とパラメータ照合、ブロードキャスト網での **DR / BDR 選出** (Wait タイマ, BackupSeen, 優先度 0)、ポイントツーポイント網、隣接状態機械 (Down → Init → 2-Way → ExStart → Exchange → Loading → Full) と **DBD のマスタ / スレーブ交換・LS Request・LS Update・LS Ack・再送リスト**、AllDRouters (224.0.0.6) への送信、Router / **Network** / **Summary (Type 3, 4)** / **AS-External (Type 5, E1/E2)** LSA、ABR によるエリア間経路、ASBR (default-information originate, スタティック再配布)、LSA のエージング・30 分リフレッシュ・MaxAge での削除、エリアごとの SPF (トランジット網を含む)、経路の優先 (O > O IA > O E1 > O E2) |
+| L3 | **OSPFv2 (マルチエリア)**: Hello (224.0.0.5) による隣接検出とパラメータ照合、ブロードキャスト網での **DR / BDR 選出** (Wait タイマ, BackupSeen, 優先度 0)、ポイントツーポイント網、隣接状態機械 (Down → Init → 2-Way → ExStart → Exchange → Loading → Full) と **DBD のマスタ / スレーブ交換・LS Request・LS Update・LS Ack・再送リスト**、AllDRouters (224.0.0.6) への送信、Router / **Network** / **Summary (Type 3, 4)** / **AS-External (Type 5, E1/E2)** LSA、ABR によるエリア間経路、ASBR (default-information originate, スタティック再配布)、LSA のエージング・30 分リフレッシュ・MaxAge での削除、エリアごとの SPF、スタブ / NSSA、仮想リンク、エリア範囲による集約、認証、ECMP、インターフェース MTU に合わせた DBD 分割 |
+| L3 | **IPv6**: 手動アドレス設定、Neighbor Discovery、直接接続・静的・デフォルト経路、Hop Limit、ICMPv6、TCP/HTTP、ping / traceroute |
+| L3 | **RIPv2 / BGP-4**: RIP の定期・トリガ更新とポイズンリバース、TCP 上の eBGP / iBGP と最適経路選択、管理距離による経路の選択、等コストマルチパス |
+| L3 | **IPv4 フラグメント**: MTU に応じた分割、宛先での再構成、DF 設定時の ICMP Fragmentation Needed |
 | L3/L4 | NAPT (PAT) と静的 NAT (ポートフォワード)、NAT テーブルのタイムアウト、NAT 越しの ICMP エラー変換 |
 | L3/L4 | ACL (permit/deny, プロトコル, 送信元/宛先, ポート範囲, 暗黙の deny)、ステートフルファイアウォール |
-| L4 | TCP (3 ウェイハンドシェイク、シーケンス/確認応答番号、再送タイマ、FIN による切断、RST)、UDP |
-| L7 | **DNS** (RFC 1035 形式, 名前圧縮対応): A / AAAA / NS / CNAME / SOA / PTR / MX / TXT、権威ゾーン (ゾーン外は NXDOMAIN + SOA、子ゾーンへの**委任 = リファーラル + グルー**、ゾーン内 CNAME の追跡)、**キャッシュサーバ** (フォワーダ方式 または **ルートヒントからの反復問い合わせ**、TTL 付きキャッシュと否定キャッシュ)、逆引き (in-addr.arpa)、スタブリゾルバ (CNAME 追跡, 再送 / タイムアウト)、DHCP による DNS サーバ配布。ping / traceroute / HTTP / Telnet コンソールで**ホスト名が使えます** |
-| L7 | DHCP (DISCOVER/OFFER/REQUEST/ACK, 実フォーマット)、HTTP サーバ / クライアント、Echo サーバ、Telnet コンソール (show ip route / show arp / show ip ospf neighbor / show ip ospf database / show ip ospf interface / show dns / ping / traceroute / nslookup -type=MX …) |
+| L4 | TCP (3 ウェイハンドシェイク、シーケンス/確認応答番号、MSS、スロースタート、輻輳回避と高速再送、RTO、受信ウィンドウ、Path MTU Discovery、FIN による切断、RST)、UDP |
+| L7 | **DNS** (RFC 1035 形式, 名前圧縮対応): A / AAAA / NS / CNAME / SOA / PTR / MX / TXT、権威ゾーン (ゾーン内の不存在には NXDOMAIN + SOA、子ゾーンへの**委任 = リファーラル + グルー**、ゾーン内 CNAME の追跡)、**キャッシュサーバ** (フォワーダ方式 または **ルートヒントからの反復問い合わせ**、TTL 付きキャッシュと否定キャッシュ)、逆引き (in-addr.arpa / ip6.arpa)、UDP 応答の切り詰めに対する TCP フォールバック、許可クライアントへの AXFR、DNSSEC 署名と直接の信頼アンカーによる検証、DHCP による DNS サーバ配布。ping / traceroute / HTTP / Telnet コンソールで**ホスト名が使えます** |
+| L7 | DHCP (DISCOVER/OFFER/REQUEST/ACK, 実フォーマット)、HTTP / HTTPS サーバとクライアント、Linux 風ターミナル、Echo サーバ、Telnet コンソール (show ip route / show arp / show ip ospf neighbor / show ip ospf database / show ip ospf interface / show dns / ping / traceroute / nslookup -type=MX …) |
 
 * **パケットトレース**: ケーブル上を流れたすべてのフレームを記録。クリックすると
   L2〜L7 の各ヘッダのデコード、16 進ダンプ、**受信した機器がそのフレームに対して下した判断**
@@ -42,7 +50,8 @@
 * **保存 / 読み込み**: トポロジと設定を JSON で保存。
 * **サンプル**: NAT + 外部公開 (+ DNS) / 基本 LAN / ルーティング / VLAN / L3 スイッチ + ファイアウォール /
   ハブとスイッチの比較 / STP (ループのあるスイッチ網) / Rapid-PVST+ (VLAN ごとの負荷分散) /
-  OSPF (4 台のルータのリング) / OSPF マルチエリア (DR/BDR・ABR・外部経路)。
+  MSTP / OSPF (4 台のルータのリング) / OSPF マルチエリア (DR/BDR・ABR・外部経路) /
+  OSPF 仮想リンク / RIPv2 / BGP-4 / Web (HTTP・HTTPS・ターミナル)。
 
 ### STP / OSPF / DNS を試す
 
@@ -69,7 +78,39 @@
 
 ![STP](docs/stp.png)
 
-## 外部 (実 PC) からの接続
+### IPv6・DNS の設定
+
+* **IPv6**: 各機器の「設定」で「IPv6/プレフィックス」を入力します。別セグメントへ到達するには「IPv6 スタティックルート」で宛先プレフィックスと同一リンク上のネクストホップを指定します。デフォルトルートの宛先は `::/0` です。「操作 / ログ」から IPv6 アドレスへの ping・traceroute・HTTP GET を実行できます。状態テーブルに IPv6 経路と近隣キャッシュが表示されます。
+* **DNS AXFR**: 権威サーバの「AXFR 許可クライアント」に要求元の IPv4 アドレスを登録します。クライアントは参照 DNS サーバをその権威サーバに設定し、ゾーン名を指定して `nslookup -type=AXFR example.com` を実行します。「操作 / ログ」のレコード種別からも AXFR を選べます。転送したレコードはログに表示します。
+* **DNSSEC**: 権威ゾーンを設定した DNS サーバにシミュレーション用の署名シードを入力し、「公開鍵をコピー」で取得した `ゾーン=公開鍵` をクライアントの「DNSSEC 信頼アンカー」に貼り付けます。クライアントの参照 DNS サーバには、署名する権威サーバを指定します。対象ゾーンへの問い合わせで署名と否定応答を検証し、結果をログに表示します。
+
+## 仮想 Web サーバとターミナル
+
+「サンプル」→「Web: HTTP / HTTPS サーバとターミナル」を開き、キャンバスの **TerminalServer** を選んで右パネルの **ターミナル** を開きます。Enter または「実行」でコマンドを送り、上下キーで履歴を呼び出せます。
+
+```text
+ip addr
+ip route
+ip neigh
+ss -lnt
+ping -c 2 https.web.test
+traceroute -n https.web.test
+dig `192.0.2.10 https.web.test A
+nc -zv https.web.test 443
+curl -i http://http.web.test/
+curl -I https://https.web.test/
+curl https://https.web.test/
+```
+
+`help` でコマンドと対応オプションを表示します。通信コマンドは選択した機器の仮想 DNS・経路・インターフェースを使います。`tcpdump -n -i eth0 -c 10` は次に流れる仮想フレームを表示します。キャプチャ中は別の機器から通信を開始でき、「キャプチャ停止」で終了できます。
+
+新規サーバの「設定」→「サービス (L4/L7)」で HTTP (TCP 80) と HTTPS (TCP 443) を個別に切り替え、応答ページのメッセージを編集できます。HTTPS は HTTP/1.1 を TLS で転送します。証明書には有効なインターフェースの IP を含めます。DNS 名でアクセスする場合は、DNS レコードと「証明書の追加 DNS 名」の両方に名前を登録してください。仮想クライアントはトポロジごとの CA を信頼し、接続先の証明書を検証します。
+
+外部接続から HTTPS を使う場合は、既存のポート転送で仮想 TCP 443 に接続し、「CA 証明書をコピー」で取得した PEM をクライアントに渡します。CA はトポロジを開き直すたびに生成されます。
+
+## 外部接続
+
+### 実 PC から仮想ネットワークに接続する
 
 ```
  実PC のブラウザ                            ── yy-network の中 (エミュレーション) ──
@@ -86,7 +127,7 @@
    |---|---|---|
    | `http://localhost:8080/` | 203.0.113.1:8080 → (NAT) → 192.168.1.10:80 | WebServer の HTTP |
    | `telnet localhost 2323` | 203.0.113.1:2323 → (NAT) → 192.168.1.10:23 | WebServer のコンソール |
-   | `localhost:7007` | 203.0.113.1:7007 → (NAT) → 192.168.1.10:7 | Echo サーバ |
+   | `localhost:7007` (TCP / UDP) | 203.0.113.1:7007 → (NAT) → 192.168.1.10:7 | Echo サーバ |
    | `telnet localhost 2300` | 203.0.113.1:23 | ルータ R1 自身のコンソール |
 
 2. 上部の **「🌐 外部接続」を ON** にします。
@@ -95,17 +136,58 @@
    実際の TCP セグメント (SYN / SYN+ACK / ACK / データ / FIN) が流れ、ARP 解決や NAT 変換の様子も
    トレースに残ります。
 
-仕組み: 実 OS の TCP ソケット (`std::net`) で待ち受け、受け付けた接続を「インターネット(外部)」機器が
-仮想ネットワーク内に張る TCP 接続に 1:1 で中継します。送受信されるバイト列はすべて
-エミュレートされた TCP スタック・NAT・スイッチを通過します。待受はデフォルトで 127.0.0.1 のみ
-(設定で 0.0.0.0 にすると LAN 内の他の PC からも接続できます)。
+外部公開の各行で TCP と UDP を選べます。同じポート番号を TCP と UDP で別々に公開できます。
+NAT ルータを経由する場合は、同じプロトコルのポートフォワードも設定してください。
+仮想網内には TCP セグメントまたは UDP データグラムが流れ、NAT の変換と各ホップをトレースで確認できます。
+待受はデフォルトで `127.0.0.1` です。「全IF」をオンにすると `0.0.0.0` で待ち受けます。
+
+UDP Echo を実 PC の PowerShell から確認するには、既定の「NAT + 外部公開」で外部接続をオンにし、以下を実行します。
+
+```powershell
+$client = [System.Net.Sockets.UdpClient]::new()
+try {
+    $client.Client.ReceiveTimeout = 3000
+    $client.Connect('127.0.0.1', 7007)
+    $data = [Text.Encoding]::UTF8.GetBytes('hello UDP')
+    [void]$client.Send($data, $data.Length)
+    $peer = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Any, 0)
+    [Text.Encoding]::UTF8.GetString($client.Receive([ref]$peer))
+} finally {
+    $client.Dispose()
+}
+```
+
+### 仮想ネットワークから外部に接続する
+
+1. 外向きのデフォルトルートが「インターネット(外部)」機器へ届くようにします。「NAT + 外部公開」には PC から R1、R1 から Internet への経路が設定済みです。
+2. 上部の **「外部接続」** をオンにします。Internet の設定で **「仮想ネットワークから外向き TCP / UDP を許可」** をオンにします。旧 JSON を読み込んだ場合も、この欄から有効にできます。
+3. 仮想 PC のターミナルから `curl -I https://example.com/` や `nc -zv example.com 443` を実行します。名前を使う場合は、仮想 PC の参照 DNS または R1 の「フォワーダ」に、到達可能な実環境の IPv4 DNS サーバを指定します。`dig @DNSサーバのIPv4アドレス example.com A` のサーバ部分を実際の IPv4 アドレスに置き換えると、DNS を個別に確認できます。
+4. UDP は DNS のほか、ターミナルの `udp <IPv4> <ポート> <文字列>` で試せます。宛先の UDP サービスが応答すると、返送された文字列を表示します。
+
+仮想側に直接接続または設定済みの経路があれば、そちらが優先されます。外向き中継はルートがない宛先について、実 PC の OS が持つ経路とソケットを使用します。宛先 `127.0.0.1` は実 PC のループバックです。
+上部の外部接続をオフにすると、公開と外向き中継を停止します。
+
+### プライベートエンドポイントで外部サービスに接続する
+
+仮想 LAN 内の専用 IPv4 アドレスとポートから、実 PC が到達できる TCP または UDP サービスへ中継できます。仮想クライアントと同じサブネットなら、インターネット機器やデフォルトゲートウェイを追加せずに使えます。
+
+1. 仮想 LAN に **「プライベートエンドポイント」** 機器を置いてケーブルでつなぎます。
+2. **「IPインターフェース」** に、例として `192.168.0.50/24` を設定します。
+3. **「外部サービス」** で TCP、仮想側ポート `8080`、実宛先 `127.0.0.1:8000` を設定し、**「中継を有効にする」** と上部の **「外部接続」** をオンにします。
+4. 実 PC で HTTP サービスをポート 8000 で起動し、仮想 PC のターミナルで `curl http://192.168.0.50:8080/` を実行します。UDP を選択した場合は `udp 192.168.0.50 8080 hello` で試せます。
+
+設定した宛先への接続は yy-network を動かす OS から発信されます。応答は専用の仮想 IPv4 アドレスとポートから返ります。実 OS 側の待受ポートは作成されません。実宛先や転送結果は **「演習・診断」→「外部診断」** で確認できます。
+
+#### 既存の仮想 IPv4 アドレスを使う
+
+既存機器の設定で **「プライベートエンドポイント (既存IP)」→「ポート追加」** を開き、その機器に割り当て済みの IPv4 アドレス、TCP または UDP、仮想側ポート、実宛先を指定します。中継と上部の **「外部接続」** を有効にすると、その IPv4・プロトコル・ポートの組み合わせを外部サービスに割り当てられます。たとえば既存サーバの TCP 8080 を中継しつつ、TCP 80 の仮想 HTTP サービスも使えます。同じ IPv4・プロトコル・ポートに仮想サービスがある場合は、有効な中継が新規アクセスに優先します。
 
 > 速度スライダは「パケットが流れている間」のシミュレーション速度です (既定 1/200 倍 = リンク遅延 1ms が 0.2 秒に見える)。
 > 外部からの通信を快適にしたい場合はスライダを右端 (1 倍) にしてください。
 
 ## ビルド
 
-Rust (stable) が必要です。依存はすべて Rust クレートです (GUI: [egui/eframe](https://github.com/emilk/egui)、ファイルダイアログ: rfd)。
+依存クレートを含む GUI ビルドには Rust 1.96 以上が必要です。GUI は [egui/eframe](https://github.com/emilk/egui)、ファイルダイアログは rfd、TLS は rustls と ring を使用します。Windows では MSVC のビルドツールが必要です。
 
 ```powershell
 # Windows
@@ -128,7 +210,8 @@ cargo build --release
 | ケーブル接続 | 「ケーブル接続」ツールで機器を 2 つ順にクリック (空きポート同士を接続。足りなければルータ/スイッチはポートを追加) |
 | 移動 / 画面移動 / 拡大 | 機器をドラッグ / 空白をドラッグ / マウスホイール |
 | 設定 | 機器をクリック → 右パネル「設定」(IP、VLAN、STP、ルート、OSPF、DNS、NAT、DHCP、ACL、サービス、外部公開) |
-| 通信の実行 | 右パネル「操作 / ログ」から ping / traceroute / nslookup / HTTP GET / DHCP 再取得 (宛先はホスト名でも可) |
+| 通信の実行 | 右パネル「操作 / ログ」から ping / traceroute / nslookup / HTTP・HTTPS GET / DHCP 再取得 (宛先はホスト名でも可) |
+| ターミナル | IP を持つ機器を選択 → 右パネル「ターミナル」→ help |
 | 観察 | パケット (●) や下の一覧をクリック → 各層の詳細と機器の判断を表示 |
 | 再生制御 | Space で実行/一時停止、一時停止中は「1ステップ」 |
 | 削除 | 選択して Delete キー、または削除ツール |
@@ -137,17 +220,21 @@ cargo build --release
 
 ```
 crates/
-  netsim-core/   エミュレーションエンジン (GUI 非依存・std のみ + serde)
+  netsim-core/   エミュレーションエンジン (GUI 非依存)
     packet.rs    Ethernet/802.1Q/ARP/IPv4/ICMP/UDP/TCP の構造化モデルとバイト列エンコード
     switch.rs    L2 スイッチング (MAC 学習, VLAN)
-    stp.rs       スパニングツリー (802.1D / RSTP / PVST+)
+    stp.rs       スパニングツリー (802.1D / RSTP / PVST+ / MSTP)
     ipnode.rs    IP スタック (ARP, ルーティング, ICMP, NAT, ACL, DHCP, TCP アプリ)
-    ospf.rs      OSPFv2 (DR/BDR, DBD/LSR/LSU/LSAck, LSA 1〜5, エリア, SPF)
-    dns.rs resolver.rs  DNS メッセージ形式 / 権威サーバ・キャッシュサーバ (反復問い合わせ)・リゾルバ
+    ipv6.rs      IPv6 転送、静的経路、ICMPv6、Neighbor Discovery
+    frag.rs      IPv4 フラグメントの再構成
+    ospf.rs      OSPFv2 (DR/BDR, DBD/LSR/LSU/LSAck, LSA 1〜5・7, エリア, SPF)
+    rip.rs bgp.rs rib.rs  RIPv2 / BGP-4 / IPv4 経路表
+    dns.rs resolver.rs dnssec.rs  DNS メッセージ、権威・キャッシュサーバ、リゾルバ、DNSSEC
     tcp.rs       TCP ステートマシン
+    web.rs tls.rs terminal.rs  HTTP/HTTPS、トポロジの CA、仮想ターミナル
     nat.rs acl.rs dhcp.rs apps.rs
     network.rs   離散イベントシミュレータ (イベントキュー, リンク, トレース, ログ)
-    bridge.rs    実 TCP ソケット ⇄ 仮想ネットワークの中継
+    bridge.rs internet.rs  実 TCP / UDP ソケット ⇄ 仮想ネットワークの中継
     pcap.rs presets.rs
   yy-network/    Windows デスクトップアプリ (eframe/egui)
 ```
@@ -156,9 +243,10 @@ crates/
 
 ## 現時点の制限
 
-* IPv6 (DNS の AAAA レコードの保持・応答のみ)、IP フラグメント、MSTP、BGP / RIP は未実装です。
-* OSPF: スタブエリア / NSSA、仮想リンク、エリア範囲による経路集約、認証、ECMP (等コスト経路は 1 本を選択) は未対応です。
-  DBD は 1 パケットに全 LSA ヘッダを載せます (MTU による分割なし)。
-* DNS: UDP のみ (TCP フォールバック・ゾーン転送・DNSSEC なし)。
-* TCP はウィンドウ制御・輻輳制御を簡略化しています (固定ウィンドウ、Go-Back-N 再送)。
-* 外部接続は TCP のみ、方向は外部 → 仮想ネットワークです。
+* IPv6 は手動設定のユニキャストが対象です。SLAAC、DHCPv6、IPv6 拡張ヘッダと送信元フラグメント、IPv6 の動的ルーティングは対象外です。NAT・ACL・ステートフルファイアウォールの設定は IPv4 用です。
+* DNSSEC 検証の対象は、信頼アンカーを登録した権威ゾーンへの直接問い合わせです。親ゾーンから DS をたどる委任チェーンの検証、IXFR、セカンダリの自動同期は対象外です。
+* 外部接続は IPv4 の TCP / UDP に対応しています。ICMP の ping や traceroute は仮想ネットワーク内の観察に使います。
+
+## ライセンス
+
+yy-network は **GNU General Public License v3.0 only** で提供します。ライセンス本文は [LICENSE](LICENSE) にあります。GitHub Actions の Windows 成果物には、実行ファイルと同じコミットのソースアーカイブおよびライセンス本文を同梱します。

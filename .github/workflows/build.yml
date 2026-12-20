@@ -23,7 +23,12 @@ jobs:
         run: cargo test -p netsim-core
       - name: Build release
         run: cargo build --release -p yy-network
+      - name: Archive matching source
+        run: git archive --format=zip --output=yy-network-source.zip HEAD
       - uses: actions/upload-artifact@v4
         with:
           name: yy-network-windows-x64
-          path: target/release/yy-network.exe
+          path: |
+            target/release/yy-network.exe
+            yy-network-source.zip
+            LICENSE

@@ -4,7 +4,10 @@ mod app;
 mod canvas;
 mod inspector;
 mod trace_view;
+mod terminal;
 mod util;
+mod lab;
+mod route_view;
 
 use eframe::egui;
 use netsim_core::Network;
@@ -34,21 +37,26 @@ fn spawn_sim_thread(shared: SharedRef) {
         .name("netsim".into())
         .spawn(move || {
             let mut last = Instant::now();
+            let mut target = 0;
+            let mut previous_time = 0;
             loop {
                 thread::sleep(Duration::from_millis(4));
                 let now = Instant::now();
                 let dt = (now - last).as_secs_f64().min(0.25);
                 last = now;
                 let mut s = lock(&shared);
+                let sim_time = s.net.rt.now;
+                if sim_time < previous_time || !s.running {
+                    target = sim_time;
+                }
                 if s.running {
                     let busy = s.net.pending_events() > 0;
                     let speed = if busy || !s.skip_idle { s.speed } else { s.speed.max(1.0) };
-                    let t = s.net.rt.now + (dt * 1e6 * speed).max(1.0) as u64;
-                    s.net.advance_to(t);
-                } else {
-                    let t = s.net.rt.now;
-                    s.net.advance_to(t);
+                    let elapsed = (dt * 1e6 * speed).max(1.0) as u64;
+                    target = (target.max(sim_time) + elapsed).min(sim_time + 250 * netsim_core::MS);
                 }
+                s.net.advance_slice(target, Duration::from_millis(3));
+                previous_time = s.net.rt.now;
             }
         })
         .expect("failed to start simulation thread");
@@ -68,11 +76,14 @@ fn main() -> eframe::Result {
     }));
     spawn_sim_thread(shared.clone());
 
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/yy-network.png"))
+        .expect("embedded application icon must be a valid PNG");
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("yy-network — ネットワーク設計 & 通信エミュレータ")
             .with_inner_size([1500.0, 920.0])
-            .with_min_inner_size([900.0, 600.0]),
+            .with_min_inner_size([900.0, 600.0])
+            .with_icon(icon),
         ..Default::default()
     };
     if std::env::var("YYNET_RENDERER").map(|v| v == "glow").unwrap_or(false) {

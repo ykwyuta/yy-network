@@ -1,15 +1,20 @@
 //! The discrete-event simulation engine: devices, links, event queue, packet
 //! trace and event log.
 
-use crate::bridge::{BridgeIn, BridgeOut, BridgeRuntime};
+use crate::bridge::{BoundPrivateEndpoint, BridgeIn, BridgeOut, BridgeRuntime, UdpTarget};
 use crate::device::{Ctx, Device, DeviceId, DeviceType};
 use crate::resolver::AfterResolve;
 use crate::ipnode::IpNode;
 use crate::packet::EthernetFrame;
 use crate::{SimTime, MS};
+use crate::nat::NatProto;
+use crate::observability::{CommandTrace, ExternalFlow, ExternalKey, ExternalMonitor};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
+use std::net::SocketAddrV4;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub type LinkId = u32;
 
@@ -123,6 +128,7 @@ struct Arrival {
 
 #[derive(Default)]
 pub struct NetRuntime {
+    tls: std::sync::Arc<crate::tls::LabTls>,
     pub now: SimTime,
     queue: BinaryHeap<Reverse<(SimTime, u64)>>,
     events: HashMap<u64, Arrival>,
@@ -130,10 +136,14 @@ pub struct NetRuntime {
     pub trace: VecDeque<TraceRecord>,
     pub logs: VecDeque<LogEntry>,
     next_trace: u64,
+    in_flight: BTreeSet<u64>,
     next_tick: SimTime,
     pub bridge: BridgeRuntime,
+    pub external_monitor: ExternalMonitor,
+    pub(crate) command_traces: HashMap<DeviceId, CommandTrace>,
     bridge_out: Vec<BridgeOut>,
     bridge_conns: HashMap<u64, DeviceId>,
+    private_endpoints: HashMap<DeviceId, Arc<[BoundPrivateEndpoint]>>,
     pub frames_sent: u64,
     pub frames_dropped: u64,
     overload_logged: SimTime,
@@ -181,6 +191,13 @@ impl Network {
     }
 
     pub fn remove_device(&mut self, id: DeviceId) {
+        self.rt.command_traces.remove(&id);
+        if let Some(bindings) = self.rt.private_endpoints.remove(&id) {
+            for &bind in bindings.iter() {
+                self.disconnect_private_endpoint(id, bind);
+            }
+            self.bridge_out_flush();
+        }
         let links: Vec<LinkId> =
             self.links.values().filter(|l| l.a.0 == id || l.b.0 == id).map(|l| l.id).collect();
         for l in links {
@@ -299,9 +316,11 @@ impl Network {
 
     /// Clear all dynamic state (tables, connections, trace) but keep config.
     pub fn reset_runtime(&mut self) {
-        let bridge = std::mem::take(&mut self.rt.bridge);
+        let mut bridge = std::mem::take(&mut self.rt.bridge);
+        bridge.close_connections();
         let rev = self.rt.revision;
-        self.rt = NetRuntime { bridge, revision: rev + 1, ..Default::default() };
+        let tls = self.rt.tls.clone();
+        self.rt = NetRuntime { bridge, tls, revision: rev + 1, ..Default::default() };
         for d in self.devices.values_mut() {
             if let Some(sw) = &mut d.switch {
                 sw.mac_table.clear();
@@ -352,19 +371,16 @@ impl Network {
     pub fn clear_trace(&mut self) {
         // keep records from the first in-flight frame on, so that pending
         // events still resolve and ids stay contiguous
-        match self.rt.trace.iter().position(|t| t.status == TraceStatus::InFlight) {
-            Some(pos) => {
-                self.rt.trace.drain(..pos);
-            }
-            None => self.rt.trace.clear(),
-        }
+        let drop_count = self.rt.trace.front().and_then(|front| {
+            self.rt.in_flight.range(front.id..).next().map(|first| (first - front.id) as usize)
+        }).unwrap_or(self.rt.trace.len());
+        self.rt.trace.drain(..drop_count);
         self.rt.logs.clear();
     }
 
     /// Frames currently travelling on a wire.
     pub fn in_flight(&self) -> impl Iterator<Item = &TraceRecord> {
-        let now = self.rt.now;
-        self.rt.trace.iter().rev().take_while(move |t| t.t_end + 5 * crate::SEC > now).filter(|t| t.status == TraceStatus::InFlight)
+        self.rt.in_flight.iter().rev().filter_map(|&id| self.trace_get(id))
     }
 
     pub fn pending_events(&self) -> usize {
@@ -411,6 +427,11 @@ impl Network {
         if !link.up {
             self.rt.frames_dropped += 1;
             self.push_log(Some(dev), Layer::Phy, format!("{dname} {pname}: リンクダウン → 送信不可"), cause);
+            self.record_trace(TraceRecord {
+                id: 0, link: lid, from: (dev, port), to,
+                t_start: now, t_end: now, frame, cause,
+                status: TraceStatus::Dropped("リンク断".into()),
+            });
             return;
         }
         if self.rt.events.len() >= MAX_QUEUE {
@@ -444,13 +465,8 @@ impl Network {
         let start = now.max(link.busy_until[dir]);
         link.busy_until[dir] = start + tx;
         let t_end = start + tx + link.delay_us;
-        let id = self.rt.next_trace;
-        self.rt.next_trace += 1;
-        if self.rt.trace.back().map(|t| t.id + 1 != id).unwrap_or(false) {
-            self.rt.trace.clear();
-        }
-        self.rt.trace.push_back(TraceRecord {
-            id,
+        let id = self.record_trace(TraceRecord {
+            id: 0,
             link: lid,
             from: (dev, port),
             to,
@@ -460,17 +476,30 @@ impl Network {
             status: TraceStatus::InFlight,
             cause,
         });
+        self.rt.in_flight.insert(id);
+        self.rt.seq += 1;
+        let seq = self.rt.seq;
+        self.terminal_capture(dev, port, true, &frame);
+        self.rt.events.insert(seq, Arrival { trace_id: id, to, frame, lost });
+        self.rt.queue.push(Reverse((t_end, seq)));
+        self.rt.frames_sent += 1;
+    }
+
+    fn record_trace(&mut self, mut trace: TraceRecord) -> u64 {
+        let id = self.rt.next_trace;
+        self.rt.next_trace += 1;
+        trace.id = id;
+        if self.rt.trace.back().is_some_and(|t| t.id + 1 != id) {
+            self.rt.trace.clear();
+        }
+        self.rt.trace.push_back(trace);
         while self.rt.trace.len() > MAX_TRACE {
             if self.rt.trace.front().map(|t| t.status == TraceStatus::InFlight).unwrap_or(false) {
                 break;
             }
             self.rt.trace.pop_front();
         }
-        self.rt.seq += 1;
-        let seq = self.rt.seq;
-        self.rt.events.insert(seq, Arrival { trace_id: id, to, frame, lost });
-        self.rt.queue.push(Reverse((t_end, seq)));
-        self.rt.frames_sent += 1;
+        id
     }
 
     fn push_log(&mut self, device: Option<DeviceId>, layer: Layer, text: impl Into<String>, trace: Option<u64>) {
@@ -489,6 +518,17 @@ impl Network {
     ) -> Option<R> {
         let dev = self.devices.get_mut(&id)?;
         let mut ctx = Ctx::new(self.rt.now);
+        ctx.trace_cause = cause;
+        ctx.tls = self.rt.tls.clone();
+        if self.rt.bridge.enabled {
+            ctx.private_endpoints = self.rt.private_endpoints.get(&id).cloned();
+            ctx.internet_egress = dev.dtype == DeviceType::Internet
+                && dev.ip.as_ref().is_some_and(|ip| ip.bridge_egress);
+            if dev.dtype == DeviceType::Internet || ctx.private_endpoints.is_some() {
+                ctx.bridge_device = Some(id);
+                ctx.bridge_ids = Some(self.rt.bridge.ids());
+            }
+        }
         ctx.dev_name = dev.name.clone();
         ctx.port_up = dev
             .ports
@@ -500,10 +540,39 @@ impl Network {
         for (layer, text) in ctx.logs {
             self.push_log(Some(id), layer, text, cause);
         }
-        for (port, frame) in ctx.out {
-            self.transmit(id, port, frame, cause);
+        let mut overrides = ctx.output_causes.into_iter().peekable();
+        for (index, (port, frame)) in ctx.out.into_iter().enumerate() {
+            while overrides.peek().is_some_and(|(range, _)| range.end <= index) {
+                overrides.next();
+            }
+            let parent = overrides.peek().filter(|(range, _)| range.contains(&index))
+                .map_or(cause, |(_, parent)| *parent);
+            self.transmit(id, port, frame, parent);
+        }
+        for event in &ctx.bridge_out {
+            let info = match event {
+                BridgeOut::Connect { conn_id, device, client, target, .. } => Some((
+                    ExternalKey::Tcp(*conn_id), *device, *client, *target, false,
+                )),
+                BridgeOut::Udp { target: UdpTarget::Outside(flow), .. } => Some((
+                    ExternalKey::Udp(UdpTarget::Outside(*flow)), flow.device, flow.client, flow.target, true,
+                )),
+                _ => None,
+            };
+            if let Some((key, gateway, client, target, udp)) = info {
+                if !self.rt.external_monitor.contains(key) {
+                    let (device, addr) = self.external_origin(cause, gateway, client);
+                    self.rt.external_monitor.open(key, self.rt.now, ExternalFlow::new(device, Some(addr), target.into(), true, udp));
+                }
+            }
         }
         self.rt.bridge_out.extend(ctx.bridge_out);
+        if let Some(trace) = self.rt.command_traces.get_mut(&id) {
+            if trace.end.is_none() && self.devices.get(&id)
+                .and_then(|d| d.ip.as_ref()).is_some_and(|ip| !ip.rt.terminal.busy) {
+                trace.end = Some(self.rt.next_trace);
+            }
+        }
         Some(r)
     }
 
@@ -514,6 +583,7 @@ impl Network {
 
     fn deliver(&mut self, seq: u64) {
         let Some(ev) = self.rt.events.remove(&seq) else { return };
+        self.rt.in_flight.remove(&ev.trace_id);
         let (dev, port) = ev.to;
         // the link may have been removed or taken down while in flight
         let link_ok = self
@@ -537,8 +607,17 @@ impl Network {
         if let Some(t) = self.trace_get_mut(ev.trace_id) {
             t.status = TraceStatus::Delivered;
         }
+        self.terminal_capture(dev, port, false, &ev.frame);
         let tid = Some(ev.trace_id);
         self.run_device(dev, tid, |d, ctx| d.receive(ctx, port, ev.frame));
+    }
+
+    fn terminal_capture(&mut self, device: DeviceId, port: usize, outbound: bool, frame: &EthernetFrame) {
+        let Some(device) = self.devices.get_mut(&device) else { return };
+        let Some(iface) = device.ports.get(port).filter(|p| p.enabled) else { return };
+        if let Some(ip) = &mut device.ip {
+            ip.rt.terminal.capture_frame(self.rt.now, port, &iface.name, outbound, frame);
+        }
     }
 
     fn tick_all(&mut self) {
@@ -550,37 +629,49 @@ impl Network {
 
     /// Advance simulation time to `t`, processing every event on the way.
     pub fn advance_to(&mut self, t: SimTime) {
-        self.poll_bridge();
+        self.advance(t, None);
+    }
+
+    /// Yield between events when the GUI's simulation slice expires.
+    pub fn advance_slice(&mut self, t: SimTime, duration: Duration) {
+        self.advance(t, Some(Instant::now() + duration));
+    }
+
+    fn advance(&mut self, t: SimTime, deadline: Option<Instant>) {
+        let bridge_deadline = deadline.map(|end| end.min(Instant::now() + Duration::from_millis(1)));
+        self.poll_bridge(bridge_deadline);
         let mut budget = 200_000usize;
         loop {
             let next_ev = self.rt.queue.peek().map(|Reverse((tt, _))| *tt);
             let next_tick = self.rt.next_tick;
+            if next_tick > t && next_ev.is_none_or(|event| event > t) {
+                self.rt.now = self.rt.now.max(t);
+                break;
+            }
+            if budget == 0 || deadline.is_some_and(|time| Instant::now() >= time) {
+                break;
+            }
             match next_ev {
-                Some(te) if te <= t && te <= next_tick => {
+                Some(te) if te <= next_tick => {
                     let Reverse((te, seq)) = self.rt.queue.pop().unwrap();
                     self.rt.now = self.rt.now.max(te);
                     self.deliver(seq);
                 }
-                _ if next_tick <= t => {
+                _ => {
                     self.rt.now = self.rt.now.max(next_tick);
                     self.rt.next_tick = next_tick + TICK;
                     self.tick_all();
                 }
-                _ => break,
             }
             budget -= 1;
-            if budget == 0 {
-                break;
-            }
         }
-        self.rt.now = self.rt.now.max(t);
         self.bridge_out_flush();
     }
 
     /// Process exactly one frame arrival (single-step mode). Returns false
     /// when nothing is queued.
     pub fn step_event(&mut self) -> bool {
-        self.poll_bridge();
+        self.poll_bridge(Some(Instant::now() + Duration::from_millis(1)));
         let Some(Reverse((te, _))) = self.rt.queue.peek().copied() else {
             return false;
         };
@@ -615,7 +706,7 @@ impl Network {
     pub fn ping_ex(&mut self, dev: DeviceId, target: impl std::fmt::Display, count: u16, size: usize, df: bool) {
         let t = target.to_string();
         self.run_ip(dev, |ip, ctx| {
-            ip.run_target(ctx, &t, AfterResolve::Ping { count, size, df, notify: None });
+            ip.run_target(ctx, &t, AfterResolve::Ping { count, size, df, family: None, notify: None });
         });
     }
 
@@ -640,6 +731,34 @@ impl Network {
         self.run_ip(dev, |ip, ctx| {
             ip.run_target(ctx, &t, AfterResolve::Http { port, path });
         });
+    }
+
+    /// Request a URL using the simulated DNS, TCP and optional TLS stacks.
+    pub fn web_get(&mut self, dev: DeviceId, url: &str) -> Result<(), String> {
+        let request = crate::web::WebRequest::parse(url)?;
+        let host = request.host.clone();
+        self.run_ip(dev, |ip, ctx| {
+            ip.run_target(ctx, &host, AfterResolve::Web { request, notify: None });
+        }).ok_or_else(|| "IP スタックを持つ機器を選んでください".to_string())
+    }
+
+    /// Public CA certificate for clients connected through the bridge.
+    pub fn https_ca_pem(&self) -> Result<String, String> {
+        self.rt.tls.ca_pem()
+    }
+
+    pub fn terminal_command(&mut self, dev: DeviceId, line: &str) {
+        let line = line.trim();
+        if line.is_empty() || !self.devices.get(&dev).and_then(|d| d.ip.as_ref())
+            .is_some_and(|ip| !ip.rt.terminal.busy) {
+            return;
+        }
+        if line != "clear" {
+            self.rt.command_traces.insert(dev, CommandTrace {
+                command: line.into(), start: self.rt.next_trace, end: None,
+            });
+        }
+        self.run_ip(dev, |ip, ctx| ip.terminal_command(ctx, line));
     }
 
     /// Resolve a name through DNS (result appears in the log).
@@ -692,59 +811,220 @@ impl Network {
     pub fn bridge_mappings(&self) -> Vec<(DeviceId, usize, crate::bridge::BridgeMapping)> {
         self.devices
             .values()
+            .filter(|d| d.dtype == DeviceType::Internet)
             .filter_map(|d| d.ip.as_ref().map(|ip| (d.id, ip)))
             .flat_map(|(id, ip)| ip.bridge.iter().enumerate().map(move |(i, m)| (id, i, m.clone())))
             .collect()
     }
 
-    /// Start/stop real listeners to match the configuration.
+    /// Start/stop the OS relay and its listeners.
     pub fn sync_bridge(&mut self, enabled: bool) {
-        let wanted = if enabled { self.bridge_mappings() } else { vec![] };
-        self.rt.bridge.sync(&wanted);
-    }
-
-    fn poll_bridge(&mut self) {
-        for ev in self.rt.bridge.poll() {
-            match ev {
-                BridgeIn::Accepted { conn_id, device, mapping, peer, stream } => {
-                    self.rt.bridge.add_writer(conn_id, stream);
-                    self.rt.bridge_conns.insert(conn_id, device);
-                    let m = self
-                        .devices
-                        .get(&device)
-                        .and_then(|d| d.ip.as_ref())
-                        .and_then(|ip| ip.bridge.get(mapping))
-                        .cloned();
-                    match m {
-                        Some(m) => {
-                            let peer = peer.to_string();
-                            self.run_ip(device, |ip, ctx| {
-                                ip.bridge_open(ctx, conn_id, m.target_ip, m.target_port, &peer)
-                            });
-                        }
-                        None => self.rt.bridge_out.push(BridgeOut::Close { conn_id }),
-                    }
-                }
-                BridgeIn::Data { conn_id, data } => {
-                    if let Some(&id) = self.rt.bridge_conns.get(&conn_id) {
-                        self.run_ip(id, |ip, ctx| ip.bridge_data(ctx, conn_id, &data));
-                    }
-                }
-                BridgeIn::Closed { conn_id } => {
-                    if let Some(id) = self.rt.bridge_conns.remove(&conn_id) {
-                        self.run_ip(id, |ip, ctx| ip.bridge_close(ctx, conn_id));
-                    }
-                }
-                BridgeIn::ListenError { device, error, .. } => {
-                    self.log(Some(device), Layer::Sys, format!("外部接続の待受エラー: {error}"));
+        if enabled {
+            let mappings = self.bridge_mappings();
+            self.rt.bridge.enabled = true;
+            self.rt.bridge.sync(&mappings);
+            self.sync_private_endpoints();
+        } else {
+            let was_enabled = self.rt.bridge.enabled;
+            self.rt.bridge.stop_all();
+            self.rt.bridge_conns.clear();
+            self.rt.bridge_out.clear();
+            let bindings = std::mem::take(&mut self.rt.private_endpoints);
+            if was_enabled {
+                self.rt.external_monitor.stop(self.rt.now);
+                let gateways: Vec<_> = self.devices.values()
+                    .filter(|d| d.dtype == DeviceType::Internet || bindings.contains_key(&d.id))
+                    .map(|d| d.id)
+                    .collect();
+                for gateway in gateways {
+                    self.run_ip(gateway, |ip, ctx| ip.disconnect_bridge(ctx));
                 }
             }
         }
     }
 
+    fn disconnect_private_endpoint(&mut self, id: DeviceId, bind: BoundPrivateEndpoint) {
+        let server = bind.socket();
+        let protocol = bind.service.protocol;
+        self.rt.bridge_out.retain(|event| match event {
+            BridgeOut::Connect { device, server, .. } => *device != id || !bind.matches(*server, NatProto::Tcp),
+            BridgeOut::Udp { target: UdpTarget::Outside(flow), .. } => {
+                flow.device != id || !bind.matches(flow.server, NatProto::Udp)
+            }
+            _ => true,
+        });
+        match protocol {
+            NatProto::Tcp => { self.run_ip(id, |ip, ctx| ip.disconnect_private_tcp(ctx, server)); }
+            NatProto::Udp => self.rt.bridge.close_udp_for(id, server),
+        }
+    }
+
+    fn sync_private_endpoints(&mut self) {
+        if !self.rt.bridge.enabled {
+            return;
+        }
+        let current: HashMap<_, Arc<[_]>> = self.devices.values()
+            .filter_map(|d| {
+                let binds = d.active_private_endpoints();
+                (!binds.is_empty()).then(|| (d.id, binds.into()))
+            })
+            .collect();
+        let previous = std::mem::replace(&mut self.rt.private_endpoints, current);
+        let mut changed = false;
+        for (id, bindings) in previous {
+            let current = self.rt.private_endpoints.get(&id).cloned();
+            for &bind in bindings.iter() {
+                if !current.as_deref().unwrap_or_default().contains(&bind) {
+                    self.disconnect_private_endpoint(id, bind);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.bridge_out_flush();
+        }
+    }
+
+    fn poll_bridge(&mut self, deadline: Option<Instant>) {
+        self.sync_private_endpoints();
+        self.rt.bridge.poll_sockets(deadline);
+        while deadline.is_none_or(|time| Instant::now() < time) {
+            let Some(ev) = self.rt.bridge.try_event() else { break };
+            match ev {
+                BridgeIn::Accepted { conn_id, device, mapping, config, peer, stream } => {
+                    if !self.bridge_mapping_current(device, mapping, &config) {
+                        continue;
+                    }
+                    let (published, endpoint) = self.published_endpoint(device, &config);
+                    self.rt.external_monitor.open(ExternalKey::Tcp(conn_id), self.rt.now,
+                        ExternalFlow::new(published, Some(endpoint), peer, false, false));
+                    if let Err(e) = self.rt.bridge.attach(conn_id, stream) {
+                        self.external_status(ExternalKey::Tcp(conn_id), format!("実OS: {e}"));
+                        self.log(Some(device), Layer::App, format!("外部公開TCP: {e}"));
+                        continue;
+                    }
+                    self.external_status(ExternalKey::Tcp(conn_id), "実OS TCP 受付済み".into());
+                    self.rt.bridge_conns.insert(conn_id, device);
+                    self.run_ip(device, |ip, ctx| {
+                        ip.bridge_open(ctx, conn_id, config.target_ip, config.target_port, &peer.to_string())
+                    });
+                }
+                BridgeIn::Connected { conn_id, device, server, result } => {
+                    if !self.rt.bridge.complete_connect(conn_id, device) {
+                        continue;
+                    }
+                    let result = if self.bridge_egress_current(device, server, NatProto::Tcp) {
+                        result.and_then(|stream| self.rt.bridge.attach(conn_id, stream)).map_err(|e| e.to_string())
+                    } else {
+                        Err("外向き接続は無効です".into())
+                    };
+                    let status = match &result {
+                        Ok(()) => "実OS TCP 接続済み".into(),
+                        Err(e) => format!("TCP 接続失敗: {e}"),
+                    };
+                    self.external_status(ExternalKey::Tcp(conn_id), status);
+                    if self.run_ip(device, |ip, ctx| ip.internet_connected(ctx, conn_id, result)) == Some(true) {
+                        self.rt.bridge_conns.insert(conn_id, device);
+                    } else {
+                        self.rt.bridge_out.push(BridgeOut::Close { conn_id });
+                    }
+                }
+                BridgeIn::Data { conn_id, data } => {
+                    if let Some(&id) = self.rt.bridge_conns.get(&conn_id) {
+                        self.rt.external_monitor.update(ExternalKey::Tcp(conn_id), self.rt.now, |flow| flow.traffic(false, data.len()));
+                        self.run_ip(id, |ip, ctx| ip.bridge_data(ctx, conn_id, &data));
+                    }
+                }
+                BridgeIn::Closed { conn_id } => {
+                    if let Some(&id) = self.rt.bridge_conns.get(&conn_id) {
+                        self.run_ip(id, |ip, ctx| ip.bridge_close(ctx, conn_id));
+                    }
+                }
+                BridgeIn::TcpWritten { conn_id, bytes } => {
+                    self.rt.external_monitor.update(ExternalKey::Tcp(conn_id), self.rt.now, |flow| flow.traffic(true, bytes));
+                }
+                BridgeIn::TcpError { conn_id, error } => {
+                    self.external_status(ExternalKey::Tcp(conn_id), format!("実OS: {error}"));
+                }
+                BridgeIn::UdpIncoming { device, mapping, config, listener, peer, data } => {
+                    if self.bridge_mapping_current(device, mapping, &config)
+                        && self.rt.bridge.is_current_listener(device, mapping, listener)
+                    {
+                        let target = std::net::SocketAddrV4::new(config.target_ip, config.target_port);
+                        let key = ExternalKey::Udp(UdpTarget::Peer { device, listener, peer });
+                        if !self.rt.external_monitor.contains(key) {
+                            let (published, endpoint) = self.published_endpoint(device, &config);
+                            self.rt.external_monitor.open(key, self.rt.now,
+                                ExternalFlow::new(published, Some(endpoint), peer, false, true));
+                        }
+                        self.rt.external_monitor.update(key, self.rt.now, |flow| {
+                            flow.traffic(false, data.len());
+                            flow.status = "実OS UDP 受信".into();
+                        });
+                        self.run_ip(device, |ip, ctx| ip.udp_from_peer(ctx, listener, peer, target, data));
+                    }
+                }
+                BridgeIn::UdpReturning { flow, data } => {
+                    if self.bridge_egress_current(flow.device, flow.server, NatProto::Udp) {
+                        self.rt.external_monitor.update(ExternalKey::Udp(UdpTarget::Outside(flow)), self.rt.now, |entry| {
+                            entry.traffic(false, data.len());
+                            entry.status = "実OS UDP 応答あり".into();
+                        });
+                        self.run_ip(flow.device, |ip, ctx| ip.udp_from_outside(ctx, flow, data));
+                    }
+                }
+                BridgeIn::UdpReadError { flow, error } => {
+                    self.external_status(ExternalKey::Udp(UdpTarget::Outside(flow)), format!("実OS UDP 受信: {error}"));
+                    self.log(Some(flow.device), Layer::App, format!("外部UDP: {error}"));
+                }
+                BridgeIn::ListenError { device, error, .. } => {
+                    self.log(Some(device), Layer::Sys, format!("外部接続の待受エラー: {error}"));
+                }
+                BridgeIn::UdpSent { target, result } => {
+                    let key = ExternalKey::Udp(target);
+                    match result {
+                        Ok(bytes) => self.rt.external_monitor.update(key, self.rt.now, |flow| {
+                            flow.traffic(true, bytes);
+                            flow.status = "実OS UDP 送信済み".into();
+                        }),
+                        Err(error) => {
+                            self.external_status(key, format!("実OS UDP: {error}"));
+                            self.log(Some(target.device()), Layer::App, format!("外部UDP: {error}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn external_status(&mut self, key: ExternalKey, status: String) {
+        self.rt.external_monitor.update(key, self.rt.now, |flow| flow.status = status);
+    }
+
+    fn bridge_mapping_current(&self, device: DeviceId, index: usize, config: &crate::bridge::BridgeMapping) -> bool {
+        self.rt.bridge.enabled && self.devices.get(&device)
+            .filter(|d| d.dtype == DeviceType::Internet).and_then(|d| d.ip.as_ref())
+            .and_then(|ip| ip.bridge.get(index)).is_some_and(|m| m.enabled && m == config)
+    }
+
+    fn bridge_egress_current(&self, device: DeviceId, server: SocketAddrV4, protocol: NatProto) -> bool {
+        self.rt.bridge.enabled && self.devices.get(&device).is_some_and(|d| {
+            self.rt.private_endpoints.get(&device).is_some_and(|binds| {
+                binds.iter().any(|bind| bind.matches(server, protocol))
+            })
+                || (d.dtype == DeviceType::Internet && d.ip.as_ref().is_some_and(|ip| ip.bridge_egress))
+        })
+    }
+
     fn bridge_out_flush(&mut self) {
         let out = std::mem::take(&mut self.rt.bridge_out);
         if !out.is_empty() {
+            for event in &out {
+                if let BridgeOut::Close { conn_id } = event {
+                    self.rt.bridge_conns.remove(conn_id);
+                    self.rt.external_monitor.finish_tcp(*conn_id, self.rt.now);
+                }
+            }
             self.rt.bridge.deliver(out);
         }
     }
