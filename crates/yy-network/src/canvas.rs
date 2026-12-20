@@ -10,6 +10,15 @@ use std::collections::HashSet;
 
 const R: f32 = 26.0;
 
+#[derive(Clone, Copy)]
+pub struct CanvasDrag {
+    origin: Pos2,
+    pan: egui::Vec2,
+    zoom: f32,
+    device: Option<(DeviceId, [f32; 2])>,
+    moved: bool,
+}
+
 pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     let rect = ui.max_rect();
     let resp = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
@@ -17,28 +26,13 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     painter.rect_filled(rect, 0.0, Color32::from_rgb(248, 249, 252));
 
     let origin = rect.min.to_vec2();
-    let zoom = app.zoom;
-    let pan = app.pan;
-    let to_screen = move |p: [f32; 2]| pos2(p[0], p[1]) * zoom + pan + origin;
-    let to_world = move |p: Pos2| {
-        let w = (p - origin - pan) / zoom;
-        [w.x, w.y]
-    };
-
-    // grid
-    let step = 40.0 * zoom;
-    if step > 8.0 {
-        let off = vec2(pan.x.rem_euclid(step), pan.y.rem_euclid(step));
-        let mut x = rect.left() + off.x;
-        while x < rect.right() {
-            let mut y = rect.top() + off.y;
-            while y < rect.bottom() {
-                painter.circle_filled(pos2(x, y), 1.0, Color32::from_gray(215));
-                y += step;
-            }
-            x += step;
+    let to_world = {
+        let (pan, zoom) = (app.pan, app.zoom);
+        move |p: Pos2| {
+            let w = (p - origin - pan) / zoom;
+            [w.x, w.y]
         }
-    }
+    };
 
     // zoom with wheel
     if resp.hovered() {
@@ -54,10 +48,16 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         }
     }
 
+    let (zoom, pan) = (app.zoom, app.pan);
+    let to_screen = move |p: [f32; 2]| pos2(p[0], p[1]) * zoom + pan + origin;
+    let clicked_world = |p: Pos2| {
+        let world = (p - origin - pan) / zoom;
+        [world.x, world.y]
+    };
     let mut s = lock(&app.shared);
     let net = &mut s.net;
     let now = net.rt.now;
-    let pointer = ui.input(|i| i.pointer.hover_pos());
+    let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
 
     // highlight path of the selected trace
     let mut path_links = HashSet::new();
@@ -87,8 +87,12 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     };
 
     // packets (computed before drawing so they can be clicked)
+    const MAX_PACKET_MARKERS: usize = 512;
     let mut packets = Vec::new();
     for t in net.in_flight() {
+        if packets.len() >= MAX_PACKET_MARKERS && app.selected_trace != Some(t.id) {
+            continue;
+        }
         let (Some(a), Some(b)) = (net.devices.get(&t.from.0), net.devices.get(&t.to.0)) else { continue };
         let span = (t.t_end.saturating_sub(t.t_start)).max(1) as f32;
         let frac = (now.saturating_sub(t.t_start) as f32 / span).clamp(0.0, 1.0);
@@ -98,37 +102,63 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         let start = pa + dir * R * zoom;
         let end = pb - dir * R * zoom;
         let p = start + (end - start) * frac;
-        packets.push((t.id, p, t.frame.class(), t.frame.summary()));
+        if rect.expand(24.0).contains(p) {
+            packets.push((t.id, p, t.frame.class()));
+        }
     }
-    let hovered_packet = pointer.and_then(|p| packets.iter().find(|(_, pp, _, _)| pp.distance(p) < 9.0).map(|x| x.0));
+    let hovered_packet = pointer.and_then(|p| packets.iter().find(|(_, pp, _)| pp.distance(p) < 9.0).map(|x| x.0));
 
     // ---------------- interaction ----------------
-    if resp.drag_started() {
-        if let (Tool::Select, Some(d)) = (app.tool, hovered_dev) {
-            app.dragging = Some(d);
-            app.selected = Selection::Device(d);
-        }
-    }
-    if resp.dragged() {
-        let delta = resp.drag_delta();
-        match app.dragging {
-            Some(d) => {
-                if let Some(dev) = net.devices.get_mut(&d) {
-                    dev.pos[0] += delta.x / zoom;
-                    dev.pos[1] += delta.y / zoom;
+    let (press, release, cursor, down) = ui.input(|input| {
+        let (mut press, mut release) = (None, None);
+        for event in &input.events {
+            if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } = event {
+                if *pressed {
+                    press = Some(*pos);
+                    release = None;
+                } else {
+                    release = Some(*pos);
                 }
             }
-            None => app.pan += delta,
+        }
+        (press, release, input.pointer.interact_pos(), input.pointer.primary_down())
+    });
+    if let Some(origin) = press {
+        app.canvas_drag = (rect.contains(origin) && ui.ctx().layer_id_at(origin) == Some(resp.layer_id)).then(|| {
+            let device = if app.tool == Tool::Select {
+                hit_device(origin, &net.devices).and_then(|id| net.devices.get(&id).map(|d| (id, d.pos)))
+            } else {
+                None
+            };
+            CanvasDrag { origin, pan, zoom, device, moved: false }
+        });
+    }
+    let mut dragged = false;
+    if let (Some(drag), Some(at)) = (&mut app.canvas_drag, release.or(cursor)) {
+        // Preserve the grab point, including a complete drag delivered in
+        // a single frame, where egui may never report a dragged widget.
+        let delta = at - drag.origin;
+        if (down || release.is_some()) && (drag.moved || delta.length_sq() > 36.0) {
+            dragged = true;
+            drag.moved = true;
+            if let Some((id, start)) = drag.device {
+                if let Some(dev) = net.devices.get_mut(&id) {
+                    dev.pos = [start[0] + delta.x / drag.zoom, start[1] + delta.y / drag.zoom];
+                    app.selected = Selection::Device(id);
+                }
+            } else {
+                app.pan = drag.pan + delta;
+            }
         }
     }
-    if resp.drag_stopped() {
-        app.dragging = None;
+    if !down {
+        app.canvas_drag = None;
     }
-    if resp.clicked() {
+    if !dragged && resp.clicked() {
         match app.tool {
             Tool::Place(t) => {
                 if let Some(p) = pointer {
-                    let id = net.add_device(t, to_world(p));
+                    let id = net.add_device(t, clicked_world(p));
                     app.selected = Selection::Device(id);
                     app.status = format!("{} を追加しました。右のパネルで設定できます。", net.devices[&id].name);
                     app.edits.clear();
@@ -195,11 +225,33 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         app.connect_from = None;
     }
 
+    // Use the updated transform for this frame after a pan or drag.
+    let (zoom, pan) = (app.zoom, app.pan);
+    let to_screen = move |p: [f32; 2]| pos2(p[0], p[1]) * zoom + pan + origin;
+    // grid
+    let step = (40.0 * zoom).max(22.0);
+    if step > 8.0 {
+        let off = vec2(pan.x.rem_euclid(step), pan.y.rem_euclid(step));
+        let mut x = rect.left() + off.x;
+        while x < rect.right() {
+            let mut y = rect.top() + off.y;
+            while y < rect.bottom() {
+                painter.circle_filled(pos2(x, y), 1.0, Color32::from_gray(215));
+                y += step;
+            }
+            x += step;
+        }
+    }
+
     // ---------------- drawing ----------------
+    let visible = rect.expand(80.0);
     for l in net.links.values() {
         let (Some(da), Some(db)) = (net.devices.get(&l.a.0), net.devices.get(&l.b.0)) else { continue };
         let a = to_screen(da.pos);
         let b = to_screen(db.pos);
+        if !visible.intersects(Rect::from_two_pos(a, b)) {
+            continue;
+        }
         let selected = app.selected == Selection::Link(l.id);
         let on_path = path_links.contains(&l.id);
         let color = if !l.up {
@@ -269,6 +321,9 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
 
     for d in net.devices.values() {
         let c = to_screen(d.pos);
+        if !visible.contains(c) {
+            continue;
+        }
         let sel = app.selected == Selection::Device(d.id) || app.connect_from == Some(d.id);
         let hov = hovered_dev == Some(d.id);
         draw_device(&painter, c, R * zoom, d.dtype, sel, hov);
@@ -325,13 +380,13 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     }
 
     // packets on top
-    for (id, p, class, _) in &packets {
+    for (id, p, class) in &packets {
         let col = util::proto_color(*class);
         let sel = app.selected_trace == Some(*id);
         let r = if sel { 8.5 } else { 6.5 };
         painter.circle_filled(*p, r, col);
         painter.circle_stroke(*p, r, Stroke::new(if sel { 2.5 } else { 1.2 }, if sel { Color32::BLACK } else { Color32::WHITE }));
-        if zoom > 0.8 {
+        if zoom > 0.8 && (packets.len() <= 128 || sel || hovered_packet == Some(*id)) {
             painter.text(
                 *p + vec2(0.0, -r - 2.0),
                 Align2::CENTER_BOTTOM,
@@ -344,8 +399,8 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
 
     // tooltip
     if let Some(pk) = hovered_packet {
-        if let Some((_, _, _, summary)) = packets.iter().find(|x| x.0 == pk) {
-            let txt = summary.clone();
+        if let Some(t) = net.trace_get(pk) {
+            let txt = t.frame.summary();
             resp.clone().on_hover_ui_at_pointer(|ui| {
                 ui.label(egui::RichText::new(txt).monospace());
                 ui.label(egui::RichText::new("クリックで詳細").small().weak());
@@ -506,5 +561,42 @@ fn draw_device(p: &egui::Painter, c: Pos2, r: f32, t: DeviceType, selected: bool
                 p.circle_filled(pos2(rect.right() - 0.25 * r, y), 0.08 * r, Color32::from_rgb(120, 240, 140));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Shared;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_fast_drag_keeps_the_device_grabbed_at_the_press_position() {
+        let mut net = netsim_core::Network::new();
+        let id = net.add_device(DeviceType::Router, [100.0, 100.0]);
+        let shared = Arc::new(Mutex::new(Shared { net, running: false, speed: 1.0, skip_idle: true, bridge_on: false }));
+        let ctx = egui::Context::default();
+        let mut app = YyApp::with_context(&ctx, shared.clone());
+        let input = |events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0))),
+            events,
+            ..Default::default()
+        };
+        let panel = |app: &mut YyApp, events| {
+            let mut output = ctx.run_ui(input(events), |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| show(app, ui));
+            });
+            output.textures_delta.clear();
+        };
+        panel(&mut app, Vec::new());
+        let start = pos2(105.0, 102.0);
+        let end = pos2(190.0, 182.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        panel(&mut app, vec![egui::Event::PointerMoved(start), button(start, true), egui::Event::PointerMoved(end), button(end, false)]);
+        assert_eq!(lock(&shared).net.devices[&id].pos, [185.0, 180.0]);
+        assert_eq!(app.selected, Selection::Device(id));
+        assert_eq!(app.pan, egui::Vec2::ZERO);
     }
 }

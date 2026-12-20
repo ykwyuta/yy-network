@@ -1,26 +1,30 @@
-//! Bridge between real OS TCP sockets and the simulated "Internet" device.
-//!
-//! For every [`BridgeMapping`] a listener thread accepts real TCP connections
-//! (e.g. `127.0.0.1:8080`). Each accepted connection becomes a simulated TCP
-//! connection that the Internet device opens towards `target_ip:target_port`
-//! (typically the public address of a simulated NAT router, which then port
-//! forwards into the private network). Bytes are relayed in both directions,
-//! so every byte from the outside world travels through the emulated network
-//! as real TCP segments and can be observed hop by hop.
+//! TCP and UDP relay between OS sockets and a simulated Internet device.
+
+mod udp;
+
+use udp::UdpRuntime;
+pub use udp::{UdpFlow, UdpTarget};
 
 use crate::device::DeviceId;
+use crate::nat::NatProto;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const MAX_CONNECTIONS: usize = 256;
+const SOCKET_BATCH: usize = 32;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BridgeMapping {
+    #[serde(default)]
+    pub protocol: NatProto,
     /// Listen on all interfaces (0.0.0.0) instead of loopback only.
     pub bind_all: bool,
     pub listen_port: u16,
@@ -29,39 +33,143 @@ pub struct BridgeMapping {
     pub enabled: bool,
 }
 
-/// Events from the real world into the simulator.
+/// Events from OS sockets into the simulator.
 #[derive(Debug)]
 pub enum BridgeIn {
-    Accepted { conn_id: u64, device: DeviceId, mapping: usize, peer: SocketAddr, stream: TcpStream },
-    Data { conn_id: u64, data: Vec<u8> },
-    Closed { conn_id: u64 },
-    ListenError { device: DeviceId, mapping: usize, error: String },
+    Accepted {
+        conn_id: u64,
+        device: DeviceId,
+        mapping: usize,
+        config: BridgeMapping,
+        peer: SocketAddr,
+        stream: TcpStream,
+    },
+    Connected {
+        conn_id: u64,
+        device: DeviceId,
+        result: io::Result<TcpStream>,
+    },
+    Data {
+        conn_id: u64,
+        data: Vec<u8>,
+    },
+    Closed {
+        conn_id: u64,
+    },
+    TcpWritten {
+        conn_id: u64,
+        bytes: usize,
+    },
+    TcpError {
+        conn_id: u64,
+        error: String,
+    },
+    ListenError {
+        device: DeviceId,
+        mapping: usize,
+        error: String,
+    },
+    UdpIncoming {
+        device: DeviceId,
+        mapping: usize,
+        config: BridgeMapping,
+        listener: u64,
+        peer: SocketAddr,
+        data: Vec<u8>,
+    },
+    UdpReturning {
+        flow: UdpFlow,
+        data: Vec<u8>,
+    },
+    UdpReadError {
+        flow: UdpFlow,
+        error: String,
+    },
+    UdpSent {
+        target: UdpTarget,
+        result: Result<usize, String>,
+    },
 }
 
-/// Events from the simulator to the real world.
+/// Events from the simulator to real sockets.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeOut {
-    Data { conn_id: u64, data: Vec<u8> },
-    Close { conn_id: u64 },
+    Connect {
+        conn_id: u64,
+        device: DeviceId,
+        client: SocketAddrV4,
+        target: SocketAddrV4,
+    },
+    Data {
+        conn_id: u64,
+        data: Vec<u8>,
+    },
+    Close {
+        conn_id: u64,
+    },
+    ShutdownWrite {
+        conn_id: u64,
+    },
+    Udp {
+        target: UdpTarget,
+        data: Vec<u8>,
+    },
+}
+
+enum ListenSocket {
+    Tcp(TcpListener),
+    Udp(UdpSocket),
+}
+
+impl ListenSocket {
+    fn bind(addr: SocketAddrV4, protocol: NatProto) -> io::Result<Self> {
+        match protocol {
+            NatProto::Tcp => {
+                let socket = TcpListener::bind(addr)?;
+                socket.set_nonblocking(true)?;
+                Ok(Self::Tcp(socket))
+            }
+            NatProto::Udp => {
+                let socket = UdpSocket::bind(addr)?;
+                socket.set_nonblocking(true)?;
+                Ok(Self::Udp(socket))
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Tcp(s) => s.local_addr(),
+            Self::Udp(s) => s.local_addr(),
+        }
+    }
 }
 
 struct Listener {
-    stop: Arc<AtomicBool>,
+    id: u64,
     config: BridgeMapping,
+    socket: ListenSocket,
 }
 
 enum WriterMsg {
     Data(Vec<u8>),
+    ShutdownWrite,
     Close,
 }
 
-/// Runtime state of the bridge (threads, sockets). Not serialised.
+/// Runtime transport state. No real sockets are kept in saved topologies.
 pub struct BridgeRuntime {
     listeners: HashMap<(DeviceId, usize), Listener>,
     tx: Sender<BridgeIn>,
     rx: Receiver<BridgeIn>,
+    events: VecDeque<BridgeIn>,
+    listener_cursor: usize,
+    prefer_socket: bool,
     writers: HashMap<u64, Sender<WriterMsg>>,
+    connecting: HashMap<u64, DeviceId>,
     next_conn: Arc<AtomicU64>,
+    udp: UdpRuntime,
+    pub(crate) enabled: bool,
     /// Human readable status per listener.
     pub status: HashMap<(DeviceId, usize), String>,
     pub active_connections: usize,
@@ -70,12 +178,18 @@ pub struct BridgeRuntime {
 impl Default for BridgeRuntime {
     fn default() -> Self {
         let (tx, rx) = channel();
-        BridgeRuntime {
+        Self {
             listeners: HashMap::new(),
             tx,
             rx,
+            events: VecDeque::new(),
+            listener_cursor: 0,
+            prefer_socket: true,
             writers: HashMap::new(),
+            connecting: HashMap::new(),
             next_conn: Arc::new(AtomicU64::new(1)),
+            udp: UdpRuntime::default(),
+            enabled: false,
             status: HashMap::new(),
             active_connections: 0,
         }
@@ -83,98 +197,265 @@ impl Default for BridgeRuntime {
 }
 
 impl BridgeRuntime {
-    /// Start/stop listener threads so that they match `wanted`.
+    pub(crate) fn ids(&self) -> Arc<AtomicU64> {
+        self.next_conn.clone()
+    }
+
+    /// Start/stop real listeners to match the topology.
     pub fn sync(&mut self, wanted: &[(DeviceId, usize, BridgeMapping)]) {
-        // stop listeners that are no longer wanted or changed
-        let keys: Vec<_> = self.listeners.keys().copied().collect();
-        for k in keys {
-            let keep = wanted
-                .iter()
-                .any(|(d, i, m)| (*d, *i) == k && m.enabled && self.listeners[&k].config == *m);
-            if !keep {
-                if let Some(l) = self.listeners.remove(&k) {
-                    l.stop.store(true, Ordering::SeqCst);
-                }
-                self.status.remove(&k);
-            }
-        }
-        for (dev, idx, m) in wanted {
-            if !m.enabled || self.listeners.contains_key(&(*dev, *idx)) {
+        self.listeners.retain(|key, listener| {
+            wanted.iter().any(|(device, index, config)| {
+                (*device, *index) == *key && config.enabled && *config == listener.config
+            })
+        });
+        self.status
+            .retain(|key, _| self.listeners.contains_key(key));
+        for (device, index, config) in wanted {
+            let key = (*device, *index);
+            if !config.enabled || self.listeners.contains_key(&key) {
                 continue;
             }
-            let ip = if m.bind_all { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
-            let addr = SocketAddr::from((ip, m.listen_port));
-            match TcpListener::bind(addr) {
-                Ok(listener) => {
-                    let _ = listener.set_nonblocking(true);
-                    let stop = Arc::new(AtomicBool::new(false));
-                    self.status.insert((*dev, *idx), format!("待受中 {addr}"));
-                    let tx = self.tx.clone();
-                    let next = self.next_conn.clone();
-                    let st = stop.clone();
-                    let (dev, idx) = (*dev, *idx);
-                    thread::spawn(move || accept_loop(listener, st, tx, next, dev, idx));
-                    self.listeners.insert((dev, idx), Listener { stop, config: m.clone() });
+            let ip = if config.bind_all {
+                Ipv4Addr::UNSPECIFIED
+            } else {
+                Ipv4Addr::LOCALHOST
+            };
+            let addr = SocketAddrV4::new(ip, config.listen_port);
+            let protocol = config.protocol.name().to_uppercase();
+            match ListenSocket::bind(addr, config.protocol) {
+                Ok(socket) => {
+                    let bound = socket.local_addr().unwrap_or(addr.into());
+                    self.status
+                        .insert(key, format!("{protocol} 待受中 {bound}"));
+                    let id = self.next_conn.fetch_add(1, Ordering::Relaxed);
+                    self.listeners.insert(
+                        key,
+                        Listener {
+                            id,
+                            config: config.clone(),
+                            socket,
+                        },
+                    );
                 }
                 Err(e) => {
-                    self.status.insert((*dev, *idx), format!("待受失敗 {addr}: {e}"));
+                    self.status
+                        .insert(key, format!("{protocol} 待受失敗 {addr}: {e}"));
                 }
             }
         }
     }
 
-    pub fn stop_all(&mut self) {
-        self.sync(&[]);
-        for (_, w) in self.writers.drain() {
-            let _ = w.send(WriterMsg::Close);
+    pub(crate) fn close_connections(&mut self) {
+        for (_, writer) in self.writers.drain() {
+            let _ = writer.send(WriterMsg::Close);
         }
+        self.connecting.clear();
+        self.events.clear();
+        self.udp.clear();
         self.active_connections = 0;
+    }
+
+    pub fn stop_all(&mut self) {
+        self.enabled = false;
+        self.sync(&[]);
+        self.close_connections();
     }
 
     pub fn is_listening(&self, dev: DeviceId, idx: usize) -> bool {
         self.listeners.contains_key(&(dev, idx))
     }
 
-    /// Collect pending events from the real world.
-    pub fn poll(&mut self) -> Vec<BridgeIn> {
-        let mut v = Vec::new();
-        while let Ok(e) = self.rx.try_recv() {
-            v.push(e);
+    pub fn listener_address(&self, dev: DeviceId, idx: usize) -> Option<SocketAddr> {
+        self.listeners.get(&(dev, idx))?.socket.local_addr().ok()
+    }
+
+    pub(crate) fn is_current_listener(&self, device: DeviceId, index: usize, id: u64) -> bool {
+        self.listeners
+            .get(&(device, index))
+            .is_some_and(|l| l.id == id)
+    }
+
+    /// Poll nonblocking listener and UDP sockets once per simulation slice.
+    pub(crate) fn poll_sockets(&mut self, deadline: Option<Instant>) {
+        if !self.enabled || self.events.len() >= SOCKET_BATCH {
+            return;
         }
-        v
+        let keys: Vec<_> = self.listeners.keys().copied().collect();
+        for _ in 0..keys.len() {
+            if self.events.len() >= SOCKET_BATCH / 2
+                || deadline.is_some_and(|end| Instant::now() >= end)
+            {
+                break;
+            }
+            let (device, mapping) = keys[self.listener_cursor % keys.len()];
+            self.listener_cursor = (self.listener_cursor + 1) % keys.len();
+            let listener = &self.listeners[&(device, mapping)];
+            match &listener.socket {
+                ListenSocket::Tcp(socket) if self.writers.len() < MAX_CONNECTIONS => {
+                    match socket.accept() {
+                        Ok((stream, peer)) => {
+                            let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed);
+                            self.events.push_back(BridgeIn::Accepted {
+                                conn_id,
+                                device,
+                                mapping,
+                                config: listener.config.clone(),
+                                peer,
+                                stream,
+                            });
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => self.events.push_back(BridgeIn::ListenError {
+                            device,
+                            mapping,
+                            error: e.to_string(),
+                        }),
+                    }
+                }
+                ListenSocket::Udp(socket) => {
+                    if let Some((peer, data)) = self.udp.receive_incoming(socket) {
+                        self.events.push_back(BridgeIn::UdpIncoming {
+                            device,
+                            mapping,
+                            config: listener.config.clone(),
+                            listener: listener.id,
+                            peer,
+                            data,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.udp.poll(&mut self.events, SOCKET_BATCH, deadline);
     }
 
-    /// Register the writer of a freshly accepted connection. Called by the
-    /// accept thread through `BridgeIn::Accepted` handling.
-    fn writer_for(&self, conn_id: u64) -> Option<&Sender<WriterMsg>> {
-        self.writers.get(&conn_id)
+    pub(crate) fn try_event(&mut self) -> Option<BridgeIn> {
+        self.prefer_socket = !self.prefer_socket;
+        if self.prefer_socket {
+            self.events.pop_front().or_else(|| self.rx.try_recv().ok())
+        } else {
+            self.rx.try_recv().ok().or_else(|| self.events.pop_front())
+        }
     }
 
-    /// Deliver simulator output to real sockets.
+    pub fn poll(&mut self) -> Vec<BridgeIn> {
+        self.poll_sockets(None);
+        std::iter::from_fn(|| self.try_event()).collect()
+    }
+
+    pub(crate) fn complete_connect(&mut self, id: u64, device: DeviceId) -> bool {
+        self.connecting.remove(&id) == Some(device)
+    }
+
     pub fn deliver(&mut self, out: Vec<BridgeOut>) {
-        for o in out {
-            match o {
+        for event in out {
+            match event {
+                BridgeOut::Connect {
+                    conn_id,
+                    device,
+                    target,
+                    ..
+                } => self.connect(conn_id, device, target),
                 BridgeOut::Data { conn_id, data } => {
-                    if let Some(w) = self.writer_for(conn_id) {
-                        let _ = w.send(WriterMsg::Data(data));
+                    if let Some(writer) = self.writers.get(&conn_id) {
+                        let _ = writer.send(WriterMsg::Data(data));
+                    }
+                }
+                BridgeOut::ShutdownWrite { conn_id } => {
+                    if let Some(writer) = self.writers.get(&conn_id) {
+                        let _ = writer.send(WriterMsg::ShutdownWrite);
                     }
                 }
                 BridgeOut::Close { conn_id } => {
-                    if let Some(w) = self.writers.remove(&conn_id) {
-                        let _ = w.send(WriterMsg::Close);
+                    self.connecting.remove(&conn_id);
+                    if let Some(writer) = self.writers.remove(&conn_id) {
+                        let _ = writer.send(WriterMsg::Close);
                     }
                     self.active_connections = self.writers.len();
                 }
+                BridgeOut::Udp { target, data } if self.enabled => {
+                    let result = self
+                        .send_udp(target, &data)
+                        .map(|()| data.len())
+                        .map_err(|e| e.to_string());
+                    self.events.push_back(BridgeIn::UdpSent { target, result });
+                }
+                BridgeOut::Udp { .. } => {}
             }
         }
     }
 
-    /// Attach the writer half of an accepted connection.
-    pub fn add_writer(&mut self, conn_id: u64, stream: TcpStream) {
-        let (wtx, wrx) = channel::<WriterMsg>();
-        thread::spawn(move || writer_loop(stream, wrx));
-        self.writers.insert(conn_id, wtx);
+    fn connect(&mut self, conn_id: u64, device: DeviceId, target: SocketAddrV4) {
+        if !self.enabled {
+            return;
+        }
+        self.connecting.insert(conn_id, device);
+        if self.writers.len() + self.connecting.len() > MAX_CONNECTIONS {
+            let result = Err(io::Error::other("外向きTCP接続数の上限に達しました"));
+            self.events.push_back(BridgeIn::Connected {
+                conn_id,
+                device,
+                result,
+            });
+            return;
+        }
+        let tx = self.tx.clone();
+        let started = thread::Builder::new().spawn(move || {
+            let result = TcpStream::connect_timeout(&target.into(), CONNECT_TIMEOUT);
+            let _ = tx.send(BridgeIn::Connected {
+                conn_id,
+                device,
+                result,
+            });
+        });
+        if let Err(e) = started {
+            self.events.push_back(BridgeIn::Connected {
+                conn_id,
+                device,
+                result: Err(e),
+            });
+        }
+    }
+
+    pub(crate) fn attach(&mut self, conn_id: u64, stream: TcpStream) -> io::Result<()> {
+        if self.writers.len() >= MAX_CONNECTIONS {
+            return Err(io::Error::other("TCP中継接続数の上限に達しました"));
+        }
+        stream.set_nonblocking(false)?;
+        stream.set_nodelay(true)?;
+        // Unreachable peers must not leave a real writer blocked indefinitely.
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let reader = stream.try_clone()?;
+        let (tx, rx) = channel();
+        let events = self.tx.clone();
+        thread::spawn(move || writer_loop(stream, rx, conn_id, events));
+        let events = self.tx.clone();
+        thread::spawn(move || reader_loop(reader, conn_id, events));
+        self.writers.insert(conn_id, tx);
         self.active_connections = self.writers.len();
+        Ok(())
+    }
+
+    fn send_udp(&mut self, target: UdpTarget, data: &[u8]) -> io::Result<()> {
+        match target {
+            UdpTarget::Outside(flow) => self.udp.send_outside(flow, data),
+            UdpTarget::Peer { listener, peer, .. } => {
+                let Some(ListenSocket::Udp(socket)) = self
+                    .listeners
+                    .values()
+                    .find(|item| item.id == listener)
+                    .map(|item| &item.socket)
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "UDP待受が停止しました",
+                    ));
+                };
+                socket.send_to(data, peer)?;
+                Ok(())
+            }
+        }
     }
 }
 
@@ -184,48 +465,31 @@ impl Drop for BridgeRuntime {
     }
 }
 
-fn accept_loop(
-    listener: TcpListener,
-    stop: Arc<AtomicBool>,
-    tx: Sender<BridgeIn>,
-    next: Arc<AtomicU64>,
-    dev: DeviceId,
-    idx: usize,
-) {
-    while !stop.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((stream, peer)) => {
-                let conn_id = next.fetch_add(1, Ordering::SeqCst);
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_nodelay(true);
-                let Ok(reader) = stream.try_clone() else { continue };
-                if tx.send(BridgeIn::Accepted { conn_id, device: dev, mapping: idx, peer, stream }).is_err() {
-                    return;
-                }
-                let tx2 = tx.clone();
-                thread::spawn(move || reader_loop(reader, conn_id, tx2));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(30));
-            }
-            Err(e) => {
-                let _ = tx.send(BridgeIn::ListenError { device: dev, mapping: idx, error: e.to_string() });
-                thread::sleep(Duration::from_millis(200));
-            }
-        }
-    }
-}
-
-fn reader_loop(mut s: TcpStream, conn_id: u64, tx: Sender<BridgeIn>) {
-    let mut buf = [0u8; 4096];
+fn reader_loop(mut stream: TcpStream, conn_id: u64, events: Sender<BridgeIn>) {
+    let mut buf = [0; 4096];
     loop {
-        match s.read(&mut buf) {
-            Ok(0) | Err(_) => {
-                let _ = tx.send(BridgeIn::Closed { conn_id });
+        match stream.read(&mut buf) {
+            Ok(0) => {
+                let _ = events.send(BridgeIn::Closed { conn_id });
+                return;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                let _ = events.send(BridgeIn::TcpError {
+                    conn_id,
+                    error: err.to_string(),
+                });
+                let _ = events.send(BridgeIn::Closed { conn_id });
                 return;
             }
             Ok(n) => {
-                if tx.send(BridgeIn::Data { conn_id, data: buf[..n].to_vec() }).is_err() {
+                if events
+                    .send(BridgeIn::Data {
+                        conn_id,
+                        data: buf[..n].to_vec(),
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -233,18 +497,33 @@ fn reader_loop(mut s: TcpStream, conn_id: u64, tx: Sender<BridgeIn>) {
     }
 }
 
-fn writer_loop(mut s: TcpStream, rx: Receiver<WriterMsg>) {
-    while let Ok(m) = rx.recv() {
-        match m {
-            WriterMsg::Data(d) => {
-                if s.write_all(&d).is_err() {
+fn writer_loop(
+    mut stream: TcpStream,
+    messages: Receiver<WriterMsg>,
+    conn_id: u64,
+    events: Sender<BridgeIn>,
+) {
+    while let Ok(message) = messages.recv() {
+        match message {
+            WriterMsg::Data(data) => {
+                if let Err(error) = stream.write_all(&data) {
+                    let _ = events.send(BridgeIn::TcpError {
+                        conn_id,
+                        error: error.to_string(),
+                    });
                     break;
                 }
+                let _ = events.send(BridgeIn::TcpWritten {
+                    conn_id,
+                    bytes: data.len(),
+                });
+            }
+            WriterMsg::ShutdownWrite => {
+                let _ = stream.shutdown(Shutdown::Write);
             }
             WriterMsg::Close => break,
         }
     }
-    let _ = s.flush();
-    let _ = s.shutdown(Shutdown::Both);
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Both);
 }
-

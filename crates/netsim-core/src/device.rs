@@ -105,7 +105,7 @@ pub struct Port {
     pub link: Option<LinkId>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Device {
     pub id: DeviceId,
     pub name: String,
@@ -119,6 +119,7 @@ pub struct Device {
 /// Collects everything a device produces while handling one event.
 #[derive(Default)]
 pub struct Ctx {
+    pub(crate) tls: std::sync::Arc<crate::tls::LabTls>,
     pub now: SimTime,
     /// Name of the device being processed (used for prompts / banners).
     pub dev_name: String,
@@ -128,8 +129,13 @@ pub struct Ctx {
     pub out: Vec<(usize, EthernetFrame)>,
     /// Frames from the IP stack: (L3 interface index, frame).
     pub iface_out: Vec<(usize, EthernetFrame)>,
+    pub(crate) trace_cause: Option<u64>,
+    pub(crate) iface_causes: Vec<(usize, Option<u64>)>,
+    pub(crate) output_causes: Vec<(std::ops::Range<usize>, Option<u64>)>,
     pub logs: Vec<(Layer, String)>,
     pub bridge_out: Vec<BridgeOut>,
+    pub(crate) bridge_device: Option<DeviceId>,
+    pub(crate) internet: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl Ctx {
@@ -178,10 +184,11 @@ impl Device {
                 DeviceType::Server => {
                     node.ifaces.push(L3Iface::physical(&ports[0].name, 0, ports[0].mac));
                     node.services =
-                        Services { echo: true, http: true, telnet: true, ..Default::default() };
+                        Services { echo: true, http: true, https: true, telnet: true, ..Default::default() };
                 }
                 DeviceType::Internet => {
                     node.forwarding = true;
+                    node.bridge_egress = true;
                     for (i, p) in ports.iter().enumerate() {
                         node.ifaces.push(L3Iface::physical(&p.name, i, p.mac));
                     }
@@ -301,11 +308,18 @@ impl Device {
             return;
         }
         let outs = std::mem::take(&mut ctx.iface_out);
+        let mut overrides = std::mem::take(&mut ctx.iface_causes).into_iter().peekable();
         let names = self.port_names();
         let up = self.port_up(ctx);
         let macs = self.port_macs();
-        for (iface, mut f) in outs {
+        for (index, (iface, mut f)) in outs.into_iter().enumerate() {
+            let cause = if overrides.peek().is_some_and(|(i, _)| *i == index) {
+                overrides.next().and_then(|(_, cause)| cause)
+            } else {
+                ctx.trace_cause
+            };
             let Some(ifc) = self.ip.as_ref().and_then(|ip| ip.ifaces.get(iface)) else { continue };
+            let start = ctx.out.len();
             match (ifc.port, ifc.vlan) {
                 (Some(p), vlan) => {
                     f.vlan = vlan;
@@ -317,6 +331,10 @@ impl Device {
                     }
                 }
                 _ => {}
+            }
+            let end = ctx.out.len();
+            if start < end && cause != ctx.trace_cause {
+                ctx.output_causes.push((start..end, cause));
             }
         }
     }

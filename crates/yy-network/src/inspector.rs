@@ -3,12 +3,14 @@ use crate::lock;
 use eframe::egui::{self, Color32, RichText};
 use netsim_core::acl::{Acl, AclAction, AclProto, AclRule};
 use netsim_core::addr::Ipv4Cidr;
+use netsim_core::ipv6::{Ipv6Cidr, StaticRoute6};
+use std::net::Ipv6Addr;
 use netsim_core::bridge::BridgeMapping;
 use netsim_core::device::{DeviceId, DeviceType};
 use netsim_core::ipnode::{DhcpPool, IpNode, L3Iface, StaticRoute};
 use netsim_core::nat::{NatProto, NatSide, PortForward};
 use netsim_core::network::{LinkId, Network};
-use netsim_core::resolver::{DnsRecord, RecordType};
+use netsim_core::resolver::{DnsRecord, DnsTrustAnchor, RecordType};
 use netsim_core::stp::StpMode;
 use netsim_core::switch::PortMode;
 use netsim_core::{fmt_time, MS};
@@ -20,7 +22,8 @@ enum Pending {
     Dhcp(DeviceId, usize),
     Ping(DeviceId, String, u16),
     Trace(DeviceId, String),
-    Http(DeviceId, String, u16),
+    Http(DeviceId, String, u16, bool),
+    CopyCa,
     Lookup(DeviceId, String, &'static str),
     ClearArp(DeviceId),
     ClearMac(DeviceId),
@@ -89,13 +92,14 @@ fn overview(_app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network) {
     }
     ui.add_space(6.0);
     ui.label(RichText::new("外部(実PC)からの接続").strong());
-    ui.label("「インターネット(外部)」機器の設定で、実PCの待受ポートと仮想ネットワーク内の宛先を対応付けます。上部の「外部接続」をONにすると、ブラウザや telnet からの通信が仮想インターネット → NATルータ → サーバ と仮想ネットワーク内をTCPセグメントとして流れます。");
+    ui.label("「インターネット(外部)」機器で、TCP / UDP の実PC待受ポートと仮想宛先を対応付けます。上部の「外部接続」を ON にすると公開が始まります。外向きを許可すると、仮想側に経路がない IPv4 の TCP / UDP 宛先へも接続できます。");
     let maps = net.bridge_mappings();
     for (_, _, m) in maps.iter().filter(|(_, _, m)| m.enabled) {
         let host = if m.bind_all { "<このPCのIP>" } else { "localhost" };
-        let ex = match m.target_port {
-            8080 | 80 => format!("ブラウザで http://{host}:{}/", m.listen_port),
-            23 | 2323 => format!("telnet {host} {}", m.listen_port),
+        let ex = match (m.protocol, m.target_port) {
+            (NatProto::Udp, _) => format!("UDP {host}:{}", m.listen_port),
+            (_, 8080 | 80) => format!("ブラウザで http://{host}:{}/", m.listen_port),
+            (_, 23 | 2323) => format!("telnet {host} {}", m.listen_port),
             _ => format!("{host}:{}", m.listen_port),
         };
         ui.label(RichText::new(format!("• {ex}  →  {}:{}", m.target_ip, m.target_port)).monospace());
@@ -126,6 +130,31 @@ fn link(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: LinkId) {
         ui.label("帯域");
         ui.add(egui::DragValue::new(&mut link.bandwidth_mbps).range(0.01..=100000.0).speed(1.0).suffix(" Mbps"));
     });
+    ui.horizontal(|ui| {
+        ui.label("パケット損失");
+        ui.add(egui::DragValue::new(&mut link.loss_percent).range(0.0..=100.0).speed(0.1).suffix(" %"));
+        ui.label("送信キュー");
+        ui.add(egui::DragValue::new(&mut link.queue_frames).range(0..=100_000).suffix(" フレーム"))
+            .on_hover_text("0 は上限なし。満杯になると新しいフレームを破棄します");
+    });
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button("正常").clicked() {
+            link.up = true;
+            link.loss_percent = 0.0;
+            link.delay_us = MS;
+        }
+        if ui.small_button("遅延 100 ms").clicked() {
+            link.up = true;
+            link.delay_us = 100 * MS;
+        }
+        if ui.small_button("損失 5%").clicked() {
+            link.up = true;
+            link.loss_percent = 5.0;
+        }
+        if ui.small_button("切断").clicked() {
+            link.up = false;
+        }
+    });
     ui.checkbox(&mut link.up, "リンクアップ (外すとケーブル断をシミュレート)");
     ui.label(RichText::new("ファイル → pcap書き出し で、このケーブル上のフレームだけを書き出せます").small().weak());
     if ui.button("🗑 ケーブルを削除").clicked() {
@@ -147,6 +176,9 @@ fn device(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId) {
         ui.selectable_value(&mut app.inspector_tab, InspectorTab::Config, "設定");
         ui.selectable_value(&mut app.inspector_tab, InspectorTab::State, "状態(テーブル)");
         ui.selectable_value(&mut app.inspector_tab, InspectorTab::Actions, "操作 / ログ");
+        if net.devices[&id].ip.is_some() && ui.button("ターミナル").clicked() {
+            app.terminal.open(id);
+        }
     });
     ui.separator();
     match app.inspector_tab {
@@ -159,7 +191,20 @@ fn device(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId) {
             Pending::Dhcp(d, i) => net.dhcp_renew(d, i),
             Pending::Ping(d, t, c) => net.ping(d, t, c),
             Pending::Trace(d, t) => net.traceroute(d, t),
-            Pending::Http(d, t, port) => net.http_get(d, t, port),
+            Pending::Http(d, t, port, false) => net.http_get(d, t, port),
+            Pending::Http(d, t, port, true) => {
+                let host = if t.parse::<Ipv6Addr>().is_ok() { format!("[{t}]") } else { t };
+                if let Err(e) = net.web_get(d, &format!("https://{host}:{port}/")) {
+                    app.status = e;
+                }
+            }
+            Pending::CopyCa => match net.https_ca_pem() {
+                Ok(pem) => {
+                    ui.ctx().copy_text(pem);
+                    app.status = "このトポロジの CA 証明書をコピーしました".into();
+                }
+                Err(e) => app.status = format!("CA 証明書: {e}"),
+            },
             Pending::Lookup(d, t, q) => net.nslookup_type(d, t, q),
             Pending::ClearArp(d) => {
                 if let Some(ip) = net.ip_mut(d) {
@@ -172,6 +217,7 @@ fn device(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId) {
                 }
             }
             Pending::Remove(d) => {
+                app.terminal.remove(d);
                 net.remove_device(d);
                 app.selected = Selection::None;
             }
@@ -198,7 +244,9 @@ fn config(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, p
     let edits = &mut app.edits;
     ui.horizontal(|ui| {
         ui.label("ホスト名");
-        ui.text_edit_singleline(&mut d.name);
+        if ui.text_edit_singleline(&mut d.name).changed() {
+            net.rt.revision += 1;
+        }
     });
 
     egui::CollapsingHeader::new(RichText::new("ポート (L1/L2)").strong()).default_open(true).show(ui, |ui| {
@@ -393,6 +441,11 @@ fn ip_config(
                         }
                     }
                 });
+                ui.horizontal(|ui| {
+                    ui.label("IPv6/プレフィックス");
+                    let cur = ifc.addr6.map(|a| a.to_string()).unwrap_or_default();
+                    edits.field::<Ipv6Cidr>(ui, &format!("addr6{id}-{i}"), cur, 150.0, "例 2001:db8::1/64", |v| ifc.addr6 = v);
+                });
                 if is_router {
                     ui.horizontal(|ui| {
                         ui.label("NAT");
@@ -505,6 +558,31 @@ fn ip_config(
         }
     });
 
+    ui.collapsing("IPv6 スタティックルート", |ui| {
+        let mut remove = None;
+        egui::Grid::new(("routes6", id)).show(ui, |ui| {
+            for (i, route) in ip.routes6.iter_mut().enumerate() {
+                edits.field::<Ipv6Cidr>(ui, &format!("rd6{id}-{i}"), route.dest.to_string(), 125.0, "宛先", |v| {
+                    if let Some(v) = v { route.dest = v.network(); }
+                });
+                edits.field::<Ipv6Addr>(ui, &format!("rn6{id}-{i}"), route.next_hop.to_string(), 125.0, "ネクストホップ", |v| {
+                    if let Some(v) = v { route.next_hop = v; }
+                });
+                if ui.small_button("✖").clicked() {
+                    remove = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(i) = remove {
+            ip.routes6.remove(i);
+            edits.clear();
+        }
+        if ui.button("＋ IPv6 ルート追加").clicked() {
+            ip.routes6.push(StaticRoute6 { dest: "::/0".parse().unwrap(), next_hop: Ipv6Addr::UNSPECIFIED });
+        }
+    });
+
     if is_router && dtype != DeviceType::Internet {
         ospf_config(app, ui, ip, id);
     }
@@ -512,10 +590,23 @@ fn ip_config(
 
     egui::CollapsingHeader::new(RichText::new("サービス (L4/L7)").strong()).default_open(false).show(ui, |ui| {
         ui.checkbox(&mut ip.services.http, "HTTPサーバ (TCP 80)");
+        ui.checkbox(&mut ip.services.https, "HTTPSサーバ (TCP 443)");
+        if ip.services.https {
+            ui.horizontal(|ui| {
+                ui.label("証明書の追加 DNS 名");
+                let names = ip.services.https_names.join(" ");
+                app.edits.field::<String>(ui, &format!("httpsnames{id}"), names, 170.0, "例 https.web.test", |value| {
+                    ip.services.https_names = value.map(|s| s.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
+                });
+            });
+            if ui.small_button("CA 証明書をコピー").clicked() {
+                pending.push(Pending::CopyCa);
+            }
+        }
         ui.checkbox(&mut ip.services.telnet, "Telnetコンソール (TCP 23)");
         ui.checkbox(&mut ip.services.echo, "Echoサーバ (TCP/UDP 7)");
         ui.checkbox(&mut ip.services.dns, "DNSサーバ (UDP 53)");
-        ui.label("HTTPで表示するメッセージ");
+        ui.label("HTTP / HTTPS で表示するメッセージ");
         ui.text_edit_multiline(&mut ip.services.http_message);
     });
 
@@ -686,12 +777,15 @@ fn ip_config(
     }
 
     if dtype == DeviceType::Internet {
+        ui.checkbox(&mut ip.bridge_egress, "仮想ネットワークから外向き TCP / UDP を許可")
+            .on_hover_text("上部の「外部接続」が ON のとき、仮想側に経路がない IPv4 宛先を実ソケットへ中継します");
         let edits = &mut app.edits;
         egui::CollapsingHeader::new(RichText::new("外部公開 (実PC ⇄ 仮想ネットワーク)").strong()).default_open(true).show(ui, |ui| {
-            ui.label(RichText::new("実PCの待受ポートに来たTCP接続を、この機器から仮想ネットワーク内の宛先へのTCP接続として中継します。宛先は通常、NATルータの outside アドレス + ポートフォワードのポートです。").small().weak());
+            ui.label(RichText::new("実PCへの着信を仮想網内へ中継します。NAT を経由するときは、同じプロトコルのポートフォワードを設定してください。").small().weak());
             let mut del = None;
-            egui::Grid::new(("bridge", id)).num_columns(6).show(ui, |ui| {
+            egui::Grid::new(("bridge", id)).num_columns(7).show(ui, |ui| {
                 ui.label("有効");
+                ui.label("方式");
                 ui.label("実PCポート");
                 ui.label("全IF");
                 ui.label("仮想宛先IP");
@@ -699,6 +793,11 @@ fn ip_config(
                 ui.end_row();
                 for (i, m) in ip.bridge.iter_mut().enumerate() {
                     ui.checkbox(&mut m.enabled, "");
+                    egui::ComboBox::from_id_salt(("bridge-protocol", id, i))
+                        .selected_text(m.protocol.name().to_uppercase()).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut m.protocol, NatProto::Tcp, "TCP");
+                            ui.selectable_value(&mut m.protocol, NatProto::Udp, "UDP");
+                        });
                     ui.add(egui::DragValue::new(&mut m.listen_port).range(1..=65535));
                     ui.checkbox(&mut m.bind_all, "").on_hover_text("ONにすると 0.0.0.0 で待ち受け、LAN内の他のPCからも接続できます");
                     edits.field::<Ipv4Addr>(ui, &format!("bt{id}-{i}"), m.target_ip.to_string(), 110.0, "", |v| {
@@ -718,7 +817,7 @@ fn ip_config(
                 edits.clear();
             }
             if ui.button("＋ 公開ポート追加").clicked() {
-                ip.bridge.push(BridgeMapping { bind_all: false, listen_port: 8081, target_ip: Ipv4Addr::new(203, 0, 113, 1), target_port: 80, enabled: true });
+                ip.bridge.push(BridgeMapping { protocol: NatProto::Tcp, bind_all: false, listen_port: 8081, target_ip: Ipv4Addr::new(203, 0, 113, 1), target_port: 80, enabled: true });
             }
         });
     }
@@ -771,6 +870,26 @@ fn ospf_config(app: &mut YyApp, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId
     });
 }
 
+struct AnchorList(Vec<DnsTrustAnchor>);
+
+impl std::str::FromStr for AnchorList {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.split_whitespace().map(str::parse).collect::<Result<_, _>>().map(Self)
+    }
+}
+
+struct Ipv4List(Vec<Ipv4Addr>);
+
+impl std::str::FromStr for Ipv4List {
+    type Err = std::net::AddrParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.split_whitespace().map(str::parse).collect::<Result<_, _>>().map(Self)
+    }
+}
+
 fn dns_config(app: &mut YyApp, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId) {
     let edits = &mut app.edits;
     egui::CollapsingHeader::new(RichText::new("DNS").strong()).default_open(ip.services.dns).show(ui, |ui| {
@@ -779,7 +898,14 @@ fn dns_config(app: &mut YyApp, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId)
             let cur = ip.dns_server.map(|d| d.to_string()).unwrap_or_default();
             edits.field::<Ipv4Addr>(ui, &format!("dnss{id}"), cur, 120.0, "なし", |v| ip.dns_server = v);
         });
-        ui.checkbox(&mut ip.services.dns, "この機器をDNSサーバにする (UDP 53)");
+        ui.horizontal(|ui| {
+            ui.label("DNSSEC 信頼アンカー");
+            let cur = ip.dns_trust_anchors.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
+            edits.field::<AnchorList>(ui, &format!("dnstrust{id}"), cur, 220.0, "ゾーン=公開鍵", |v| {
+                ip.dns_trust_anchors = v.map(|v| v.0).unwrap_or_default();
+            });
+        });
+        ui.checkbox(&mut ip.services.dns, "この機器をDNSサーバにする (UDP/TCP 53)");
         if !ip.services.dns {
             return;
         }
@@ -808,6 +934,25 @@ fn dns_config(app: &mut YyApp, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId)
                 .small()
                 .weak(),
         );
+        ui.horizontal(|ui| {
+            ui.label("AXFR 許可クライアント");
+            let cur = ip.dns_transfer_clients.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
+            edits.field::<Ipv4List>(ui, &format!("dnsaxfr{id}"), cur, 220.0, "許可する IPv4 アドレス", |v| {
+                ip.dns_transfer_clients = v.map(|v| v.0).unwrap_or_default();
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label("DNSSEC 署名シード");
+            let cur = ip.dns_signing_seed.clone().unwrap_or_default();
+            edits.field::<String>(ui, &format!("dnsseed{id}"), cur, 220.0, "シミュレーション用", |v| ip.dns_signing_seed = v);
+        });
+        for key in ip.dns_signing_keys() {
+            let mut value = key.to_string();
+            ui.add(egui::TextEdit::singleline(&mut value).desired_width(f32::INFINITY).interactive(false));
+            if ui.small_button(format!("{} の公開鍵をコピー", key.zone)).clicked() {
+                ui.ctx().copy_text(value);
+            }
+        }
         ui.label("リソースレコード");
         let mut del = None;
         for (i, r) in ip.dns_records.iter_mut().enumerate() {
@@ -893,6 +1038,10 @@ fn state(ui: &mut egui::Ui, net: &mut Network, id: DeviceId, pending: &mut Vec<P
         mono(ui, "インターフェース", ip.show_interfaces());
         mono(ui, "ルーティングテーブル", ip.show_routes());
         mono(ui, "ARPキャッシュ", ip.show_arp(now));
+        if ip.ifaces.iter().any(|iface| iface.addr6.is_some()) {
+            mono(ui, "IPv6 ルーティングテーブル", ip.show_routes6());
+            mono(ui, "IPv6 近隣キャッシュ", ip.show_neighbors6(now));
+        }
         if ui.button("ARPキャッシュ消去").clicked() {
             pending.push(Pending::ClearArp(id));
         }
@@ -935,7 +1084,7 @@ fn actions(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, 
             if ui.add_enabled(ok, egui::Button::new("traceroute")).clicked() {
                 pending.push(Pending::Trace(id, target.clone()));
             }
-            let is_ip = target.parse::<Ipv4Addr>().is_ok();
+            let is_ip = target.parse::<std::net::IpAddr>().is_ok();
             if ui
                 .add_enabled(ok, egui::Button::new("nslookup"))
                 .on_hover_text("DNSで名前解決だけ行う (IPアドレスなら逆引き PTR)")
@@ -944,7 +1093,7 @@ fn actions(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, 
                 pending.push(Pending::Lookup(id, target.clone(), if is_ip { "PTR" } else { app.lookup_type }));
             }
             egui::ComboBox::from_id_salt(("qtype", id)).width(64.0).selected_text(app.lookup_type).show_ui(ui, |ui| {
-                for t in ["A", "AAAA", "CNAME", "MX", "NS", "TXT", "PTR"] {
+                for t in ["A", "AAAA", "CNAME", "MX", "NS", "TXT", "PTR", "DNSKEY", "AXFR"] {
                     ui.selectable_value(&mut app.lookup_type, t, t);
                 }
             });
@@ -958,7 +1107,12 @@ fn actions(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, 
             .weak(),
         );
         ui.add_space(4.0);
-        ui.label(RichText::new("HTTP GET (TCP)").strong());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Web リクエスト").strong());
+            if ui.checkbox(&mut app.http_tls, "HTTPS").changed() {
+                app.http_port = if app.http_tls { "443" } else { "80" }.into();
+            }
+        });
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut app.http_target).desired_width(120.0));
             ui.label(":");
@@ -966,7 +1120,7 @@ fn actions(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, 
             let t = app.http_target.trim().to_string();
             let p = app.http_port.trim().parse::<u16>();
             if ui.add_enabled(!t.is_empty() && p.is_ok(), egui::Button::new("GET /")).clicked() {
-                pending.push(Pending::Http(id, t, p.unwrap()));
+                pending.push(Pending::Http(id, t, p.unwrap(), app.http_tls));
             }
         });
         let dhcp_ifs: Vec<(usize, String)> =

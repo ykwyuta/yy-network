@@ -3,7 +3,92 @@ use crate::lock;
 use crate::util;
 use eframe::egui::{self, Color32, RichText};
 use netsim_core::network::{Layer, TraceStatus};
-use netsim_core::{fmt_time, Network};
+use netsim_core::{fmt_time, Network, TraceRecord};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub struct PacketRows {
+    terms: Vec<String>,
+    hide_keepalive: bool,
+    selection: SelectionFilter,
+    revision: u64,
+    next: u64,
+    matches: VecDeque<u64>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SelectionFilter {
+    #[default]
+    All,
+    Device(u32),
+    Link(u32),
+}
+
+impl PacketRows {
+    fn update(&mut self, net: &Network, filter: &str, hide_keepalive: bool, selection: SelectionFilter) -> bool {
+        let filter = filter.to_lowercase();
+        let mut terms = filter.split_whitespace();
+        let changed = !self.terms.iter().map(String::as_str).eq(&mut terms)
+            || self.hide_keepalive != hide_keepalive || self.selection != selection
+            || self.revision != net.rt.revision;
+        let Some(front) = net.rt.trace.front() else {
+            self.matches.clear();
+            self.next = 0;
+            return false;
+        };
+        let end = net.rt.trace.back().map_or(front.id, |last| last.id + 1);
+        if changed || self.next > end {
+            self.terms = filter.split_whitespace().map(str::to_string).collect();
+            self.hide_keepalive = hide_keepalive;
+            self.selection = selection;
+            self.revision = net.rt.revision;
+            self.next = front.id;
+            self.matches.clear();
+        }
+        while self.matches.front().is_some_and(|id| *id < front.id) {
+            self.matches.pop_front();
+        }
+        // Process only the new entries. A new query can span several frames.
+        let deadline = Instant::now() + Duration::from_millis(2);
+        self.next = self.next.max(front.id);
+        while self.next < end && Instant::now() < deadline {
+            let stop = (self.next + 32).min(end);
+            for id in self.next..stop {
+                if net.trace_get(id).is_some_and(|t| self.includes(net, t)) {
+                    self.matches.push_back(id);
+                }
+            }
+            self.next = stop;
+        }
+        self.next < end
+    }
+
+    fn includes(&self, net: &Network, t: &TraceRecord) -> bool {
+        if t.link == 0 || (self.hide_keepalive && t.frame.is_keepalive()) {
+            return false;
+        }
+        match self.selection {
+            SelectionFilter::Device(id) if t.from.0 != id && t.to.0 != id => return false,
+            SelectionFilter::Link(id) if t.link != id => return false,
+            _ => {}
+        }
+        if self.terms.is_empty() {
+            return true;
+        }
+        let summary = t.frame.summary().to_lowercase();
+        let protocol = util::proto_label(t.frame.class()).to_lowercase();
+        let mut endpoints = None;
+        self.terms.iter().all(|term| {
+            summary.contains(term) || protocol.contains(term) || {
+                let (from, to) = endpoints.get_or_insert_with(|| {
+                    (name(net, t.from.0, t.from.1).to_lowercase(), name(net, t.to.0, t.to.1).to_lowercase())
+                });
+                from.contains(term) || to.contains(term)
+            }
+        })
+    }
+}
 
 pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
@@ -35,20 +120,19 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         if ui.button("クリア").clicked() {
             lock(&app.shared).net.clear_trace();
             app.selected_trace = None;
+            app.trace_rows = PacketRows::default();
         }
     });
     ui.separator();
-    let shared = app.shared.clone();
-    let s = lock(&shared);
-    let net = &s.net;
     match app.bottom_tab {
-        BottomTab::Packets => {
-            ui.columns(2, |cols| {
-                packet_list(app, &mut cols[0], net);
-                packet_detail(app, &mut cols[1], net);
-            });
+        BottomTab::Packets => ui.columns(2, |cols| {
+            packet_list(app, &mut cols[0]);
+            packet_detail(app, &mut cols[1]);
+        }),
+        BottomTab::Log => {
+            let shared = app.shared.clone();
+            log_list(app, ui, &lock(&shared).net);
         }
-        BottomTab::Log => log_list(app, ui, net),
     }
 }
 
@@ -56,57 +140,52 @@ fn name(net: &Network, d: u32, p: usize) -> String {
     net.devices.get(&d).map(|dv| format!("{}:{}", dv.name, dv.ports.get(p).map(|x| x.name.as_str()).unwrap_or("?"))).unwrap_or("?".into())
 }
 
-fn packet_list(app: &mut YyApp, ui: &mut egui::Ui, net: &Network) {
-    let filter = app.trace_filter.to_lowercase();
-    let rows: Vec<&netsim_core::TraceRecord> = net
-        .rt
-        .trace
-        .iter()
-        .filter(|t| t.link != 0)
-        .filter(|t| !app.hide_keepalive || !t.frame.is_keepalive())
-        .filter(|t| match app.selected {
-            _ if !app.trace_only_selected => true,
-            Selection::Device(d) => t.from.0 == d || t.to.0 == d,
-            Selection::Link(l) => t.link == l,
-            Selection::None => true,
-        })
-        .filter(|t| {
-            filter.is_empty() || {
-                let s = t.frame.summary().to_lowercase();
-                let c = util::proto_label(t.frame.class()).to_lowercase();
-                filter.split_whitespace().all(|w| s.contains(w) || c.contains(w) || name(net, t.from.0, t.from.1).to_lowercase().contains(w) || name(net, t.to.0, t.to.1).to_lowercase().contains(w))
-            }
-        })
-        .collect();
-    let row_h = 18.0;
-    let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("plist");
-    if app.follow_trace {
-        sa = sa.stick_to_bottom(true);
+fn packet_list(app: &mut YyApp, ui: &mut egui::Ui) {
+    let selection = match (app.trace_only_selected, app.selected) {
+        (true, Selection::Device(id)) => SelectionFilter::Device(id),
+        (true, Selection::Link(id)) => SelectionFilter::Link(id),
+        _ => SelectionFilter::All,
+    };
+    let shared = app.shared.clone();
+    let scanning = app.trace_rows.update(&lock(&shared).net, &app.trace_filter, app.hide_keepalive, selection);
+    if scanning {
+        ui.ctx().request_repaint();
     }
-    sa.show_rows(ui, row_h, rows.len(), |ui, range| {
-        for t in &rows[range] {
-            let sel = app.selected_trace == Some(t.id);
-            let col = util::proto_color(t.frame.class());
-            let status = match &t.status {
-                TraceStatus::InFlight => "→",
-                TraceStatus::Delivered => "✔",
-                TraceStatus::Dropped(_) => "✖",
+    let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("plist");
+    if app.follow_trace {
+        scroll = scroll.stick_to_bottom(true);
+    }
+    scroll.show_rows(ui, 18.0, app.trace_rows.matches.len(), |ui, range| {
+        let rows: Vec<_> = {
+            let state = lock(&shared);
+            let net = &state.net;
+            app.trace_rows.matches.range(range).map(|&id| net.trace_get(id).map(|t| {
+                let status = match &t.status {
+                    TraceStatus::InFlight => "→",
+                    TraceStatus::Delivered => "✔",
+                    TraceStatus::Dropped(_) => "✖",
+                };
+                let text = format!(
+                    "{:>6} {} {} {} → {}  {}",
+                    id, fmt_time(t.t_start), status,
+                    name(net, t.from.0, t.from.1),
+                    name(net, t.to.0, t.to.1),
+                    t.frame.summary()
+                );
+                (id, util::proto_color(t.frame.class()), text)
+            })).collect()
+        };
+        for row in rows {
+            let Some((id, color, text)) = row else {
+                ui.allocate_space(egui::vec2(0.0, 18.0));
+                continue;
             };
-            let txt = format!(
-                "{:>6} {} {} {} → {}  {}",
-                t.id,
-                fmt_time(t.t_start),
-                status,
-                name(net, t.from.0, t.from.1),
-                name(net, t.to.0, t.to.1),
-                t.frame.summary()
-            );
             ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 4.5, col);
-                let resp = ui.add(egui::Button::selectable(sel, RichText::new(txt).monospace().size(11.5)).truncate());
-                if resp.clicked() {
-                    app.selected_trace = Some(t.id);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 4.5, color);
+                let selected = app.selected_trace == Some(id);
+                if ui.add(egui::Button::selectable(selected, RichText::new(text).monospace().size(11.5)).truncate()).clicked() {
+                    app.selected_trace = Some(id);
                     app.follow_trace = false;
                 }
             });
@@ -114,21 +193,32 @@ fn packet_list(app: &mut YyApp, ui: &mut egui::Ui, net: &Network) {
     });
 }
 
-fn packet_detail(app: &mut YyApp, ui: &mut egui::Ui, net: &Network) {
+fn packet_detail(app: &mut YyApp, ui: &mut egui::Ui) {
     let Some(id) = app.selected_trace else {
         ui.label(RichText::new("パケットを選択すると、各層のヘッダ・経路・各機器の処理内容が表示されます。").weak());
         return;
     };
-    let Some(t) = net.trace_get(id) else {
-        ui.label("(古いパケットのため削除されました)");
-        return;
+    let (t, source, destination, receiver, cause, next, logs) = {
+        let state = lock(&app.shared);
+        let net = &state.net;
+        let Some(t) = net.trace_get(id) else {
+            ui.label("(古いパケットのため削除されました)");
+            return;
+        };
+        let label = |p: &TraceRecord| {
+            format!("#{} {} → {}  {}", p.id, name(net, p.from.0, p.from.1), name(net, p.to.0, p.to.1), p.frame.summary())
+        };
+        let causes: Vec<_> = net.trace_path(id).into_iter().filter_map(|pid| net.trace_get(pid)).map(|p| (p.id, label(p))).collect();
+        let next: Vec<_> = net.rt.trace.iter().filter(|p| p.cause == Some(id)).take(20).map(|p| (p.id, label(p))).collect();
+        let logs: Vec<_> = net.rt.logs.iter().filter(|log| log.trace == Some(id)).cloned().collect();
+        let receiver = net.devices.get(&t.to.0).map_or("?".into(), |d| d.name.clone());
+        (t.clone(), name(net, t.from.0, t.from.1), name(net, t.to.0, t.to.1), receiver, causes, next, logs)
     };
     egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("pdetail").show(ui, |ui| {
         ui.label(RichText::new(format!("#{}  {}", t.id, t.frame.summary())).strong());
         ui.label(format!(
             "{} → {}   送信 {} s / 到着 {} s",
-            name(net, t.from.0, t.from.1),
-            name(net, t.to.0, t.to.1),
+            source, destination,
             fmt_time(t.t_start),
             fmt_time(t.t_end)
         ));
@@ -137,41 +227,26 @@ fn packet_detail(app: &mut YyApp, ui: &mut egui::Ui, net: &Network) {
         }
 
         egui::CollapsingHeader::new("因果チェーン (このフレームが送信されるきっかけになったフレーム)").default_open(true).show(ui, |ui| {
-            for pid in net.trace_path(id) {
-                if let Some(p) = net.trace_get(pid) {
-                    let me = pid == id;
-                    let line = format!(
-                        "#{pid} {} → {}  {}",
-                        name(net, p.from.0, p.from.1),
-                        name(net, p.to.0, p.to.1),
-                        p.frame.summary()
-                    );
-                    let txt = RichText::new(line).monospace().size(11.0);
-                    if ui.selectable_label(me, if me { txt.strong() } else { txt }).clicked() {
-                        app.selected_trace = Some(pid);
-                    }
+            for (pid, line) in cause {
+                let me = pid == id;
+                let txt = RichText::new(line).monospace().size(11.0);
+                if ui.selectable_label(me, if me { txt.strong() } else { txt }).clicked() {
+                    app.selected_trace = Some(pid);
                 }
             }
-            // what happened next: frames caused by this one
-            let next: Vec<_> = net.rt.trace.iter().filter(|x| x.cause == Some(id)).take(20).collect();
             if !next.is_empty() {
                 ui.label(RichText::new("↳ 受信した機器が次に送信したフレーム:").small());
-                for n in next {
-                    let line = format!("  #{} {} → {}  {}", n.id, name(net, n.from.0, n.from.1), name(net, n.to.0, n.to.1), n.frame.summary());
+                for (id, line) in next {
                     if ui.selectable_label(false, RichText::new(line).monospace().size(11.0)).clicked() {
-                        app.selected_trace = Some(n.id);
+                        app.selected_trace = Some(id);
                     }
                 }
             }
         });
 
-        egui::CollapsingHeader::new(format!(
-            "受信機器 {} の処理",
-            net.devices.get(&t.to.0).map(|d| d.name.as_str()).unwrap_or("?")
-        ))
+        egui::CollapsingHeader::new(format!("受信機器 {receiver} の処理"))
         .default_open(true)
         .show(ui, |ui| {
-            let logs: Vec<_> = net.rt.logs.iter().filter(|l| l.trace == Some(id)).collect();
             if logs.is_empty() {
                 let msg = if t.status == TraceStatus::InFlight { "(まだ到着していません)" } else { "(記録なし)" };
                 ui.label(RichText::new(msg).weak());
@@ -198,18 +273,21 @@ fn packet_detail(app: &mut YyApp, ui: &mut egui::Ui, net: &Network) {
 }
 
 fn log_list(app: &mut YyApp, ui: &mut egui::Ui, net: &Network) {
-    let rows: Vec<_> = net
-        .rt
-        .logs
-        .iter()
-        .filter(|l| app.log_layers.contains(&l.layer))
-        .filter(|l| match (app.log_only_selected, app.selected) {
-            (true, Selection::Device(d)) => l.device == Some(d),
-            _ => true,
-        })
-        .collect();
-    egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).id_salt("logs").show_rows(ui, 18.0, rows.len(), |ui, range| {
-        for l in &rows[range] {
+    let device = match (app.log_only_selected, app.selected) {
+        (true, Selection::Device(d)) => Some(d),
+        _ => None,
+    };
+    let rows: Option<Vec<_>> = (device.is_some() || app.log_layers.len() != Layer::ALL.len()).then(|| {
+        net.rt.logs.iter().enumerate()
+            .filter(|(_, log)| app.log_layers.contains(&log.layer))
+            .filter(|(_, log)| device.is_none_or(|id| log.device == Some(id)))
+            .map(|(index, _)| index)
+            .collect()
+    });
+    let count = rows.as_ref().map_or(net.rt.logs.len(), Vec::len);
+    egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).id_salt("logs").show_rows(ui, 18.0, count, |ui, range| {
+        for index in range {
+            let l = &net.rt.logs[rows.as_ref().map_or(index, |rows| rows[index])];
             ui.horizontal(|ui| {
                 ui.label(RichText::new(fmt_time(l.time)).monospace().size(11.0).weak());
                 ui.label(RichText::new(format!("{:<4}", l.layer.name())).monospace().size(11.0).color(util::layer_color(l.layer)));
@@ -225,4 +303,120 @@ fn log_list(app: &mut YyApp, ui: &mut egui::Ui, net: &Network) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netsim_core::packet::{EtherPayload, IpPayload, Ipv4Packet, TcpFlags, TcpSegment};
+
+    fn trace_fixture(count: u64) -> Network {
+        let mut net = Network::new();
+        let from = net.add_device(netsim_core::DeviceType::Server, [0.0, 0.0]);
+        let to = net.add_device(netsim_core::DeviceType::Server, [0.0, 0.0]);
+        net.devices.get_mut(&from).unwrap().name = "Sender".into();
+        net.devices.get_mut(&to).unwrap().name = "Receiver".into();
+        for id in 0..count {
+            net.rt.trace.push_back(TraceRecord {
+                id,
+                link: if id % 2 == 0 { 1 } else { 2 },
+                from: (from, 0),
+                to: (to, 0),
+                t_start: id,
+                t_end: id + 1,
+                status: TraceStatus::Delivered,
+                cause: None,
+                frame: netsim_core::EthernetFrame {
+                    src: netsim_core::MacAddr::generate(from, 0),
+                    dst: netsim_core::MacAddr::generate(to, 0),
+                    vlan: None,
+                    payload: EtherPayload::Ipv4(Ipv4Packet::new(
+                        "192.0.2.1".parse().unwrap(),
+                        "192.0.2.2".parse().unwrap(),
+                        IpPayload::Tcp(TcpSegment {
+                            src_port: 49000,
+                            dst_port: 443,
+                            seq: id as u32,
+                            ack: 0,
+                            flags: TcpFlags(TcpFlags::ACK),
+                            window: 32_768,
+                            mss: None,
+                            payload: vec![0; 1024],
+                        }),
+                    )),
+                },
+            });
+        }
+        net
+    }
+
+    #[test]
+    fn filter_updates_for_append_eviction_rename_and_selection() {
+        let mut net = trace_fixture(10);
+        let mut rows = PacketRows::default();
+        let selection = SelectionFilter::Link(1);
+        assert!(!rows.update(&net, "sender 192.0.2.2", true, selection));
+        assert_eq!(rows.matches, [0, 2, 4, 6, 8]);
+
+        let mut entry = net.rt.trace.back().unwrap().clone();
+        entry.id = 10;
+        entry.link = 1;
+        net.rt.trace.push_back(entry);
+        net.rt.trace.pop_front();
+        assert!(!rows.update(&net, "sender 192.0.2.2", true, selection));
+        assert_eq!(rows.matches, [2, 4, 6, 8, 10]);
+
+        let from = net.rt.trace[0].from.0;
+        net.devices.get_mut(&from).unwrap().name = "Renamed".into();
+        net.rt.revision += 1;
+        assert!(!rows.update(&net, "sender 192.0.2.2", true, selection));
+        assert!(rows.matches.is_empty());
+        assert!(!rows.update(&net, "renamed", true, SelectionFilter::Link(2)));
+        assert_eq!(rows.matches, [1, 3, 5, 7, 9]);
+    }
+
+    #[test]
+    fn large_trace_filter_matches_full_scan() {
+        let net = trace_fixture(30_000);
+        let query = "tcp receiver";
+        let old_filter = || -> VecDeque<u64> {
+            net.rt.trace.iter().filter(|t| {
+                let summary = t.frame.summary().to_lowercase();
+                let proto = util::proto_label(t.frame.class()).to_lowercase();
+                query.split_whitespace().all(|word| {
+                    summary.contains(word) || proto.contains(word)
+                        || name(&net, t.from.0, t.from.1).to_lowercase().contains(word)
+                        || name(&net, t.to.0, t.to.1).to_lowercase().contains(word)
+                })
+            }).map(|t| t.id).collect()
+        };
+        let mut baseline = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            std::hint::black_box(old_filter());
+            baseline.push(start.elapsed());
+        }
+
+        let mut rows = PacketRows::default();
+        let cold = Instant::now();
+        let mut slices = 1;
+        while rows.update(&net, query, true, SelectionFilter::All) {
+            slices += 1;
+        }
+        let cold = cold.elapsed();
+        assert_eq!(rows.matches, old_filter());
+
+        let mut cached = Vec::new();
+        for _ in 0..100 {
+            let start = Instant::now();
+            assert!(!rows.update(&net, query, true, SelectionFilter::All));
+            cached.push(start.elapsed());
+        }
+        baseline.sort_unstable();
+        cached.sort_unstable();
+        eprintln!(
+            "30,000 packets: full scan median {:?}; cached median {:?}; query rebuild {:?} over {slices} slices",
+            baseline[baseline.len() / 2], cached[cached.len() / 2], cold,
+        );
+    }
 }

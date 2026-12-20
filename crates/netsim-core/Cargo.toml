@@ -11,3 +11,7 @@ md-5 = "0.10"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+url = "2"
+webpki-roots = "1"

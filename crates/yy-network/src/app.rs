@@ -43,7 +43,7 @@ pub struct YyApp {
     pub selected_trace: Option<u64>,
     pub pan: egui::Vec2,
     pub zoom: f32,
-    pub dragging: Option<DeviceId>,
+    pub canvas_drag: Option<crate::canvas::CanvasDrag>,
     pub edits: Edits,
     pub bottom_tab: BottomTab,
     pub inspector_tab: InspectorTab,
@@ -52,7 +52,12 @@ pub struct YyApp {
     pub lookup_type: &'static str,
     pub http_target: String,
     pub http_port: String,
+    pub http_tls: bool,
+    pub terminal: crate::terminal::TerminalWindow,
+    lab: crate::lab::LabWindow,
+    route: crate::route_view::RouteWindow,
     pub trace_filter: String,
+    pub trace_rows: crate::trace_view::PacketRows,
     pub hide_keepalive: bool,
     pub trace_only_selected: bool,
     pub follow_trace: bool,
@@ -69,9 +74,13 @@ pub struct YyApp {
 
 impl YyApp {
     pub fn new(cc: &eframe::CreationContext<'_>, shared: SharedRef) -> Self {
-        util::install_fonts(&cc.egui_ctx);
-        cc.egui_ctx.set_theme(egui::Theme::Light);
-        cc.egui_ctx.all_styles_mut(|s| {
+        Self::with_context(&cc.egui_ctx, shared)
+    }
+
+    pub(crate) fn with_context(ctx: &egui::Context, shared: SharedRef) -> Self {
+        util::install_fonts(ctx);
+        ctx.set_theme(egui::Theme::Light);
+        ctx.all_styles_mut(|s| {
             s.spacing.item_spacing = egui::vec2(6.0, 4.0);
         });
         YyApp {
@@ -82,7 +91,7 @@ impl YyApp {
             selected_trace: None,
             pan: egui::vec2(0.0, 0.0),
             zoom: 1.0,
-            dragging: None,
+            canvas_drag: None,
             edits: Edits::default(),
             bottom_tab: BottomTab::Packets,
             inspector_tab: InspectorTab::Config,
@@ -91,7 +100,12 @@ impl YyApp {
             lookup_type: "A",
             http_target: "192.168.1.10".into(),
             http_port: "80".into(),
+            http_tls: false,
+            terminal: Default::default(),
+            lab: Default::default(),
+            route: Default::default(),
             trace_filter: String::new(),
+            trace_rows: Default::default(),
             hide_keepalive: true,
             trace_only_selected: false,
             follow_trace: true,
@@ -109,25 +123,31 @@ impl YyApp {
         }
     }
 
-    fn replace_network(&mut self, mut net: Network) {
+    pub(crate) fn replace_network(&mut self, mut net: Network) {
         let mut s = lock(&self.shared);
         // keep the bridge runtime (listeners) – they will be re-synced
         std::mem::swap(&mut s.net, &mut net);
-        let old_bridge = std::mem::take(&mut net.rt.bridge);
+        let mut old_bridge = std::mem::take(&mut net.rt.bridge);
+        old_bridge.stop_all();
         s.net.rt.bridge = old_bridge;
         s.net.start_dhcp_clients();
         drop(s);
         self.selected = Selection::None;
         self.selected_trace = None;
         self.connect_from = None;
+        self.canvas_drag = None;
         self.edits.clear();
+        self.terminal = Default::default();
+        self.route = Default::default();
+        self.lab.leave_exercise();
+        self.trace_rows = Default::default();
         self.bridge_sig.clear();
     }
 
     fn sync_bridge(&mut self) {
         let mut s = lock(&self.shared);
         let on = s.bridge_on;
-        let sig = format!("{on}{:?}", s.net.bridge_mappings());
+        let sig = if on { format!("{:?}", s.net.bridge_mappings()) } else { "off".into() };
         if sig != self.bridge_sig {
             s.net.sync_bridge(on);
             self.bridge_sig = sig;
@@ -137,6 +157,7 @@ impl YyApp {
     // ------------------------------------------------------------------
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let compact = ui.available_width() < 1150.0;
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("ファイル", |ui| {
                 if ui.button("新規 (空のネットワーク)").clicked() {
@@ -209,9 +230,22 @@ impl YyApp {
                     ui.close();
                 }
             });
-            ui.separator();
-            self.sim_controls(ui);
+            ui.menu_button("演習・診断", |ui| {
+                for (page, label) in crate::lab::Page::ALL {
+                    if ui.button(label).clicked() {
+                        self.lab.open(page);
+                        ui.close();
+                    }
+                }
+            });
+            if !compact {
+                ui.separator();
+                self.sim_controls(ui);
+            }
         });
+        if compact {
+            ui.horizontal_wrapped(|ui| self.sim_controls(ui));
+        }
     }
 
     fn save(&mut self, ask: bool) {
@@ -263,6 +297,9 @@ impl YyApp {
             s.net.reset_runtime();
             s.net.start_dhcp_clients();
             self.selected_trace = None;
+            self.trace_rows = Default::default();
+            self.terminal.invalidate_output();
+            self.route = Default::default();
             self.bridge_sig.clear();
         }
         ui.separator();
@@ -279,7 +316,8 @@ impl YyApp {
             let mut t = String::from("実PCのポート → 仮想ネットワーク:\n");
             for (_, _, m) in &maps {
                 t.push_str(&format!(
-                    "  {}:{} → {}:{}{}\n",
+                    "  {} {}:{} → {}:{}{}\n",
+                    m.protocol.name().to_uppercase(),
                     if m.bind_all { "0.0.0.0" } else { "127.0.0.1" },
                     m.listen_port,
                     m.target_ip,
@@ -388,7 +426,8 @@ impl eframe::App for YyApp {
             egui::ScrollArea::vertical().show(ui, |ui| self.palette(ui));
         });
         egui::Panel::right("inspector").resizable(true).default_size(400.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::both().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+                ui.set_max_width(viewport.width());
                 crate::inspector::show(self, ui);
             });
         });
@@ -399,14 +438,22 @@ impl eframe::App for YyApp {
             crate::canvas::show(self, ui);
         });
 
+        if let Some(device) = self.terminal.show(ui, &self.shared) {
+            self.route.open(&lock(&self.shared).net, device);
+        }
+        if let Some(trace) = self.route.show(ui, &self.shared) {
+            self.bottom_tab = BottomTab::Packets;
+            self.selected_trace = Some(trace);
+        }
+        let mut lab = std::mem::take(&mut self.lab);
+        lab.show(ui, self);
+        self.lab = lab;
+
         let (running, busy) = {
             let s = lock(&self.shared);
             (s.running, s.net.pending_events() > 0 || s.bridge_on)
         };
-        if running || busy {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        }
+        let interval = if running && busy { 16 } else if running || busy { 100 } else { 250 };
+        ctx.request_repaint_after(std::time::Duration::from_millis(interval));
     }
 }
