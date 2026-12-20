@@ -470,6 +470,7 @@ pub fn device_color(t: DeviceType) -> Color32 {
         DeviceType::Switch => Color32::from_rgb(60, 120, 180),
         DeviceType::Hub => Color32::from_rgb(140, 140, 140),
         DeviceType::Internet => Color32::from_rgb(120, 170, 220),
+        DeviceType::PrivateEndpoint => Color32::from_rgb(30, 125, 135),
     }
 }
 
@@ -499,6 +500,12 @@ fn draw_device(p: &egui::Painter, c: Pos2, r: f32, t: DeviceType, selected: bool
                 }
             }
             p.text(c + vec2(0.0, 0.05 * r), Align2::CENTER_CENTER, "WAN", FontId::proportional(0.45 * r), white);
+        }
+        DeviceType::PrivateEndpoint => {
+            let rect = Rect::from_center_size(c, vec2(1.8 * r, 1.4 * r));
+            p.rect_filled(rect, 5.0, col);
+            p.rect_stroke(rect, 5.0, outline, StrokeKind::Outside);
+            p.text(c, Align2::CENTER_CENTER, "PE", FontId::proportional(0.65 * r), white);
         }
         DeviceType::Router | DeviceType::L3Switch => {
             p.circle_filled(c, r, col);

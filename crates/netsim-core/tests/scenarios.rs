@@ -1445,6 +1445,137 @@ fn external_tcp_and_udp_connect_outward_through_napt() {
 }
 
 #[test]
+fn private_endpoint_reaches_only_its_configured_external_service() {
+    use netsim_core::bridge::PrivateEndpoint;
+    use netsim_core::device::DeviceType;
+    use netsim_core::nat::NatProto;
+    use std::net::{SocketAddr, UdpSocket};
+
+    let mut n = Network::new();
+    let pc = n.add_device(DeviceType::Pc, [0.0, 0.0]);
+    let endpoint = n.add_device(DeviceType::PrivateEndpoint, [100.0, 0.0]);
+    n.connect((pc, 0), (endpoint, 0)).unwrap();
+    n.ip_mut(pc).unwrap().ifaces[0].addr = Some(cidr("10.20.0.2/24"));
+    n.ip_mut(endpoint).unwrap().ifaces[0].addr = Some(cidr("10.20.0.10/24"));
+    let pc_name = n.devices[&pc].name.clone();
+
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    let external = tcp.local_addr().unwrap();
+    let SocketAddr::V4(target) = external else { unreachable!() };
+    let config = PrivateEndpoint { enabled: true, protocol: NatProto::Tcp, port: 8080, target };
+    n.ip_mut(endpoint).unwrap().private_endpoint = Some(config);
+
+    // Saved topologies retain the mapping and start with the OS bridge off.
+    let mut n = Network::from_json(&n.to_json()).unwrap();
+    assert_eq!(n.ip_mut(endpoint).unwrap().private_endpoint, Some(config));
+    n.terminal_command(pc, "nc -zv 10.20.0.10 8080");
+    run(&mut n, 1);
+    assert_eq!(n.rt.external_monitor.flows().count(), 0);
+
+    n.sync_bridge(true);
+    n.terminal_command(pc, "nc -zv 10.20.0.10 8081");
+    run(&mut n, 1);
+    assert_eq!(n.rt.external_monitor.flows().count(), 0);
+    assert!(!n.rt.bridge.is_listening(endpoint, 0));
+
+    n.terminal_command(pc, "nc -zv 10.20.0.10 8080");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let stream = loop {
+        n.advance_to(n.rt.now + 10_000);
+        if let Ok((stream, _)) = tcp.accept() {
+            break stream;
+        }
+        assert!(Instant::now() < deadline, "{:?}", logs(&n, &pc_name));
+        std::thread::sleep(Duration::from_millis(3));
+    };
+    run(&mut n, 1);
+    assert!(n.rt.external_monitor.flows().any(|f| f.peer == external && !f.udp));
+    assert!(n.rt.trace.iter().any(|t| t.frame.ipv4().is_some_and(|p|
+        p.src == ip("10.20.0.10") && matches!(&p.payload,
+            netsim_core::packet::IpPayload::Tcp(s) if s.src_port == 8080 && s.flags.has(netsim_core::packet::TcpFlags::SYN)))));
+    drop(stream);
+
+    // Changing the configured protocol and backend takes effect without a global restart.
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_nonblocking(true).unwrap();
+    let SocketAddr::V4(target) = udp.local_addr().unwrap() else { unreachable!() };
+    n.ip_mut(endpoint).unwrap().private_endpoint = Some(PrivateEndpoint {
+        protocol: NatProto::Udp, target, ..config
+    });
+    n.terminal_command(pc, "udp 10.20.0.10 8080 request");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !has(&n, &pc_name, "endpoint response") && Instant::now() < deadline {
+        n.advance_to(n.rt.now + 10_000);
+        let mut buf = [0; 32];
+        if let Ok((len, peer)) = udp.recv_from(&mut buf) {
+            assert_eq!(&buf[..len], b"request");
+            udp.send_to(b"endpoint response", peer).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert!(has(&n, &pc_name, "endpoint response"), "{:?}", logs(&n, &pc_name));
+    assert!(n.rt.external_monitor.flows().any(|f| f.peer == target.into() && f.udp));
+
+    n.ip_mut(endpoint).unwrap().private_endpoint.as_mut().unwrap().enabled = false;
+    n.terminal_command(pc, "udp 10.20.0.10 8080 disabled");
+    run(&mut n, 1);
+    let mut buf = [0; 32];
+    assert_eq!(udp.recv_from(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn private_endpoint_on_existing_ip_preserves_other_ports() {
+    use netsim_core::bridge::{BoundPrivateEndpoint, PrivateEndpoint};
+    use netsim_core::device::DeviceType;
+    use std::net::SocketAddr;
+
+    let mut n = Network::new();
+    let pc = n.add_device(DeviceType::Pc, [0.0, 0.0]);
+    let server = n.add_device(DeviceType::Server, [100.0, 0.0]);
+    n.connect((pc, 0), (server, 0)).unwrap();
+    n.ip_mut(pc).unwrap().ifaces[0].addr = Some(cidr("10.20.0.2/24"));
+    n.ip_mut(server).unwrap().ifaces[0].addr = Some(cidr("10.20.0.10/24"));
+    let pc_name = n.devices[&pc].name.clone();
+
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    let backend = tcp.local_addr().unwrap();
+    let SocketAddr::V4(target) = backend else { unreachable!() };
+    n.ip_mut(server).unwrap().bound_private_endpoints.push(BoundPrivateEndpoint {
+        ip: ip("10.20.0.10"),
+        service: PrivateEndpoint { enabled: true, port: 8080, target, ..Default::default() },
+    });
+    let mut n = Network::from_json(&n.to_json()).unwrap();
+    n.sync_bridge(true);
+
+    n.terminal_command(pc, "curl http://10.20.0.10:80/");
+    run(&mut n, 1);
+    assert!(has(&n, &pc_name, "HTTP応答受信: HTTP/1.1 200 OK"));
+    assert_eq!(n.rt.external_monitor.flows().count(), 0);
+
+    n.terminal_command(pc, "nc -zv 10.20.0.10 8080");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut accepted = None;
+    while !has(&n, &pc_name, "10.20.0.10:8080 TCP 接続成功") && Instant::now() < deadline {
+        n.advance_to(n.rt.now + 10_000);
+        if accepted.is_none() {
+            accepted = tcp.accept().ok();
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert!(accepted.is_some());
+    assert!(has(&n, &pc_name, "10.20.0.10:8080 TCP 接続成功"), "{:?}", logs(&n, &pc_name));
+    assert!(n.rt.external_monitor.flows().any(|f| f.peer == backend));
+
+    n.ip_mut(server).unwrap().bound_private_endpoints[0].service.enabled = false;
+    n.terminal_command(pc, "nc -zv 10.20.0.10 8080");
+    run(&mut n, 1);
+    assert_eq!(n.rt.external_monitor.flows().count(), 1);
+    assert_eq!(tcp.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
 fn external_udp_forwarding_preserves_peer_identity_and_datagram_boundaries() {
     use netsim_core::nat::NatProto;
     use std::net::UdpSocket;

@@ -254,6 +254,10 @@ pub struct IpNode {
     /// Allow OS TCP/UDP connections for destinations outside the simulated routes.
     #[serde(default)]
     pub bridge_egress: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_endpoint: Option<crate::bridge::PrivateEndpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_private_endpoints: Vec<crate::bridge::BoundPrivateEndpoint>,
     #[serde(default)]
     pub ospf: crate::ospf::OspfConfig,
     #[serde(default)]
@@ -798,6 +802,9 @@ impl IpNode {
 
     pub(crate) fn local_deliver(&mut self, ctx: &mut Ctx, ifx: usize, p: Ipv4Packet) {
         let bcast = self.is_broadcast_for(ifx, p.dst);
+        if !bcast && self.private_endpoint_input(ctx, &p) {
+            return;
+        }
         match &p.payload {
             IpPayload::Icmp(icmp) => match icmp {
                 IcmpPacket::EchoRequest { id, seq, data } => {

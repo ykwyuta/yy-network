@@ -311,7 +311,7 @@ impl YyApp {
         };
         let maps = s.net.bridge_mappings();
         let tip = if maps.is_empty() {
-            "「インターネット(外部)」機器に外部公開ポートを設定すると、実PCのブラウザやtelnetから仮想ネットワークに接続できます。".to_string()
+            "「プライベートエンドポイント」で仮想 LAN から実サービスへ接続できます。「インターネット(外部)」で外向き中継や実PCへの公開を設定できます。".to_string()
         } else {
             let mut t = String::from("実PCのポート → 仮想ネットワーク:\n");
             for (_, _, m) in &maps {

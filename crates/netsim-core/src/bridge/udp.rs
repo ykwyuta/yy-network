@@ -14,6 +14,8 @@ pub struct UdpFlow {
     pub device: DeviceId,
     pub client: SocketAddrV4,
     pub server: SocketAddrV4,
+    /// Actual OS destination. Replies use the virtual server address.
+    pub target: SocketAddrV4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,6 +63,10 @@ impl UdpRuntime {
         self.sessions.clear();
     }
 
+    pub fn close_for(&mut self, device: DeviceId, server: SocketAddrV4) {
+        self.sessions.retain(|flow, _| flow.device != device || flow.server != server);
+    }
+
     pub fn send_outside(&mut self, flow: UdpFlow, data: &[u8]) -> io::Result<()> {
         if !self.sessions.contains_key(&flow) {
             if self.sessions.len() >= MAX_SESSIONS {
@@ -68,7 +74,7 @@ impl UdpRuntime {
             }
             let socket = UdpSocket::bind("0.0.0.0:0")?;
             socket.set_nonblocking(true)?;
-            socket.connect(flow.server)?;
+            socket.connect(flow.target)?;
             self.sessions.insert(
                 flow,
                 Session {

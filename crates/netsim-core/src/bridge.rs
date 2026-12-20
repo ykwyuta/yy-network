@@ -33,6 +33,52 @@ pub struct BridgeMapping {
     pub enabled: bool,
 }
 
+/// A service reached via an IP interface in the simulated network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateEndpoint {
+    pub enabled: bool,
+    pub protocol: NatProto,
+    pub port: u16,
+    pub target: SocketAddrV4,
+}
+
+impl Default for PrivateEndpoint {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            protocol: NatProto::Tcp,
+            port: 80,
+            target: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080),
+        }
+    }
+}
+
+impl PrivateEndpoint {
+    pub(crate) fn is_valid(self) -> bool {
+        let addr = self.target.ip();
+        self.enabled && self.port != 0 && self.target.port() != 0
+            && addr.octets()[0] != 0 && !addr.is_multicast() && !addr.is_broadcast()
+    }
+}
+
+/// A service using an IPv4 address already assigned to the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundPrivateEndpoint {
+    pub ip: Ipv4Addr,
+    #[serde(flatten)]
+    pub service: PrivateEndpoint,
+}
+
+impl BoundPrivateEndpoint {
+    pub(crate) fn socket(self) -> SocketAddrV4 {
+        SocketAddrV4::new(self.ip, self.service.port)
+    }
+
+    pub(crate) fn matches(self, server: SocketAddrV4, protocol: NatProto) -> bool {
+        self.service.protocol == protocol && self.socket() == server
+    }
+}
+
 /// Events from OS sockets into the simulator.
 #[derive(Debug)]
 pub enum BridgeIn {
@@ -47,6 +93,7 @@ pub enum BridgeIn {
     Connected {
         conn_id: u64,
         device: DeviceId,
+        server: SocketAddrV4,
         result: io::Result<TcpStream>,
     },
     Data {
@@ -98,6 +145,7 @@ pub enum BridgeOut {
         conn_id: u64,
         device: DeviceId,
         client: SocketAddrV4,
+        server: SocketAddrV4,
         target: SocketAddrV4,
     },
     Data {
@@ -348,15 +396,23 @@ impl BridgeRuntime {
         self.connecting.remove(&id) == Some(device)
     }
 
+    pub(crate) fn close_udp_for(&mut self, device: DeviceId, server: SocketAddrV4) {
+        self.udp.close_for(device, server);
+        self.events.retain(|event| {
+            !matches!(event, BridgeIn::UdpReturning { flow, .. } if flow.device == device && flow.server == server)
+        });
+    }
+
     pub fn deliver(&mut self, out: Vec<BridgeOut>) {
         for event in out {
             match event {
                 BridgeOut::Connect {
                     conn_id,
                     device,
+                    server,
                     target,
                     ..
-                } => self.connect(conn_id, device, target),
+                } => self.connect(conn_id, device, server, target),
                 BridgeOut::Data { conn_id, data } => {
                     if let Some(writer) = self.writers.get(&conn_id) {
                         let _ = writer.send(WriterMsg::Data(data));
@@ -386,7 +442,7 @@ impl BridgeRuntime {
         }
     }
 
-    fn connect(&mut self, conn_id: u64, device: DeviceId, target: SocketAddrV4) {
+    fn connect(&mut self, conn_id: u64, device: DeviceId, server: SocketAddrV4, target: SocketAddrV4) {
         if !self.enabled {
             return;
         }
@@ -396,6 +452,7 @@ impl BridgeRuntime {
             self.events.push_back(BridgeIn::Connected {
                 conn_id,
                 device,
+                server,
                 result,
             });
             return;
@@ -406,6 +463,7 @@ impl BridgeRuntime {
             let _ = tx.send(BridgeIn::Connected {
                 conn_id,
                 device,
+                server,
                 result,
             });
         });
@@ -413,6 +471,7 @@ impl BridgeRuntime {
             self.events.push_back(BridgeIn::Connected {
                 conn_id,
                 device,
+                server,
                 result: Err(e),
             });
         }

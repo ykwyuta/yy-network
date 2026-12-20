@@ -2,7 +2,7 @@
 //! IP stack.
 
 use crate::addr::MacAddr;
-use crate::bridge::BridgeOut;
+use crate::bridge::{BoundPrivateEndpoint, BridgeOut};
 use crate::ipnode::{IpNode, L3Iface, Services};
 use crate::network::{Layer, LinkId};
 use crate::packet::EthernetFrame;
@@ -23,10 +23,11 @@ pub enum DeviceType {
     Switch,
     Hub,
     Internet,
+    PrivateEndpoint,
 }
 
 impl DeviceType {
-    pub const ALL: [DeviceType; 8] = [
+    pub const ALL: [DeviceType; 9] = [
         DeviceType::Pc,
         DeviceType::Server,
         DeviceType::Router,
@@ -35,6 +36,7 @@ impl DeviceType {
         DeviceType::Switch,
         DeviceType::Hub,
         DeviceType::Internet,
+        DeviceType::PrivateEndpoint,
     ];
 
     pub fn label(&self) -> &'static str {
@@ -47,6 +49,7 @@ impl DeviceType {
             DeviceType::Switch => "L2スイッチ",
             DeviceType::Hub => "ハブ",
             DeviceType::Internet => "インターネット(外部)",
+            DeviceType::PrivateEndpoint => "プライベートエンドポイント",
         }
     }
     pub fn prefix(&self) -> &'static str {
@@ -59,6 +62,7 @@ impl DeviceType {
             DeviceType::Switch => "SW",
             DeviceType::Hub => "HUB",
             DeviceType::Internet => "NET",
+            DeviceType::PrivateEndpoint => "PE",
         }
     }
     pub fn layer(&self) -> &'static str {
@@ -77,6 +81,7 @@ impl DeviceType {
             DeviceType::Switch | DeviceType::L3Switch => (8, "Fa0/"),
             DeviceType::Hub => (4, "p"),
             DeviceType::Internet => (2, "wan"),
+            DeviceType::PrivateEndpoint => (1, "eth"),
         }
     }
     pub fn port_name(&self, i: usize) -> String {
@@ -135,7 +140,9 @@ pub struct Ctx {
     pub logs: Vec<(Layer, String)>,
     pub bridge_out: Vec<BridgeOut>,
     pub(crate) bridge_device: Option<DeviceId>,
-    pub(crate) internet: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    pub(crate) bridge_ids: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    pub(crate) internet_egress: bool,
+    pub(crate) private_endpoints: Option<std::sync::Arc<[BoundPrivateEndpoint]>>,
 }
 
 impl Ctx {
@@ -194,6 +201,10 @@ impl Device {
                     }
                     node.services = Services { http: true, ..Default::default() };
                 }
+                DeviceType::PrivateEndpoint => {
+                    node.ifaces.push(L3Iface::physical(&ports[0].name, 0, ports[0].mac));
+                    node.private_endpoint = Some(crate::bridge::PrivateEndpoint::default());
+                }
                 _ => {
                     node.ifaces.push(L3Iface::physical(&ports[0].name, 0, ports[0].mac));
                     node.services = Services { telnet: true, ..Default::default() };
@@ -202,6 +213,29 @@ impl Device {
             node
         });
         Device { id, name, dtype, pos, ports, switch, ip }
+    }
+
+    pub(crate) fn active_private_endpoints(&self) -> Vec<BoundPrivateEndpoint> {
+        let Some(ip) = &self.ip else { return Vec::new() };
+        let dedicated = if self.dtype == DeviceType::PrivateEndpoint {
+            ip.primary_ip().zip(ip.private_endpoint)
+                .map(|(ip, service)| BoundPrivateEndpoint { ip, service })
+        } else {
+            None
+        };
+        let mut active: Vec<BoundPrivateEndpoint> = Vec::new();
+        for bind in dedicated.into_iter().chain(ip.bound_private_endpoints.iter().copied()) {
+            if bind.service.is_valid() && ip.ifaces.iter().any(|iface| {
+                iface.enabled
+                    && iface.port.is_none_or(|port| self.ports.get(port).is_some_and(|p| p.enabled))
+                    && iface.addr.is_some_and(|cidr| cidr.addr == bind.ip && !bind.ip.is_unspecified()
+                        && !bind.ip.is_multicast() && !bind.ip.is_broadcast()
+                        && (cidr.prefix >= 31 || cidr.broadcast() != bind.ip))
+            }) && !active.iter().any(|existing| existing.matches(bind.socket(), bind.service.protocol)) {
+                active.push(bind);
+            }
+        }
+        active
     }
 
     pub fn add_port(&mut self) -> usize {

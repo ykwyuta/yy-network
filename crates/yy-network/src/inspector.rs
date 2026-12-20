@@ -1,11 +1,11 @@
 use crate::app::{InspectorTab, Selection, YyApp};
 use crate::lock;
+use crate::util::Edits;
 use eframe::egui::{self, Color32, RichText};
 use netsim_core::acl::{Acl, AclAction, AclProto, AclRule};
 use netsim_core::addr::Ipv4Cidr;
 use netsim_core::ipv6::{Ipv6Cidr, StaticRoute6};
-use std::net::Ipv6Addr;
-use netsim_core::bridge::BridgeMapping;
+use netsim_core::bridge::{BoundPrivateEndpoint, BridgeMapping, PrivateEndpoint};
 use netsim_core::device::{DeviceId, DeviceType};
 use netsim_core::ipnode::{DhcpPool, IpNode, L3Iface, StaticRoute};
 use netsim_core::nat::{NatProto, NatSide, PortForward};
@@ -14,7 +14,7 @@ use netsim_core::resolver::{DnsRecord, DnsTrustAnchor, RecordType};
 use netsim_core::stp::StpMode;
 use netsim_core::switch::PortMode;
 use netsim_core::{fmt_time, MS};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use std::str::FromStr;
 
 /// Actions that need the whole network (run after the device borrow ends).
@@ -388,6 +388,28 @@ fn config(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, p
     }
 }
 
+fn private_endpoint_fields(ui: &mut egui::Ui, edits: &mut Edits, key: &str, endpoint: &mut PrivateEndpoint) {
+    ui.checkbox(&mut endpoint.enabled, "中継を有効にする");
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt(("private-endpoint-protocol", key))
+            .selected_text(endpoint.protocol.name().to_uppercase())
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut endpoint.protocol, NatProto::Tcp, "TCP");
+                ui.selectable_value(&mut endpoint.protocol, NatProto::Udp, "UDP");
+            });
+        ui.label("仮想側ポート");
+        ui.add(egui::DragValue::new(&mut endpoint.port).range(1..=65535));
+    });
+    ui.horizontal(|ui| {
+        ui.label("実宛先");
+        edits.field::<SocketAddrV4>(ui, key, endpoint.target.to_string(), 145.0, "127.0.0.1:8080", |target| {
+            if let Some(target) = target {
+                endpoint.target = target;
+            }
+        });
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ip_config(
     app: &mut YyApp,
@@ -403,6 +425,56 @@ fn ip_config(
     let edits = &mut app.edits;
     let is_router = matches!(dtype, DeviceType::Router | DeviceType::Firewall | DeviceType::L3Switch | DeviceType::Internet);
     let acl_names: Vec<String> = ip.acls.iter().map(|a| a.name.clone()).collect();
+
+    if dtype == DeviceType::PrivateEndpoint {
+        let endpoint = ip.private_endpoint.get_or_insert_with(Default::default);
+        ui.heading("外部サービス");
+        private_endpoint_fields(ui, edits, &format!("pe-target{id}"), endpoint);
+        ui.label(RichText::new("仮想側からは、この機器の IPv4 アドレスと上のポートで接続します。中継には「外部接続」の有効化が必要です。").small().weak());
+    } else {
+        let mut addresses: Vec<_> = ip.ifaces.iter()
+            .filter(|iface| iface.enabled)
+            .filter_map(|iface| iface.addr.map(|cidr| cidr.addr))
+            .collect();
+        addresses.sort_unstable();
+        addresses.dedup();
+        egui::CollapsingHeader::new("プライベートエンドポイント (既存IP)")
+            .default_open(!ip.bound_private_endpoints.is_empty())
+            .show(ui, |ui| {
+                let mut remove = None;
+                for (index, bind) in ip.bound_private_endpoints.iter_mut().enumerate() {
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("仮想 IPv4");
+                            egui::ComboBox::from_id_salt(("private-endpoint-ip", id, index))
+                                .selected_text(bind.ip.to_string())
+                                .show_ui(ui, |ui| {
+                                    for &addr in &addresses {
+                                        ui.selectable_value(&mut bind.ip, addr, addr.to_string());
+                                    }
+                                });
+                            if ui.small_button("削除").clicked() {
+                                remove = Some(index);
+                            }
+                        });
+                        if !addresses.contains(&bind.ip) {
+                            ui.label("この IPv4 は現在この機器に割り当てられていません。");
+                        }
+                        private_endpoint_fields(ui, edits, &format!("pe-shared-{id}-{index}"), &mut bind.service);
+                    });
+                }
+                if let Some(index) = remove {
+                    ip.bound_private_endpoints.remove(index);
+                    edits.clear();
+                }
+                if ui.add_enabled(!addresses.is_empty(), egui::Button::new("＋ ポート追加")).clicked() {
+                    ip.bound_private_endpoints.push(BoundPrivateEndpoint {
+                        ip: addresses[0],
+                        service: PrivateEndpoint { port: 8080, ..Default::default() },
+                    });
+                }
+            });
+    }
 
     egui::CollapsingHeader::new(RichText::new("IPインターフェース (L3)").strong()).default_open(true).show(ui, |ui| {
         let mut remove = None;

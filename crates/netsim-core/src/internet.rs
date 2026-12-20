@@ -5,6 +5,7 @@ use crate::bridge::{BridgeOut, UdpFlow, UdpTarget};
 use crate::device::Ctx;
 use crate::ipnode::IpNode;
 use crate::network::Layer;
+use crate::nat::NatProto;
 use crate::packet::{
     IpPayload, Ipv4Packet, TcpFlags, TcpSegment, UdpDatagram, PROTO_TCP, PROTO_UDP,
 };
@@ -12,7 +13,7 @@ use crate::tcp::{self, ConnKey, TcpConn};
 use crate::terminal::CommandSink;
 use crate::{SimTime, SEC};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::Ordering;
 
 const SESSION_TIMEOUT: SimTime = 60 * SEC;
@@ -32,6 +33,7 @@ struct PendingTcp {
     id: u64,
     syn: TcpSegment,
     started: SimTime,
+    target: SocketAddrV4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,10 +63,7 @@ fn accepts_outside(ip: Ipv4Addr) -> bool {
 impl IpNode {
     /// Called only after forwarding found no route on the simulated side.
     pub(crate) fn internet_egress(&mut self, ctx: &mut Ctx, packet: &Ipv4Packet) -> bool {
-        let (Some(device), Some(ids)) = (ctx.bridge_device, ctx.internet.clone()) else {
-            return false;
-        };
-        if !self.bridge_egress
+        if !ctx.internet_egress
             || !matches!(packet.payload.proto(), PROTO_TCP | PROTO_UDP)
             || !accepts_outside(packet.src)
             || !accepts_outside(packet.dst)
@@ -81,6 +80,30 @@ impl IpNode {
             &reassembled
         } else {
             packet
+        };
+        self.socket_egress(ctx, p, None)
+    }
+
+    pub(crate) fn private_endpoint_input(&mut self, ctx: &mut Ctx, p: &Ipv4Packet) -> bool {
+        let Some(bindings) = &ctx.private_endpoints else { return false };
+        if !accepts_outside(p.src) {
+            return false;
+        }
+        let (protocol, port) = match &p.payload {
+            IpPayload::Tcp(s) => (NatProto::Tcp, s.dst_port),
+            IpPayload::Udp(u) => (NatProto::Udp, u.dst_port),
+            _ => return false,
+        };
+        let server = SocketAddrV4::new(p.dst, port);
+        let Some(binding) = bindings.iter().find(|bind| bind.matches(server, protocol)) else {
+            return false;
+        };
+        self.socket_egress(ctx, p, Some(binding.service.target))
+    }
+
+    fn socket_egress(&mut self, ctx: &mut Ctx, p: &Ipv4Packet, target: Option<SocketAddrV4>) -> bool {
+        let (Some(device), Some(ids)) = (ctx.bridge_device, ctx.bridge_ids.clone()) else {
+            return false;
         };
         match &p.payload {
             IpPayload::Tcp(s) => {
@@ -102,13 +125,15 @@ impl IpNode {
                         return true;
                     }
                     let id = ids.fetch_add(1, Ordering::Relaxed);
-                    let target = SocketAddrV4::new(p.dst, s.dst_port);
+                    let server = SocketAddrV4::new(p.dst, s.dst_port);
+                    let target = target.unwrap_or(server);
                     self.rt.internet.pending_tcp.insert(
                         key,
                         PendingTcp {
                             id,
                             syn: s.clone(),
                             started: ctx.now,
+                            target,
                         },
                     );
                     ctx.log(
@@ -119,6 +144,7 @@ impl IpNode {
                         conn_id: id,
                         device,
                         client: SocketAddrV4::new(p.src, s.src_port),
+                        server,
                         target,
                     });
                 } else if s.flags.has(TcpFlags::RST) {
@@ -135,17 +161,20 @@ impl IpNode {
                 if u.dst_port == 0 || u.src_port == 0 || u.payload.len() > 65_507 {
                     return false;
                 }
+                let server = SocketAddrV4::new(p.dst, u.dst_port);
                 let flow = UdpFlow {
                     device,
                     client: SocketAddrV4::new(p.src, u.src_port),
-                    server: SocketAddrV4::new(p.dst, u.dst_port),
+                    server,
+                    target: target.unwrap_or(server),
                 };
                 ctx.log(
                     Layer::App,
                     format!(
-                        "外向きUDP: {} → {} ({} bytes)",
+                        "外向きUDP: {} → {} / 実宛先 {} ({} bytes)",
                         flow.client,
                         flow.server,
+                        flow.target,
                         u.payload.len()
                     ),
                 );
@@ -194,7 +223,7 @@ impl IpNode {
         self.send_tcp(ctx, key, syn_ack);
         ctx.log(
             Layer::App,
-            format!("外向きTCP: 実ソケット {}:{} に接続", key.0, key.1),
+            format!("外向きTCP: 実ソケット {} に接続", pending.target),
         );
         true
     }
@@ -373,8 +402,14 @@ impl IpNode {
 
     pub(crate) fn internet_tick(&mut self, ctx: &mut Ctx) {
         let now = ctx.now;
-        if !self.bridge_egress && ctx.bridge_device.is_some() {
-            self.close_bridge_tcp(ctx, true);
+        let bindings = ctx.private_endpoints.clone();
+        let private_tcp = |key: &ConnKey| {
+            bindings.as_deref().unwrap_or_default().iter().any(|bind| {
+                bind.service.protocol == NatProto::Tcp && key.0 == IpAddr::V4(bind.ip) && key.1 == bind.service.port
+            })
+        };
+        if !ctx.internet_egress && ctx.bridge_device.is_some() {
+            self.close_bridge_tcp(ctx, |key, outbound| outbound && !private_tcp(key));
         }
         self.rt
             .internet
@@ -385,18 +420,14 @@ impl IpNode {
             .internet
             .pending_tcp
             .iter()
-            .filter(|(_, p)| {
-                !self.bridge_egress
-                    || ctx.internet.is_none()
+            .filter(|(key, p)| {
+                (!ctx.internet_egress && !private_tcp(key))
                     || now.saturating_sub(p.started) >= TCP_PENDING_TIMEOUT
             })
             .map(|(&key, _)| key)
             .collect();
         for key in expired {
-            if let Some(state) = self.rt.internet.pending_tcp.remove(&key) {
-                ctx.bridge_out.push(BridgeOut::Close { conn_id: state.id });
-                self.refuse_internet_tcp(ctx, key, &state.syn, "接続待ちが終了しました");
-            }
+            self.cancel_pending_tcp(ctx, key, "接続待ちが終了しました");
         }
         let expired: Vec<_> = self
             .rt
@@ -424,16 +455,32 @@ impl IpNode {
         for (key, state) in pending {
             self.refuse_internet_tcp(ctx, key, &state.syn, "外部接続が無効になりました");
         }
-        self.close_bridge_tcp(ctx, false);
+        self.close_bridge_tcp(ctx, |_, _| true);
     }
 
-    fn close_bridge_tcp(&mut self, ctx: &mut Ctx, outbound_only: bool) {
+    pub(crate) fn disconnect_private_tcp(&mut self, ctx: &mut Ctx, server: SocketAddrV4) {
+        let matches = |key: &ConnKey| key.0 == IpAddr::V4(*server.ip()) && key.1 == server.port();
+        let pending: Vec<_> = self.rt.internet.pending_tcp.keys().copied().filter(matches).collect();
+        for key in pending {
+            self.cancel_pending_tcp(ctx, key, "プライベートエンドポイントの設定が変更されました");
+        }
+        self.close_bridge_tcp(ctx, |key, outbound| outbound && matches(key));
+    }
+
+    fn cancel_pending_tcp(&mut self, ctx: &mut Ctx, key: ConnKey, reason: &str) {
+        if let Some(state) = self.rt.internet.pending_tcp.remove(&key) {
+            ctx.bridge_out.push(BridgeOut::Close { conn_id: state.id });
+            self.refuse_internet_tcp(ctx, key, &state.syn, reason);
+        }
+    }
+
+    fn close_bridge_tcp(&mut self, ctx: &mut Ctx, close: impl Fn(&ConnKey, bool) -> bool) {
         let keys: Vec<_> = self
             .rt
             .conns
             .iter()
             .filter_map(|(&key, (_, app))| {
-                matches!(app, App::Bridge { outbound, .. } if !outbound_only || *outbound)
+                matches!(app, App::Bridge { outbound, .. } if close(&key, *outbound))
                     .then_some(key)
             })
             .collect();
