@@ -98,7 +98,8 @@ fn overview(_app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network) {
     ui.label("「インターネット(外部)」機器の設定で、実PCの待受ポートと仮想ネットワーク内の宛先を対応付けます。上部の「外部接続」をONにすると、ブラウザや telnet からの通信が仮想インターネット → NATルータ → サーバ と仮想ネットワーク内をTCPセグメントとして流れます。");
     let maps = net.bridge_mappings();
     for (_, _, m) in maps.iter().filter(|(_, _, m)| m.enabled) {
-        let host = if m.bind_all { "<このPCのIP>" } else { "localhost" };
+        let lan = crate::local_ip().map(|i| i.to_string()).unwrap_or_else(|| "<このPCのIP>".into());
+        let host = if m.bind_all { lan.as_str() } else { "localhost" };
         let ex = match m.target_port {
             8080 | 80 => format!("ブラウザで http://{host}:{}/", m.listen_port),
             23 | 2323 => format!("telnet {host} {}", m.listen_port),

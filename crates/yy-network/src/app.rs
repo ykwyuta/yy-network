@@ -68,6 +68,12 @@ pub struct YyApp {
     pub files: crate::files::FileIo,
     /// UI time of the previous frame (web: the simulation runs in the UI loop).
     last_frame: Option<f64>,
+    /// Android: show / hide the on-screen keyboard.
+    pub soft_keyboard: Option<Box<dyn Fn(bool)>>,
+    kb_shown: bool,
+    pub show_palette: bool,
+    pub show_inspector: bool,
+    pub show_trace: bool,
 }
 
 impl YyApp {
@@ -112,6 +118,11 @@ impl YyApp {
             stp_vlan: 1,
             files: Default::default(),
             last_frame: None,
+            soft_keyboard: None,
+            kb_shown: false,
+            show_palette: true,
+            show_inspector: true,
+            show_trace: true,
         }
     }
 
@@ -208,6 +219,9 @@ impl YyApp {
             });
             ui.menu_button("表示", |ui| {
                 ui.checkbox(&mut self.show_labels, "IPアドレス/ポート名を表示");
+                ui.checkbox(&mut self.show_palette, "左パネル (ツール)");
+                ui.checkbox(&mut self.show_inspector, "右パネル (設定・状態)");
+                ui.checkbox(&mut self.show_trace, "下パネル (パケット・ログ)");
                 ui.horizontal(|ui| {
                     ui.label("STP表示VLAN (PVST+)");
                     ui.add(egui::DragValue::new(&mut self.stp_vlan).range(1..=4094));
@@ -299,10 +313,11 @@ impl YyApp {
             "「インターネット(外部)」機器に外部公開ポートを設定すると、実PCのブラウザやtelnetから仮想ネットワークに接続できます。".to_string()
         } else {
             let mut t = String::from("実PCのポート → 仮想ネットワーク:\n");
+            let lan = crate::local_ip().map(|i| i.to_string()).unwrap_or("0.0.0.0".into());
             for (_, _, m) in &maps {
                 t.push_str(&format!(
                     "  {}:{} → {}:{}{}\n",
-                    if m.bind_all { "0.0.0.0" } else { "127.0.0.1" },
+                    if m.bind_all { lan.as_str() } else { "127.0.0.1" },
                     m.listen_port,
                     m.target_ip,
                     m.target_port,
@@ -389,7 +404,7 @@ impl eframe::App for YyApp {
             }
         }
         self.sync_bridge();
-        if let Some(r) = self.files.poll() {
+        if let Some(r) = self.files.ui(&ctx) {
             self.opened(r);
         }
         if crate::WEB {
@@ -416,20 +431,38 @@ impl eframe::App for YyApp {
                 }
             });
         });
-        egui::Panel::left("palette").resizable(false).default_size(170.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| self.palette(ui));
-        });
-        egui::Panel::right("inspector").resizable(true).default_size(400.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                crate::inspector::show(self, ui);
+        // narrow screens (phones): smaller side panels
+        let narrow = ctx.content_rect().width() < 1000.0;
+        if self.show_palette {
+            egui::Panel::left("palette").resizable(false).default_size(if narrow { 140.0 } else { 170.0 }).show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.palette(ui));
             });
-        });
-        egui::Panel::bottom("trace").resizable(true).default_size(290.0).show(ui, |ui| {
-            crate::trace_view::show(self, ui);
-        });
+        }
+        if self.show_inspector {
+            egui::Panel::right("inspector").resizable(true).default_size(if narrow { 300.0 } else { 400.0 }).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    crate::inspector::show(self, ui);
+                });
+            });
+        }
+        if self.show_trace {
+            egui::Panel::bottom("trace").resizable(true).default_size(if narrow { 180.0 } else { 290.0 }).show(ui, |ui| {
+                crate::trace_view::show(self, ui);
+            });
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             crate::canvas::show(self, ui);
         });
+
+        // Android has no hardware keyboard: open the on-screen one while a
+        // text field has focus
+        if let Some(kb) = &self.soft_keyboard {
+            let want = ctx.egui_wants_keyboard_input();
+            if want != self.kb_shown {
+                kb(want);
+                self.kb_shown = want;
+            }
+        }
 
         let (running, busy) = {
             let s = lock(&self.shared);

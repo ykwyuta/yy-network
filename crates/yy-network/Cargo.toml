@@ -1,22 +1,28 @@
 [package]
 name = "yy-network"
-description = "Network design & packet-flow emulator (Windows desktop app and WebAssembly, pure Rust)"
+description = "Network design & packet-flow emulator (Windows desktop app, WebAssembly and Android, pure Rust)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 netsim-core = { path = "../netsim-core" }
-rfd = "0.18"
 serde.workspace = true
 serde_json.workspace = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
 eframe = { version = "0.38", features = ["glow"] }
+rfd = "0.18"
+
+# Android: NativeActivity (no Java code). accesskit / clipboard / system
+# fonts are not available with it.
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
 
 # Web version: WebGL (glow) renderer, no external-connection bridge.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+rfd = "0.18"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"

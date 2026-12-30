@@ -4482,6 +4482,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "yy-network-android"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "winit",
+ "yy-network",
+]
+
+[[package]]
 name = "zbus"
 version = "5.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

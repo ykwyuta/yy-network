@@ -30,6 +30,12 @@ pub fn install_fonts(ctx: &egui::Context, font: Option<Vec<u8>>) {
         ("/usr/share/fonts/truetype/fonts-japanese-gothic.ttf", 0),
         ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
         ("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", 0),
+        // Android
+        ("/system/fonts/NotoSansCJK-Regular.ttc", 0),
+        ("/system/fonts/NotoSansJP-Regular.otf", 0),
+        ("/system/fonts/DroidSansJapanese.ttf", 0),
+        ("/system/fonts/DroidSansFallback.ttf", 0),
+        ("/system/fonts/NotoSansCJKjp-Regular.otf", 0),
     ];
     for (path, index) in candidates {
         if let Ok(bytes) = std::fs::read(path) {

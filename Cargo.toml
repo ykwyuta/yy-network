@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/netsim-core", "crates/yy-network"]
+members = ["crates/netsim-core", "crates/yy-network", "crates/yy-network-android"]
+# the Android crate only has code for target_os = "android" (built with cargo-ndk)
+default-members = ["crates/netsim-core", "crates/yy-network"]
 
 [workspace.package]
 version = "0.1.0"

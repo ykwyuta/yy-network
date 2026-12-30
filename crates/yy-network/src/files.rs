@@ -1,5 +1,6 @@
 //! Opening and saving files: native file dialogs on the desktop, the
-//! browser's file picker and downloads in the web version.
+//! browser's file picker and downloads in the web version, and the app's
+//! own storage folder on Android (no system file dialog there).
 
 use std::path::PathBuf;
 
@@ -10,12 +11,16 @@ pub type Opened = Result<(String, Option<PathBuf>, String), String>;
 pub struct FileIo {
     #[cfg(target_arch = "wasm32")]
     pending: std::rc::Rc<std::cell::RefCell<Option<Opened>>>,
+    /// Android: folder for saved networks and captures.
+    pub data_dir: Option<PathBuf>,
+    /// Android: the file list shown by "open".
+    browse: Option<Vec<PathBuf>>,
 }
 
 impl FileIo {
     /// Let the user pick a network (.json). The desktop returns the result at
     /// once; the web version delivers it later through [`FileIo::poll`].
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     pub fn open_json(&mut self) -> Option<Opened> {
         let p = rfd::FileDialog::new().add_filter("yy-network", &["json"]).pick_file()?;
         Some(std::fs::read_to_string(&p).map(|t| (p.display().to_string(), Some(p), t)).map_err(|e| e.to_string()))
@@ -35,20 +40,58 @@ impl FileIo {
         None
     }
 
-    /// A file picked earlier has been read (web version).
-    pub fn poll(&mut self) -> Option<Opened> {
+    /// Android: list the saved networks; the choice is made in [`FileIo::ui`].
+    #[cfg(target_os = "android")]
+    pub fn open_json(&mut self) -> Option<Opened> {
+        let dir = self.data_dir.clone()?;
+        let mut v: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect())
+            .unwrap_or_default();
+        v.sort();
+        self.browse = Some(v);
+        None
+    }
+
+    /// Show pending file UI (Android picker) and return a file that has
+    /// been read since the last frame (web / Android).
+    pub fn ui(&mut self, ctx: &eframe::egui::Context) -> Option<Opened> {
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = ctx;
             return self.pending.borrow_mut().take();
         }
         #[allow(unreachable_code)]
-        None
+        {
+            let list = self.browse.as_ref()?;
+            let mut chosen = None;
+            let mut open = true;
+            eframe::egui::Window::new("ネットワークを開く").collapsible(false).open(&mut open).show(ctx, |ui| {
+                if let Some(d) = &self.data_dir {
+                    ui.label(eframe::egui::RichText::new(format!("保存先: {}", d.display())).small().weak());
+                }
+                if list.is_empty() {
+                    ui.label("保存されたネットワークはまだありません。");
+                }
+                for p in list {
+                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    if ui.button(&name).clicked() {
+                        chosen = Some(p.clone());
+                    }
+                }
+            });
+            if !open {
+                self.browse = None;
+            }
+            let p = chosen?;
+            self.browse = None;
+            Some(std::fs::read_to_string(&p).map(|t| (p.display().to_string(), Some(p), t)).map_err(|e| e.to_string()))
+        }
     }
 
     /// Save `bytes`. Desktop: to `path` unless `ask` or no path yet, else
     /// through a save dialog. Web: offered as a download named `name`.
     /// Returns (where it went, the path to remember) or None if cancelled.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     pub fn save(
         &mut self,
         name: &str,
@@ -60,6 +103,33 @@ impl FileIo {
         let p = match path {
             Some(p) if !ask => p,
             _ => rfd::FileDialog::new().add_filter(filter.0, &[filter.1]).set_file_name(name).save_file()?,
+        };
+        Some(std::fs::write(&p, bytes).map(|_| (p.display().to_string(), Some(p))).map_err(|e| e.to_string()))
+    }
+
+    /// Android: into the app's storage folder; "save as" picks a new name.
+    #[cfg(target_os = "android")]
+    pub fn save(
+        &mut self,
+        name: &str,
+        _filter: (&str, &str),
+        bytes: &[u8],
+        path: Option<PathBuf>,
+        ask: bool,
+    ) -> Option<Result<(String, Option<PathBuf>), String>> {
+        let Some(dir) = self.data_dir.clone() else { return Some(Err("保存先フォルダがありません".into())) };
+        let p = match path {
+            Some(p) if !ask => p,
+            _ => {
+                let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+                let mut p = dir.join(name);
+                let mut k = 2;
+                while ask && p.exists() {
+                    p = dir.join(format!("{stem}-{k}.{ext}"));
+                    k += 1;
+                }
+                p
+            }
         };
         Some(std::fs::write(&p, bytes).map(|_| (p.display().to_string(), Some(p))).map_err(|e| e.to_string()))
     }
