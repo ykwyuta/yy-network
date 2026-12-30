@@ -11,6 +11,7 @@
 
 ブラウザで動く **WebAssembly 版** もあります (下記「Web 版」)。Web 版は実 PC との
 外部接続 (仮想 NAT 経由の公開) を省いたもので、それ以外のエミュレーションはデスクトップ版と同じです。
+**Android 版** (下記) は外部接続も含めてデスクトップ版と同じ機能を持ちます。
 
 ## 主な機能
 
@@ -143,6 +144,32 @@ python3 -m http.server -d web/dist 8000            # http://localhost:8000/ を�
 * 描画は WebGL2 (glow)。シミュレーションはブラウザの描画ループの中で進むため、タブが裏に回っている間は止まります。
 * GitHub Actions が Web 版もビルドし、`yy-network-web` という成果物として保存します。
 
+## Android 版
+
+同じ GUI を Android (8.0 / API 26 以上) で動かせます。Web 版と違い**外部接続 (仮想 NAT 経由の公開) も使えます**。
+
+* 「外部接続」を ON にすると、スマホ自身のブラウザで `http://localhost:8080/` を開くと仮想ネットワーク内の Web サーバに届きます。
+* インターネット機器の外部公開設定で「全IF」を ON にすると、同じ Wi-Fi にいる PC などから `http://<スマホのIP>:8080/` で接続できます
+  (スマホの IP は上部の「外部接続」ボタンのツールチップと右パネルの説明に表示されます)。
+* Android ではアプリが前面にある間だけ動きます。1024 未満のポートは待ち受けできません。
+* 保存したネットワークと pcap はアプリのフォルダ (`Android/data/io.github.ykwyuta.yynetwork/files`) に入り、
+  「開く」でその一覧から選びます。テキスト欄をタップすると画面キーボードが開きます。
+* 画面が狭いときは「表示」メニューで左・右・下のパネルを隠せます。
+
+ビルド (Android SDK・NDK が必要):
+
+```bash
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-ndk
+export ANDROID_HOME=...  ANDROID_NDK_HOME=...
+android/build.sh          # → android/app/build/outputs/apk/release/app-release.apk
+adb install android/app/build/outputs/apk/release/app-release.apk
+```
+
+* Java/Kotlin のコードは無く、`android.app.NativeActivity` が Rust のライブラリ `libyy_network_android.so` を読み込みます (描画は OpenGL ES)。
+* APK はデバッグ鍵で署名されているので、そのままサイドロードできます (ストア配布には独自の署名設定が必要です)。
+* GitHub Actions が APK をビルドし、`yy-network-android` という成果物として保存します。
+
 ## 使い方
 
 | 操作 | 方法 |
@@ -172,12 +199,14 @@ crates/
     network.rs   離散イベントシミュレータ (イベントキュー, リンク, トレース, ログ)
     bridge.rs    実 TCP ソケット ⇄ 仮想ネットワークの中継
     pcap.rs presets.rs
-  yy-network/    Windows デスクトップアプリ / Web 版 (eframe/egui)
-    files.rs     ファイルを開く・保存 (デスクトップ: ダイアログ / Web: ファイル選択とダウンロード)
+  yy-network/    GUI ライブラリ + Windows デスクトップアプリ (eframe/egui)。Web 版・Android 版も共通
+    files.rs     ファイルを開く・保存 (デスクトップ: ダイアログ / Web: ファイル選択とダウンロード / Android: アプリのフォルダ)
+  yy-network-android/  Android の入口 (android_main)
 web/             Web 版のページ (index.html) とビルドスクリプト
+android/         Android の Gradle プロジェクト (NativeActivity) とビルドスクリプト
 ```
 
-デスクトップ版ではシミュレーションは別スレッドで進み、GUI を最小化していても外部からの接続を処理し続けます。
+デスクトップ版・Android 版ではシミュレーションは別スレッドで進み、GUI を最小化していても外部からの接続を処理し続けます。
 
 ## 現時点の制限
 
