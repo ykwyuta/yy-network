@@ -85,6 +85,11 @@ impl Default for BridgeRuntime {
 impl BridgeRuntime {
     /// Start/stop listener threads so that they match `wanted`.
     pub fn sync(&mut self, wanted: &[(DeviceId, usize, BridgeMapping)]) {
+        if cfg!(target_arch = "wasm32") {
+            // no OS sockets or threads in the browser: the bridge is a
+            // desktop-only feature
+            return;
+        }
         // stop listeners that are no longer wanted or changed
         let keys: Vec<_> = self.listeners.keys().copied().collect();
         for k in keys {

@@ -5,9 +5,19 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
-/// Load a Japanese font from the OS so that the UI renders correctly
-/// (Windows ships Yu Gothic / Meiryo / MS Gothic).
-pub fn install_fonts(ctx: &egui::Context) {
+/// Install a Japanese font so that the UI renders correctly: `font` is
+/// given by the web version (downloaded next to the page); the desktop
+/// version loads one from the OS (Windows ships Yu Gothic / Meiryo / MS Gothic).
+pub fn install_fonts(ctx: &egui::Context, font: Option<Vec<u8>>) {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(bytes) = font {
+        fonts.font_data.insert("jp".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(fam).or_default().push("jp".into());
+        }
+        ctx.set_fonts(fonts);
+        return;
+    }
     let candidates: &[(&str, u32)] = &[
         (r"C:\Windows\Fonts\YuGothM.ttc", 0),
         (r"C:\Windows\Fonts\meiryo.ttc", 0),
@@ -21,7 +31,6 @@ pub fn install_fonts(ctx: &egui::Context) {
         ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
         ("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", 0),
     ];
-    let mut fonts = egui::FontDefinitions::default();
     for (path, index) in candidates {
         if let Ok(bytes) = std::fs::read(path) {
             let mut data = egui::FontData::from_owned(bytes);

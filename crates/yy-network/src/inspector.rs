@@ -89,6 +89,12 @@ fn overview(_app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network) {
     }
     ui.add_space(6.0);
     ui.label(RichText::new("外部(実PC)からの接続").strong());
+    if crate::WEB {
+        ui.label("Web版ではブラウザから実PCのポートを開けないため、仮想NAT経由の外部公開は使えません (デスクトップ版の機能です)。仮想ネットワーク内の通信はすべてデスクトップ版と同じように動きます。");
+        ui.add_space(6.0);
+        ui.label(format!("機器 {} 台 / ケーブル {} 本", net.devices.len(), net.links.len()));
+        return;
+    }
     ui.label("「インターネット(外部)」機器の設定で、実PCの待受ポートと仮想ネットワーク内の宛先を対応付けます。上部の「外部接続」をONにすると、ブラウザや telnet からの通信が仮想インターネット → NATルータ → サーバ と仮想ネットワーク内をTCPセグメントとして流れます。");
     let maps = net.bridge_mappings();
     for (_, _, m) in maps.iter().filter(|(_, _, m)| m.enabled) {
@@ -685,7 +691,10 @@ fn ip_config(
         });
     }
 
-    if dtype == DeviceType::Internet {
+    if dtype == DeviceType::Internet && crate::WEB {
+        ui.label(RichText::new("外部公開 (実PC ⇄ 仮想ネットワーク) はデスクトップ版のみの機能です。").small().weak());
+    }
+    if dtype == DeviceType::Internet && !crate::WEB {
         let edits = &mut app.edits;
         egui::CollapsingHeader::new(RichText::new("外部公開 (実PC ⇄ 仮想ネットワーク)").strong()).default_open(true).show(ui, |ui| {
             ui.label(RichText::new("実PCの待受ポートに来たTCP接続を、この機器から仮想ネットワーク内の宛先へのTCP接続として中継します。宛先は通常、NATルータの outside アドレス + ポートフォワードのポートです。").small().weak());

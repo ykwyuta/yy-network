@@ -9,6 +9,9 @@
 
 ![screenshot](docs/screenshot.png)
 
+ブラウザで動く **WebAssembly 版** もあります (下記「Web 版」)。Web 版は実 PC との
+外部接続 (仮想 NAT 経由の公開) を省いたもので、それ以外のエミュレーションはデスクトップ版と同じです。
+
 ## 主な機能
 
 | 層 | 再現している動作 |
@@ -120,6 +123,26 @@ cargo build --release
 * 描画は既定で wgpu (DirectX 12 / Vulkan)。環境によって問題がある場合は環境変数 `YYNET_RENDERER=glow` で OpenGL に切り替えられます。
 * エンジン単体のテスト: `cargo test -p netsim-core` (外部接続は実ソケットを使って検証しています)
 
+## Web 版 (WebAssembly)
+
+同じ GUI をブラウザで動かせます。ブラウザからは OS のソケットを開けないため、
+**外部 (実 PC) からの接続機能だけを省いています** (上部バーに「Web版 (外部接続なし)」と表示され、
+インターネット機器の外部公開設定は出ません)。ネットワークの作成・各サンプル・パケットの観察・
+pcap 書き出しはそのまま使えます。ファイルを開くとブラウザのファイル選択、保存と pcap 書き出しはダウンロードになります。
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130   # Cargo.lock の wasm-bindgen と同じ版
+web/build.sh                                       # → web/dist に出力
+python3 -m http.server -d web/dist 8000            # http://localhost:8000/ を開く
+```
+
+* `web/dist` を静的ファイルとしてそのまま置けば公開できます (`file://` では動かないので HTTP で配信してください)。
+* `?preset=ospf` のように URL でサンプルを指定して開けます (名前は「サンプル」メニューの各項目: `stp`, `pvst`, `mstp`, `ospf`, `bgp` など)。
+* 日本語表示用に BIZ UDゴシック (SIL Open Font License 1.1) を `build.sh` がダウンロードして `web/dist/fonts` に置きます。
+* 描画は WebGL2 (glow)。シミュレーションはブラウザの描画ループの中で進むため、タブが裏に回っている間は止まります。
+* GitHub Actions が Web 版もビルドし、`yy-network-web` という成果物として保存します。
+
 ## 使い方
 
 | 操作 | 方法 |
@@ -149,10 +172,12 @@ crates/
     network.rs   離散イベントシミュレータ (イベントキュー, リンク, トレース, ログ)
     bridge.rs    実 TCP ソケット ⇄ 仮想ネットワークの中継
     pcap.rs presets.rs
-  yy-network/    Windows デスクトップアプリ (eframe/egui)
+  yy-network/    Windows デスクトップアプリ / Web 版 (eframe/egui)
+    files.rs     ファイルを開く・保存 (デスクトップ: ダイアログ / Web: ファイル選択とダウンロード)
+web/             Web 版のページ (index.html) とビルドスクリプト
 ```
 
-シミュレーションは別スレッドで進み、GUI を最小化していても外部からの接続を処理し続けます。
+デスクトップ版ではシミュレーションは別スレッドで進み、GUI を最小化していても外部からの接続を処理し続けます。
 
 ## 現時点の制限
 

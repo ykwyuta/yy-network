@@ -65,11 +65,14 @@ pub struct YyApp {
     pub show_labels: bool,
     /// VLAN whose spanning-tree instance the canvas shows (PVST+).
     pub stp_vlan: u16,
+    pub files: crate::files::FileIo,
+    /// UI time of the previous frame (web: the simulation runs in the UI loop).
+    last_frame: Option<f64>,
 }
 
 impl YyApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, shared: SharedRef) -> Self {
-        util::install_fonts(&cc.egui_ctx);
+    pub fn new(cc: &eframe::CreationContext<'_>, shared: SharedRef, font: Option<Vec<u8>>, preset: &str) -> Self {
+        util::install_fonts(&cc.egui_ctx, font);
         cc.egui_ctx.set_theme(egui::Theme::Light);
         cc.egui_ctx.all_styles_mut(|s| {
             s.spacing.item_spacing = egui::vec2(6.0, 4.0);
@@ -97,8 +100,9 @@ impl YyApp {
             follow_trace: true,
             log_layers: Layer::ALL.iter().copied().collect(),
             log_only_selected: false,
-            status: match std::env::var("YYNET_PRESET").ok().and_then(|k| presets::PRESETS.iter().find(|p| p.0 == k)) {
+            status: match presets::PRESETS.iter().find(|p| p.0 == preset) {
                 Some((_, label)) if *label != presets::PRESETS[0].1 => format!("サンプル「{label}」を読み込みました"),
+                _ if crate::WEB => "サンプル「NAT + 外部公開」を読み込みました (Web版: 実PCとの外部接続はデスクトップ版のみ)".into(),
                 _ => "サンプル「NAT + 外部公開」を読み込みました。上部の「外部接続」をONにすると実PCから接続できます。".into(),
             },
             file: None,
@@ -106,6 +110,8 @@ impl YyApp {
             new_subif_vlan: "10".into(),
             show_labels: true,
             stp_vlan: 1,
+            files: Default::default(),
+            last_frame: None,
         }
     }
 
@@ -125,6 +131,9 @@ impl YyApp {
     }
 
     fn sync_bridge(&mut self) {
+        if crate::WEB {
+            return;
+        }
         let mut s = lock(&self.shared);
         let on = s.bridge_on;
         let sig = format!("{on}{:?}", s.net.bridge_mappings());
@@ -147,44 +156,44 @@ impl YyApp {
                 }
                 if ui.button("開く…").clicked() {
                     ui.close();
-                    if let Some(p) = rfd::FileDialog::new().add_filter("yy-network", &["json"]).pick_file() {
-                        match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| Network::from_json(&s)) {
-                            Ok(n) => {
-                                self.replace_network(n);
-                                self.status = format!("{} を開きました", p.display());
-                                self.file = Some(p);
-                            }
-                            Err(e) => self.status = format!("読み込み失敗: {e}"),
-                        }
+                    if let Some(r) = self.files.open_json() {
+                        self.opened(r);
                     }
                 }
-                if ui.button("保存").clicked() {
-                    ui.close();
-                    self.save(false);
-                }
-                if ui.button("名前を付けて保存…").clicked() {
-                    ui.close();
-                    self.save(true);
+                if crate::WEB {
+                    if ui.button("保存 (ダウンロード)").clicked() {
+                        ui.close();
+                        self.save(true);
+                    }
+                } else {
+                    if ui.button("保存").clicked() {
+                        ui.close();
+                        self.save(false);
+                    }
+                    if ui.button("名前を付けて保存…").clicked() {
+                        ui.close();
+                        self.save(true);
+                    }
                 }
                 ui.separator();
                 if ui.button("パケットを pcap で書き出し (Wireshark)…").clicked() {
                     ui.close();
-                    if let Some(p) = rfd::FileDialog::new().add_filter("pcap", &["pcap"]).set_file_name("capture.pcap").save_file() {
-                        let s = lock(&self.shared);
-                        let link = match self.selected {
-                            Selection::Link(l) => Some(l),
-                            _ => None,
-                        };
-                        let res = std::fs::File::create(&p).and_then(|f| {
-                            let mut w = std::io::BufWriter::new(f);
-                            netsim_core::pcap::write_pcap(&mut w, s.net.rt.trace.iter(), link)
-                        });
-                        drop(s);
-                        self.status = match res {
-                            Ok(n) => format!("{n} フレームを {} に書き出しました", p.display()),
-                            Err(e) => format!("書き出し失敗: {e}"),
-                        };
-                    }
+                    let s = lock(&self.shared);
+                    let link = match self.selected {
+                        Selection::Link(l) => Some(l),
+                        _ => None,
+                    };
+                    let mut buf = Vec::new();
+                    let res = netsim_core::pcap::write_pcap(&mut buf, s.net.rt.trace.iter(), link);
+                    drop(s);
+                    self.status = match res {
+                        Ok(n) => match self.files.save("capture.pcap", ("pcap", "pcap"), &buf, None, true) {
+                            Some(Ok((to, _))) => format!("{n} フレームを {to} に書き出しました"),
+                            Some(Err(e)) => format!("書き出し失敗: {e}"),
+                            None => return,
+                        },
+                        Err(e) => format!("書き出し失敗: {e}"),
+                    };
                 }
             });
             ui.menu_button("サンプル", |ui| {
@@ -214,21 +223,28 @@ impl YyApp {
         });
     }
 
-    fn save(&mut self, ask: bool) {
-        let path = if ask || self.file.is_none() {
-            rfd::FileDialog::new().add_filter("yy-network", &["json"]).set_file_name("network.json").save_file()
-        } else {
-            self.file.clone()
-        };
-        if let Some(p) = path {
-            let json = lock(&self.shared).net.to_json();
-            match std::fs::write(&p, json) {
-                Ok(_) => {
-                    self.status = format!("{} に保存しました", p.display());
-                    self.file = Some(p);
-                }
-                Err(e) => self.status = format!("保存失敗: {e}"),
+    fn opened(&mut self, r: crate::files::Opened) {
+        match r.and_then(|(name, path, text)| Network::from_json(&text).map(|n| (name, path, n))) {
+            Ok((name, path, n)) => {
+                self.replace_network(n);
+                self.status = format!("{name} を開きました");
+                self.file = path;
             }
+            Err(e) => self.status = format!("読み込み失敗: {e}"),
+        }
+    }
+
+    fn save(&mut self, ask: bool) {
+        let json = lock(&self.shared).net.to_json();
+        match self.files.save("network.json", ("yy-network", "json"), json.as_bytes(), self.file.clone(), ask) {
+            Some(Ok((to, path))) => {
+                self.status = format!("{to} に保存しました");
+                if path.is_some() {
+                    self.file = path;
+                }
+            }
+            Some(Err(e)) => self.status = format!("保存失敗: {e}"),
+            None => {}
         }
     }
 
@@ -264,6 +280,12 @@ impl YyApp {
             s.net.start_dhcp_clients();
             self.selected_trace = None;
             self.bridge_sig.clear();
+        }
+        if crate::WEB {
+            ui.separator();
+            ui.label(RichText::new("🌐 Web版 (外部接続なし)").weak())
+                .on_hover_text("ブラウザ版は実PCのポートを開けないため、仮想NAT経由の外部公開はデスクトップ版のみです。");
+            return;
         }
         ui.separator();
         let on = s.bridge_on;
@@ -367,6 +389,16 @@ impl eframe::App for YyApp {
             }
         }
         self.sync_bridge();
+        if let Some(r) = self.files.poll() {
+            self.opened(r);
+        }
+        if crate::WEB {
+            // no threads in the browser: the simulation advances once per frame
+            let now = ctx.input(|i| i.time);
+            let dt = self.last_frame.map(|t| now - t).unwrap_or(0.0);
+            self.last_frame = Some(now);
+            crate::step_sim(&mut lock(&self.shared), dt);
+        }
 
         egui::Panel::top("top").show(ui, |ui| {
             self.top_bar(ui);

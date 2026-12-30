@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>yy-network — ネットワーク設計 & 通信エミュレータ (Web版)</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #f4f5f7; }
+  #yy_canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #loading {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    font: 16px system-ui, "Yu Gothic UI", "Hiragino Sans", sans-serif; color: #445;
+  }
+</style>
+</head>
+<body>
+<canvas id="yy_canvas"></canvas>
+<div id="loading">yy-network を読み込み中… (WebAssembly とフォントをダウンロードしています)</div>
+<noscript>JavaScript と WebAssembly を有効にしてください。</noscript>
+<script type="module">
+  import init from "./yy-network.js";
+  init().catch((e) => {
+    document.getElementById("loading").textContent = "起動に失敗しました: " + e;
+  });
+</script>
+</body>
+</html>

@@ -27,3 +27,21 @@ jobs:
         with:
           name: yy-network-windows-x64
           path: target/release/yy-network.exe
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install wasm-bindgen-cli (same version as Cargo.lock)
+        run: |
+          v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
+          cargo install wasm-bindgen-cli --version "$v" --locked
+      - name: Build web version
+        run: web/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yy-network-web
+          path: web/dist

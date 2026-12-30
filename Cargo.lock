@@ -4471,10 +4471,14 @@ name = "yy-network"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "js-sys",
  "netsim-core",
  "rfd",
  "serde",
  "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
