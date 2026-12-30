@@ -72,20 +72,30 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     }
 }
 
-fn overview(_app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network) {
+fn overview(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network) {
     ui.heading("yy-network");
     ui.label("ネットワーク機器の L1〜L7 の動作を再現し、パケットが1ホップずつどう処理されるかを観察できるエミュレータです。");
     ui.add_space(6.0);
     ui.label(RichText::new("使い方").strong());
-    for t in [
+    let touch_help = [
+        "1. 上の「＋機器」で種類を選び、キャンバスをタップして配置",
+        "2. 🔌 を選び、機器を2つ順にタップしてケーブル接続 (🗑 で削除)",
+        "3. 機器をタップすると右に設定パネルが開きます (「✖ 閉じる」で戻る)",
+        "4. 「操作 / ログ」タブから ping / traceroute / nslookup / HTTP を実行",
+        "5. 📦 でパケット一覧を開きます。流れるパケット(●)や一覧の行をタップすると各層の詳細が見られます",
+        "6. 1本指のドラッグで機器や画面を移動、2本指で拡大縮小、⛶ で全体表示",
+        "7. ⏸ で一時停止し、⏭ でフレーム到着を1つずつ追えます。☰ にファイル・サンプル・速度があります",
+    ];
+    let mouse_help = [
         "1. 左のパネルで機器を選び、キャンバスをクリックして配置",
         "2. 「ケーブル接続」で機器を2つクリックして接続",
         "3. 機器をクリックして右パネルで IP アドレスなどを設定",
         "4. 「操作」タブから ping / traceroute / HTTP を実行",
         "5. 流れるパケット(●)や下のパケット一覧をクリックすると、各層のヘッダと各機器が下した判断(MAC学習・ルーティング・NAT変換・ACL)が見られます",
         "6. 一時停止して「1ステップ」でフレーム到着を1つずつ追えます",
-    ] {
-        ui.label(t);
+    ];
+    for t in if app.compact { &touch_help[..] } else { &mouse_help[..] } {
+        ui.label(*t);
     }
     ui.add_space(6.0);
     ui.label(RichText::new("外部(実PC)からの接続").strong());
@@ -94,6 +104,10 @@ fn overview(_app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network) {
         ui.add_space(6.0);
         ui.label(format!("機器 {} 台 / ケーブル {} 本", net.devices.len(), net.links.len()));
         return;
+    }
+    if crate::ANDROID {
+        let ip = crate::local_ip().map(|i| i.to_string()).unwrap_or_else(|| "<この端末のIP>".into());
+        ui.label(format!("Android: 上の 🌐 で ON にすると、この端末のブラウザからは http://localhost:<ポート>/、同じWi-Fiの機器からは http://{ip}:<ポート>/ (「全IF」を許可したポート) で仮想ネットワークに接続できます。アプリが前面にある間だけ動きます。"));
     }
     ui.label("「インターネット(外部)」機器の設定で、実PCの待受ポートと仮想ネットワーク内の宛先を対応付けます。上部の「外部接続」をONにすると、ブラウザや telnet からの通信が仮想インターネット → NATルータ → サーバ と仮想ネットワーク内をTCPセグメントとして流れます。");
     let maps = net.bridge_mappings();

@@ -10,8 +10,45 @@ use std::collections::HashSet;
 
 const R: f32 = 26.0;
 
+/// Zoom and pan so that every device is visible in `rect` (never zooming in
+/// beyond 100 %).
+fn fit_view(app: &mut YyApp, rect: Rect) {
+    let s = lock(&app.shared);
+    let mut it = s.net.devices.values().map(|d| pos2(d.pos[0], d.pos[1]));
+    let Some(first) = it.next() else {
+        app.zoom = 1.0;
+        app.pan = vec2(0.0, 0.0);
+        return;
+    };
+    let mut bb = Rect::from_min_max(first, first);
+    for p in it {
+        bb.extend_with(p);
+    }
+    // room for the icon, the name and the address labels
+    let bb = Rect::from_min_max(bb.min - vec2(R + 50.0, R + 30.0), bb.max + vec2(R + 50.0, R + 85.0));
+    let zoom = (rect.width() / bb.width()).min(rect.height() / bb.height()).clamp(0.3, 1.0);
+    app.zoom = zoom;
+    // world centre of the box at the centre of the canvas
+    app.pan = rect.size() / 2.0 - bb.center().to_vec2() * zoom;
+}
+
 pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     let rect = ui.max_rect();
+    if app.fit_request && rect.width() > 50.0 && rect.height() > 50.0 {
+        app.fit_request = false;
+        fit_view(app, rect);
+    }
+    // compact layout: the panel that opened may cover the device just tapped
+    if let Some(d) = app.ensure_visible.take() {
+        let pos = lock(&app.shared).net.devices.get(&d).map(|x| pos2(x.pos[0], x.pos[1]));
+        if let Some(pos) = pos {
+            let sp = pos * app.zoom + app.pan + rect.min.to_vec2();
+            // shift just enough to bring it inside the visible area
+            let inner = rect.shrink(60.0);
+            let target = pos2(sp.x.clamp(inner.left(), inner.right()), sp.y.clamp(inner.top(), inner.bottom()));
+            app.pan += target - sp;
+        }
+    }
     let resp = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, Color32::from_rgb(248, 249, 252));
@@ -130,6 +167,9 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
                 if let Some(p) = pointer {
                     let id = net.add_device(t, to_world(p));
                     app.selected = Selection::Device(id);
+                    if app.compact {
+                        app.ensure_visible = Some(id);
+                    }
                     app.status = format!("{} を追加しました。右のパネルで設定できます。", net.devices[&id].name);
                     app.edits.clear();
                 }
@@ -176,9 +216,13 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
                 if let Some(pk) = hovered_packet {
                     app.selected_trace = Some(pk);
                     app.bottom_tab = crate::app::BottomTab::Packets;
+                    app.compact_trace = true;
                 } else if let Some(d) = hovered_dev {
                     if app.selected != Selection::Device(d) {
                         app.edits.clear();
+                        if app.compact {
+                            app.ensure_visible = Some(d);
+                        }
                     }
                     app.selected = Selection::Device(d);
                 } else if let Some(l) = hovered_link {
@@ -372,13 +416,14 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     }
 
     // hint overlay
+    let (click, cancel) = if app.touch_style { ("タップ", "🖱 でキャンセル") } else { ("クリック", "右クリック/Escでキャンセル") };
     let hint = match app.tool {
-        Tool::Place(t) => Some(format!("クリックした位置に {} を配置 (右クリック/Escでキャンセル)", t.label())),
+        Tool::Place(t) => Some(format!("{click}した位置に {} を配置 ({cancel})", t.label())),
         Tool::Connect => Some(match app.connect_from {
-            None => "接続元の機器をクリック".to_string(),
-            Some(a) => format!("{} の接続先をクリック", net.devices.get(&a).map(|d| d.name.as_str()).unwrap_or("?")),
+            None => format!("接続元の機器を{click}"),
+            Some(a) => format!("{} の接続先を{click}", net.devices.get(&a).map(|d| d.name.as_str()).unwrap_or("?")),
         }),
-        Tool::Delete => Some("削除する機器/ケーブルをクリック".into()),
+        Tool::Delete => Some(format!("削除する機器/ケーブルを{click}")),
         Tool::Select => None,
     };
     if let Some(h) = hint {
