@@ -53,34 +53,6 @@ jobs:
           name: yy-network-web
           path: web/dist
 
-  # The hosting service (Cloudflare) serves the folder "web" of the branch
-  # "web-dist": it holds only the latest build, never edit it by hand.
-  publish-web:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    needs: [test, web]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    concurrency: publish-web
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: yy-network-web
-          path: site/web
-      - name: Push the build to web-dist
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cd site
-          test -s web/index.html && test -s web/yy-network.js && test -s web/yy-network_bg.wasm
-          git init -q -b web-dist
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -q -m "Web build of $GITHUB_SHA"
-          gh auth setup-git
-          git push --force "https://github.com/$GITHUB_REPOSITORY.git" web-dist
-
   android:
     runs-on: ubuntu-latest
     steps:

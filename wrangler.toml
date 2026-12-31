@@ -1,0 +1,13 @@
+# Cloudflare Workers の静的アセット配信（サーバー処理なし）
+#
+# デプロイ: npx wrangler deploy
+#   デプロイの直前に [build] が走り、web/cloudflare-build.sh が web/dist を作る
+#   （Cloudflare のビルド環境のように Rust などが無ければ自動で入れる）。
+name = "yy-network"
+compatibility_date = "2025-09-01"
+
+[build]
+command = "bash web/cloudflare-build.sh"
+
+[assets]
+directory = "./web/dist"
