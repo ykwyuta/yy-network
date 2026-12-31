@@ -20,7 +20,6 @@
 <div id="loading">yy-network を読み込み中… (WebAssembly とフォントをダウンロードしています)</div>
 <noscript>JavaScript と WebAssembly を有効にしてください。</noscript>
 <script type="module">
-  import init from "./yy-network.js";
   // Keep the canvas above the on-screen keyboard. Browsers that ignore
   // "interactive-widget" (Safari) only shrink the visual viewport.
   const view = window.visualViewport;
@@ -32,9 +31,16 @@
   };
   view?.addEventListener("resize", fit);
   view?.addEventListener("scroll", fit);
-  init().catch((e) => {
-    document.getElementById("loading").textContent = "起動に失敗しました: " + e;
-  });
+  // imported here, not at the top: a missing file must show an error
+  // instead of leaving the loading message up forever
+  try {
+    const { default: init } = await import("./yy-network.js");
+    await init();
+  } catch (e) {
+    const loading = document.getElementById("loading");
+    if (loading) loading.textContent = "起動に失敗しました: " + e;
+    throw e;
+  }
 </script>
 </body>
 </html>

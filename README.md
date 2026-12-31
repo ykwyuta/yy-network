@@ -235,6 +235,8 @@ python3 -m http.server -d web/dist 8000            # http://localhost:8000/ を�
 * `?preset=ospf` のように URL でサンプルを指定して開けます (名前は「サンプル」メニューの各項目: `stp`, `pvst`, `mstp`, `ospf`, `bgp` など)。
 * 日本語表示用に BIZ UDゴシック (SIL Open Font License 1.1) を `build.sh` がダウンロードして `web/dist/fonts` に置きます。
 * 描画は WebGL2 (glow)。シミュレーションはブラウザの描画ループの中で進むため、タブが裏に回っている間は止まります。
+* master を更新すると、GitHub Actions がビルドした Web 版を `web-dist` ブランチの `web` フォルダに置きます。
+  Cloudflare などで公開するときは、このブランチの `web` を指定してください (master の `web` はビルド前のソースなので動きません)。
 * GitHub Actions が Web 版もビルドし、`yy-network-web` という成果物として保存します (ライセンス本文と同じコミットのソースアーカイブを同梱)。
 
 ## Android 版
