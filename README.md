@@ -13,6 +13,10 @@
 
 「演習・診断」メニューには、DNS と HTTPS、NAT 越しの UDP、OSPF の迂回を扱う [自動採点つきの演習](docs/manual.md#自動採点つきの演習) が3本あります。構成と通信結果のスナップショット、実 OS との TCP・UDP 通信の診断もここから開けます。端末の「通信経路」からは直近のコマンドが通ったホップを確認できます。
 
+ブラウザで動く **WebAssembly 版** もあります (下記「Web 版」)。Web 版は実 PC との
+外部接続 (仮想 NAT 経由の公開) を省いたもので、それ以外のエミュレーションはデスクトップ版と同じです。
+**Android 版** (下記) は外部接続も含めてデスクトップ版と同じ機能を持ちます。
+
 ## 主な機能
 
 | 層 | 再現している動作 |
@@ -202,6 +206,84 @@ cargo build --release
 * 描画は既定で wgpu (DirectX 12 / Vulkan)。環境によって問題がある場合は環境変数 `YYNET_RENDERER=glow` で OpenGL に切り替えられます。
 * エンジン単体のテスト: `cargo test -p netsim-core` (外部接続は実ソケットを使って検証しています)
 
+## Web 版 (WebAssembly)
+
+同じ GUI をブラウザで動かせます。ブラウザからは OS のソケットを開けないため、
+**外部 (実 PC) からの接続機能だけを省いています** (上部バーに「Web版 (外部接続なし)」と表示され、
+インターネット機器の外部公開・外向き中継の設定は出ません)。ネットワークの作成・各サンプル・パケットの観察・
+pcap 書き出しはそのまま使えます。ファイルを開くとブラウザのファイル選択、保存と pcap 書き出しはダウンロードになります。
+
+デスクトップ版の機能のうち、Web 版で使えるもの・使えないものは次のとおりです。
+
+| 機能 | Web 版 |
+|---|---|
+| ターミナル (ping / curl / nslookup など)・通信経路 | ○ |
+| 仮想 HTTPS (TLS) サーバ・クライアント | ○ (乱数とTLSはブラウザの暗号APIで動作) |
+| 演習・診断: 自動採点つきの演習 | ○ (採点中は画面が一瞬止まります) |
+| 演習・診断: スナップショット | ○ (読み込みはファイル選択、書き出しはダウンロード) |
+| 演習・診断: 外部通信の診断 | 仮想ネットワーク内の NAT・名前解決・経路のログのみ |
+| 外部公開 (実PC→仮想網)・外向き中継・プライベートエンドポイント | × (設定は保存され、デスクトップ版・Android 版で開くと動きます) |
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130   # Cargo.lock の wasm-bindgen と同じ版
+web/build.sh                                       # → web/dist に出力
+python3 -m http.server -d web/dist 8000            # http://localhost:8000/ を開く
+```
+
+* `web/dist` を静的ファイルとしてそのまま置けば公開できます (`file://` では動かないので HTTP で配信してください)。
+* `?preset=ospf` のように URL でサンプルを指定して開けます (名前は「サンプル」メニューの各項目: `stp`, `pvst`, `mstp`, `ospf`, `bgp` など)。
+* 日本語表示用に BIZ UDゴシック (SIL Open Font License 1.1) を `build.sh` がダウンロードして `web/dist/fonts` に置きます。
+* 描画は WebGL2 (glow)。シミュレーションはブラウザの描画ループの中で進むため、タブが裏に回っている間は止まります。
+* GitHub Actions が Web 版もビルドし、`yy-network-web` という成果物として保存します (ライセンス本文と同じコミットのソースアーカイブを同梱)。
+
+## Android 版
+
+同じ GUI を Android (8.0 / API 26 以上) で動かせます。Web 版と違い**外部接続 (仮想 NAT 経由の公開) も使えます**。
+
+* 上部の「🌐 外部」を ON にすると、スマホ自身のブラウザで `http://localhost:8080/` を開くと仮想ネットワーク内の Web サーバに届きます。
+* インターネット機器の外部公開設定で「全IF」を ON にすると、同じ Wi-Fi にいる PC などから `http://<スマホのIP>:8080/` で接続できます
+  (スマホの IP は ON にしたときの下部メッセージと、ℹ の説明に表示されます)。
+* Android ではアプリが前面にある間だけ動きます。1024 未満のポートは待ち受けできません。
+* 保存したネットワークと pcap はアプリのフォルダ (`Android/data/io.github.ykwyuta.yynetwork/files`) に入り、
+  「開く」でその一覧から選びます。テキスト欄をタップすると画面キーボードが開きます。
+
+#### タッチ操作 (幅 1000pt 未満の画面: スマホ・小さいブラウザ窓)
+
+狭い画面ではキャンバスを広く使うレイアウトに切り替わり、操作はすべて上部のボタンから行えます
+(マウスの右クリック・ホバー・キーボードショートカットは不要です)。
+
+| ボタン | 動作 |
+|---|---|
+| ☰ | ファイル (開く・保存・pcap)・サンプル・表示・速度・リセット |
+| ⏸ / ▶, ⏭ | 一時停止 / 実行、1フレームずつ進める |
+| 🖱 🔌 🗑 | 選択・移動 / ケーブル接続 (機器を2つ順にタップ) / 削除。🖱 に戻すと配置や接続を取り消し |
+| ＋機器 | 種類を選んでキャンバスをタップすると配置 |
+| ⛶ | ネットワーク全体を画面に収める (読み込み時も自動) |
+| 📦 | パケット一覧・イベントログを開閉。流れるパケット(●)をタップしても開きます |
+| ℹ | 設定・状態パネル (機器をタップしても開き、その機器が隠れないよう画面が動きます) |
+| 🌐 外部 | 外部接続の ON/OFF (Android・デスクトップ) |
+
+* 1本指ドラッグで機器や画面を移動、2本指で拡大縮小。タッチを検出するとボタンと余白が指で押せる大きさになります。
+* このタッチ操作は Web 版を 915×412 (横向きスマホ相当) のタッチエミュレーションで確認しています。
+  Android 実機での確認はまだです (CI では APK のビルドまで)。
+
+ビルド (Android SDK・NDK が必要):
+
+```bash
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-ndk
+export ANDROID_HOME=...  ANDROID_NDK_HOME=...
+android/build.sh          # → android/app/build/outputs/apk/release/app-release.apk
+adb install android/app/build/outputs/apk/release/app-release.apk
+```
+
+* Java/Kotlin のコードは無く、`android.app.NativeActivity` が Rust のライブラリ `libyy_network_android.so` を読み込みます (描画は OpenGL ES)。
+* APK はデバッグ鍵で署名されているので、そのままサイドロードできます (ストア配布には独自の署名設定が必要です)。
+* GitHub Actions が APK をビルドし、`yy-network-android` という成果物として保存します (ライセンス本文と同じコミットのソースアーカイブを同梱)。
+* ターミナル・演習・スナップショット・HTTPS・外部公開 (TCP / UDP)・外向き中継・プライベートエンドポイントなど、デスクトップ版の機能はすべて使えます。
+  スナップショットの保存先はネットワークと同じアプリのフォルダです。画面キーボードが開いている間は、キーボードより上の領域に画面を詰めて表示します。
+
 ## 使い方
 
 | 操作 | 方法 |
@@ -236,10 +318,14 @@ crates/
     network.rs   離散イベントシミュレータ (イベントキュー, リンク, トレース, ログ)
     bridge.rs internet.rs  実 TCP / UDP ソケット ⇄ 仮想ネットワークの中継
     pcap.rs presets.rs
-  yy-network/    Windows デスクトップアプリ (eframe/egui)
+  yy-network/    GUI ライブラリ + Windows デスクトップアプリ (eframe/egui)。Web 版・Android 版も共通
+    files.rs     ファイルを開く・保存 (デスクトップ: ダイアログ / Web: ファイル選択とダウンロード / Android: アプリのフォルダ)
+  yy-network-android/  Android の入口 (android_main)
+web/             Web 版のページ (index.html) とビルドスクリプト
+android/         Android の Gradle プロジェクト (NativeActivity) とビルドスクリプト
 ```
 
-シミュレーションは別スレッドで進み、GUI を最小化していても外部からの接続を処理し続けます。
+デスクトップ版・Android 版ではシミュレーションは別スレッドで進み、GUI を最小化していても外部からの接続を処理し続けます。
 
 ## 現時点の制限
 
@@ -249,4 +335,4 @@ crates/
 
 ## ライセンス
 
-yy-network は **GNU General Public License v3.0 only** で提供します。ライセンス本文は [LICENSE](LICENSE) にあります。GitHub Actions の Windows 成果物には、実行ファイルと同じコミットのソースアーカイブおよびライセンス本文を同梱します。
+yy-network は **GNU General Public License v3.0 only** で提供します。ライセンス本文は [LICENSE](LICENSE) にあります。GitHub Actions の Windows・Web・Android の成果物には、それぞれ同じコミットのソースアーカイブおよびライセンス本文を同梱します。アプリの「表示 → このアプリについて・ライセンス」でも、版・ライセンス・ソースの入手先を確認できます。

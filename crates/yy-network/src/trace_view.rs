@@ -5,7 +5,8 @@ use eframe::egui::{self, Color32, RichText};
 use netsim_core::network::{Layer, TraceStatus};
 use netsim_core::{fmt_time, Network, TraceRecord};
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 #[derive(Default)]
 pub struct PacketRows {

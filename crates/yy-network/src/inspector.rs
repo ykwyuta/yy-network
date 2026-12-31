@@ -75,27 +75,48 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     }
 }
 
-fn overview(_app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network) {
+fn overview(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network) {
     ui.heading("yy-network");
     ui.label("ネットワーク機器の L1〜L7 の動作を再現し、パケットが1ホップずつどう処理されるかを観察できるエミュレータです。");
     ui.add_space(6.0);
     ui.label(RichText::new("使い方").strong());
-    for t in [
+    let touch_help = [
+        "1. 上の「＋機器」で種類を選び、キャンバスをタップして配置",
+        "2. 🔌 を選び、機器を2つ順にタップしてケーブル接続 (🗑 で削除)",
+        "3. 機器をタップすると右に設定パネルが開きます (「✖ 閉じる」で戻る)",
+        "4. 「操作 / ログ」タブから ping / traceroute / nslookup / HTTP を実行",
+        "5. 📦 でパケット一覧を開きます。流れるパケット(●)や一覧の行をタップすると各層の詳細が見られます",
+        "6. 1本指のドラッグで機器や画面を移動、2本指で拡大縮小、⛶ で全体表示",
+        "7. ⏸ で一時停止し、⏭ でフレーム到着を1つずつ追えます。☰ にファイル・サンプル・速度があります",
+    ];
+    let mouse_help = [
         "1. 左のパネルで機器を選び、キャンバスをクリックして配置",
         "2. 「ケーブル接続」で機器を2つクリックして接続",
         "3. 機器をクリックして右パネルで IP アドレスなどを設定",
         "4. 「操作」タブから ping / traceroute / HTTP を実行",
         "5. 流れるパケット(●)や下のパケット一覧をクリックすると、各層のヘッダと各機器が下した判断(MAC学習・ルーティング・NAT変換・ACL)が見られます",
         "6. 一時停止して「1ステップ」でフレーム到着を1つずつ追えます",
-    ] {
-        ui.label(t);
+    ];
+    for t in if app.compact { &touch_help[..] } else { &mouse_help[..] } {
+        ui.label(*t);
     }
     ui.add_space(6.0);
     ui.label(RichText::new("外部(実PC)からの接続").strong());
+    if crate::WEB {
+        ui.label("Web版ではブラウザから実PCのポートを開けないため、仮想NAT経由の外部公開は使えません (デスクトップ版の機能です)。仮想ネットワーク内の通信はすべてデスクトップ版と同じように動きます。");
+        ui.add_space(6.0);
+        ui.label(format!("機器 {} 台 / ケーブル {} 本", net.devices.len(), net.links.len()));
+        return;
+    }
+    if crate::ANDROID {
+        let ip = crate::local_ip().map(|i| i.to_string()).unwrap_or_else(|| "<この端末のIP>".into());
+        ui.label(format!("Android: 上の 🌐 で ON にすると、この端末のブラウザからは http://localhost:<ポート>/、同じWi-Fiの機器からは http://{ip}:<ポート>/ (「全IF」を許可したポート) で仮想ネットワークに接続できます。アプリが前面にある間だけ動きます。"));
+    }
     ui.label("「インターネット(外部)」機器で、TCP / UDP の実PC待受ポートと仮想宛先を対応付けます。上部の「外部接続」を ON にすると公開が始まります。外向きを許可すると、仮想側に経路がない IPv4 の TCP / UDP 宛先へも接続できます。");
     let maps = net.bridge_mappings();
     for (_, _, m) in maps.iter().filter(|(_, _, m)| m.enabled) {
-        let host = if m.bind_all { "<このPCのIP>" } else { "localhost" };
+        let lan = crate::local_ip().map(|i| i.to_string()).unwrap_or_else(|| "<このPCのIP>".into());
+        let host = if m.bind_all { lan.as_str() } else { "localhost" };
         let ex = match (m.protocol, m.target_port) {
             (NatProto::Udp, _) => format!("UDP {host}:{}", m.listen_port),
             (_, 8080 | 80) => format!("ブラウザで http://{host}:{}/", m.listen_port),
@@ -430,7 +451,11 @@ fn ip_config(
         let endpoint = ip.private_endpoint.get_or_insert_with(Default::default);
         ui.heading("外部サービス");
         private_endpoint_fields(ui, edits, &format!("pe-target{id}"), endpoint);
-        ui.label(RichText::new("仮想側からは、この機器の IPv4 アドレスと上のポートで接続します。中継には「外部接続」の有効化が必要です。").small().weak());
+        if crate::WEB {
+            ui.label(RichText::new("Web版ではブラウザから実サービスへ接続できないため、この機器は中継しません (設定は保存され、デスクトップ版・Android版で開くと動きます)。").small().color(Color32::from_rgb(170, 90, 20)));
+        } else {
+            ui.label(RichText::new("仮想側からは、この機器の IPv4 アドレスと上のポートで接続します。中継には「外部接続」の有効化が必要です。").small().weak());
+        }
     } else {
         let mut addresses: Vec<_> = ip.ifaces.iter()
             .filter(|iface| iface.enabled)
@@ -441,6 +466,9 @@ fn ip_config(
         egui::CollapsingHeader::new("プライベートエンドポイント (既存IP)")
             .default_open(!ip.bound_private_endpoints.is_empty())
             .show(ui, |ui| {
+                if crate::WEB {
+                    ui.label(RichText::new("Web版では実サービスへの中継は行いません (デスクトップ版・Android版の機能)。").small().weak());
+                }
                 let mut remove = None;
                 for (index, bind) in ip.bound_private_endpoints.iter_mut().enumerate() {
                     ui.group(|ui| {
@@ -848,7 +876,10 @@ fn ip_config(
         });
     }
 
-    if dtype == DeviceType::Internet {
+    if dtype == DeviceType::Internet && crate::WEB {
+        ui.label(RichText::new("外部公開・外向き中継 (実PC ⇄ 仮想ネットワーク) はデスクトップ版・Android版の機能です。").small().weak());
+    }
+    if dtype == DeviceType::Internet && !crate::WEB {
         ui.checkbox(&mut ip.bridge_egress, "仮想ネットワークから外向き TCP / UDP を許可")
             .on_hover_text("上部の「外部接続」が ON のとき、仮想側に経路がない IPv4 宛先を実ソケットへ中継します");
         let edits = &mut app.edits;

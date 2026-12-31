@@ -251,6 +251,11 @@ impl BridgeRuntime {
 
     /// Start/stop real listeners to match the topology.
     pub fn sync(&mut self, wanted: &[(DeviceId, usize, BridgeMapping)]) {
+        if cfg!(target_arch = "wasm32") {
+            // no OS sockets or threads in the browser: the bridge is a
+            // desktop-only feature
+            return;
+        }
         self.listeners.retain(|key, listener| {
             wanted.iter().any(|(device, index, config)| {
                 (*device, *index) == *key && config.enabled && *config == listener.config

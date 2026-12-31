@@ -1439,8 +1439,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "wasi",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -3162,6 +3164,7 @@ version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
 dependencies = [
+ "web-time",
  "zeroize",
 ]
 
@@ -4851,10 +4854,27 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "embed-resource",
+ "getrandom 0.2.17",
+ "js-sys",
  "netsim-core",
  "rfd",
+ "ring",
+ "rustls-pki-types",
  "serde",
  "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+]
+
+[[package]]
+name = "yy-network-android"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "winit",
+ "yy-network",
 ]
 
 [[package]]

@@ -40,6 +40,18 @@ pub(crate) struct LabWindow {
 }
 
 impl LabWindow {
+    /// Add a snapshot read from a file (any platform's file picker).
+    pub(crate) fn import_snapshot(&mut self, opened: crate::files::Opened) -> Result<(), String> {
+        let result = opened.and_then(|(_, _, json)| serde_json::from_str::<Snapshot>(&json).map_err(|e| e.to_string()));
+        match result {
+            Ok(snapshot) => {
+                self.snapshots.push(snapshot);
+                Ok(())
+            }
+            Err(error) => Err(format!("スナップショットを読み込めませんでした: {error}")),
+        }
+    }
+
     pub(crate) fn open(&mut self, page: Page) {
         self.page = Some(page);
     }
@@ -145,12 +157,16 @@ impl LabWindow {
             {
                 let json = lock(&app.shared).net.to_json();
                 let (sender, receiver) = mpsc::channel();
-                let spawned = std::thread::Builder::new()
-                    .name("exercise-grader".into())
-                    .spawn(move || {
-                        let _ =
-                            sender.send(Network::from_json(&json).map(|net| exercise.grade(net)));
-                    });
+                let grade = move || {
+                    let _ = sender.send(Network::from_json(&json).map(|net| exercise.grade(net)));
+                };
+                // the browser has no threads: grade on the UI thread there
+                let spawned = if crate::WEB {
+                    grade();
+                    Ok(())
+                } else {
+                    std::thread::Builder::new().name("exercise-grader".into()).spawn(grade).map(drop)
+                };
                 match spawned {
                     Ok(_) => {
                         self.checks.clear();
@@ -260,20 +276,13 @@ impl LabWindow {
                 )
                 .clicked()
             {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("スナップショット", &["json"])
-                    .pick_file()
-                {
-                    let result = std::fs::read_to_string(path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|json| {
-                            serde_json::from_str::<Snapshot>(&json).map_err(|e| e.to_string())
-                        });
-                    match result {
-                        Ok(snapshot) => self.snapshots.push(snapshot),
-                        Err(error) => {
-                            app.status = format!("スナップショットを読み込めませんでした: {error}")
-                        }
+                // desktop: read now; web / Android: delivered later
+                // through FileIo::ui and import_snapshot
+                app.files.opening_snapshot = true;
+                if let Some(opened) = app.files.open_json() {
+                    app.files.opening_snapshot = false;
+                    if let Err(error) = self.import_snapshot(opened) {
+                        app.status = error;
                     }
                 }
             }
@@ -330,6 +339,10 @@ impl LabWindow {
     }
 
     fn external(&mut self, ui: &mut egui::Ui, app: &mut YyApp) {
+        if crate::WEB {
+            ui.label(egui::RichText::new("Web版はブラウザから実 OS のソケットを使えないため、外部接続 (公開・外向き中継・プライベートエンドポイント) はありません。ここには仮想ネットワーク内の NAT・名前解決・経路のログだけが表示されます。").color(egui::Color32::from_rgb(170, 90, 20)));
+            ui.separator();
+        }
         let (enabled, flows, logs) = {
             let state = lock(&app.shared);
             let flows = state
@@ -551,19 +564,19 @@ impl Snapshot {
     }
 
     fn export(&self, app: &mut YyApp) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("スナップショット", &["json"])
-            .set_file_name("snapshot.yysnapshot.json")
-            .save_file()
-        {
-            let result = serde_json::to_vec_pretty(self)
-                .map_err(|e| e.to_string())
-                .and_then(|contents| std::fs::write(path, contents).map_err(|e| e.to_string()));
-            app.status = match result {
-                Ok(()) => format!("「{}」を書き出しました", self.name),
-                Err(error) => format!("スナップショットを書き出せませんでした: {error}"),
-            };
-        }
+        let contents = match serde_json::to_vec_pretty(self) {
+            Ok(contents) => contents,
+            Err(error) => {
+                app.status = format!("スナップショットを書き出せませんでした: {error}");
+                return;
+            }
+        };
+        let result = app.files.save("snapshot.yysnapshot.json", ("スナップショット", "json"), &contents, None, true);
+        app.status = match result {
+            None => return,
+            Some(Ok((to, _))) => format!("「{}」を {to} に書き出しました", self.name),
+            Some(Err(error)) => format!("スナップショットを書き出せませんでした: {error}"),
+        };
     }
 }
 

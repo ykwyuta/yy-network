@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/netsim-core", "crates/yy-network"]
+members = ["crates/netsim-core", "crates/yy-network", "crates/yy-network-android"]
+# the Android crate only has code for target_os = "android" (built with cargo-ndk)
+default-members = ["crates/netsim-core", "crates/yy-network"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,3 +17,11 @@ serde_json = "1"
 opt-level = 3
 lto = "thin"
 strip = true
+
+# WebAssembly build (web/build.sh): smaller code, keep the wasm feature
+# section that wasm-bindgen reads.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = true
+strip = false

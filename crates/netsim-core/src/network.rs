@@ -671,7 +671,9 @@ impl Network {
     /// Process exactly one frame arrival (single-step mode). Returns false
     /// when nothing is queued.
     pub fn step_event(&mut self) -> bool {
-        self.poll_bridge(Some(Instant::now() + Duration::from_millis(1)));
+        // no clock (and no bridge) in the browser
+        let deadline = if cfg!(target_arch = "wasm32") { None } else { Some(Instant::now() + Duration::from_millis(1)) };
+        self.poll_bridge(deadline);
         let Some(Reverse((te, _))) = self.rt.queue.peek().copied() else {
             return false;
         };

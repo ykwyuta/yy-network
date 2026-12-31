@@ -54,7 +54,7 @@ pub struct YyApp {
     pub http_port: String,
     pub http_tls: bool,
     pub terminal: crate::terminal::TerminalWindow,
-    lab: crate::lab::LabWindow,
+    pub(crate) lab: crate::lab::LabWindow,
     route: crate::route_view::RouteWindow,
     pub trace_filter: String,
     pub trace_rows: crate::trace_view::PacketRows,
@@ -70,15 +70,51 @@ pub struct YyApp {
     pub show_labels: bool,
     /// VLAN whose spanning-tree instance the canvas shows (PVST+).
     pub stp_vlan: u16,
+    pub files: crate::files::FileIo,
+    /// UI time of the previous frame (web: the simulation runs in the UI loop).
+    last_frame: Option<f64>,
+    /// Android: show / hide the on-screen keyboard.
+    pub soft_keyboard: Option<Box<dyn Fn(bool)>>,
+    /// Android: bottom edge (in physical pixels) of the part of the window
+    /// the user can see; it moves up while the on-screen keyboard is open.
+    pub visible_bottom: Option<Box<dyn Fn() -> Option<f32>>>,
+    kb_shown: bool,
+    pub show_palette: bool,
+    pub show_inspector: bool,
+    pub show_trace: bool,
+    /// Narrow screen (phone): tools in the top bar, panels on demand.
+    pub compact: bool,
+    /// Compact mode: the bottom packet / log panel is open.
+    pub compact_trace: bool,
+    /// Compact mode: the right panel shows the overview with nothing selected.
+    pub compact_info: bool,
+    /// Larger controls for touch screens are in use.
+    pub touch_style: bool,
+    /// Fit the whole network into the canvas on the next frame.
+    pub fit_request: bool,
+    /// Pan so that this device is visible (after a panel opened over it).
+    pub ensure_visible: Option<DeviceId>,
+    /// The "about / licence" window is open.
+    show_about: bool,
 }
 
 impl YyApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, shared: SharedRef) -> Self {
-        Self::with_context(&cc.egui_ctx, shared)
+    /// `font`: Japanese font bytes for platforms without one (web);
+    /// `preset`: the sample loaded at start, for the first status line.
+    pub fn new(cc: &eframe::CreationContext<'_>, shared: SharedRef, font: Option<Vec<u8>>, preset: &str) -> Self {
+        Self::build(&cc.egui_ctx, shared, font, preset)
     }
 
+    /// For tests: the bundled fonts and the unfitted 1:1 view.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_context(ctx: &egui::Context, shared: SharedRef) -> Self {
-        util::install_fonts(ctx);
+        let mut app = Self::build(ctx, shared, None, "nat");
+        app.fit_request = false;
+        app
+    }
+
+    fn build(ctx: &egui::Context, shared: SharedRef, font: Option<Vec<u8>>, preset: &str) -> Self {
+        util::install_fonts(ctx, font);
         ctx.set_theme(egui::Theme::Light);
         ctx.all_styles_mut(|s| {
             s.spacing.item_spacing = egui::vec2(6.0, 4.0);
@@ -111,8 +147,9 @@ impl YyApp {
             follow_trace: true,
             log_layers: Layer::ALL.iter().copied().collect(),
             log_only_selected: false,
-            status: match std::env::var("YYNET_PRESET").ok().and_then(|k| presets::PRESETS.iter().find(|p| p.0 == k)) {
+            status: match presets::PRESETS.iter().find(|p| p.0 == preset) {
                 Some((_, label)) if *label != presets::PRESETS[0].1 => format!("サンプル「{label}」を読み込みました"),
+                _ if crate::WEB => "サンプル「NAT + 外部公開」を読み込みました (Web版: 実PCとの外部接続はデスクトップ版のみ)".into(),
                 _ => "サンプル「NAT + 外部公開」を読み込みました。上部の「外部接続」をONにすると実PCから接続できます。".into(),
             },
             file: None,
@@ -120,6 +157,21 @@ impl YyApp {
             new_subif_vlan: "10".into(),
             show_labels: true,
             stp_vlan: 1,
+            files: Default::default(),
+            last_frame: None,
+            soft_keyboard: None,
+            visible_bottom: None,
+            kb_shown: false,
+            show_palette: true,
+            show_inspector: true,
+            show_trace: true,
+            compact: false,
+            compact_trace: false,
+            compact_info: false,
+            touch_style: false,
+            fit_request: true,
+            ensure_visible: None,
+            show_about: false,
         }
     }
 
@@ -142,9 +194,13 @@ impl YyApp {
         self.lab.leave_exercise();
         self.trace_rows = Default::default();
         self.bridge_sig.clear();
+        self.fit_request = true;
     }
 
     fn sync_bridge(&mut self) {
+        if crate::WEB {
+            return;
+        }
         let mut s = lock(&self.shared);
         let on = s.bridge_on;
         let sig = if on { format!("{:?}", s.net.bridge_mappings()) } else { "off".into() };
@@ -157,87 +213,16 @@ impl YyApp {
     // ------------------------------------------------------------------
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        if self.compact {
+            return self.compact_bar(ui);
+        }
+        // medium width: the simulation controls get a row of their own
         let compact = ui.available_width() < 1150.0;
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("ファイル", |ui| {
-                if ui.button("新規 (空のネットワーク)").clicked() {
-                    self.replace_network(Network::new());
-                    self.file = None;
-                    self.status = "新しいネットワークを作成しました".into();
-                    ui.close();
-                }
-                if ui.button("開く…").clicked() {
-                    ui.close();
-                    if let Some(p) = rfd::FileDialog::new().add_filter("yy-network", &["json"]).pick_file() {
-                        match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| Network::from_json(&s)) {
-                            Ok(n) => {
-                                self.replace_network(n);
-                                self.status = format!("{} を開きました", p.display());
-                                self.file = Some(p);
-                            }
-                            Err(e) => self.status = format!("読み込み失敗: {e}"),
-                        }
-                    }
-                }
-                if ui.button("保存").clicked() {
-                    ui.close();
-                    self.save(false);
-                }
-                if ui.button("名前を付けて保存…").clicked() {
-                    ui.close();
-                    self.save(true);
-                }
-                ui.separator();
-                if ui.button("パケットを pcap で書き出し (Wireshark)…").clicked() {
-                    ui.close();
-                    if let Some(p) = rfd::FileDialog::new().add_filter("pcap", &["pcap"]).set_file_name("capture.pcap").save_file() {
-                        let s = lock(&self.shared);
-                        let link = match self.selected {
-                            Selection::Link(l) => Some(l),
-                            _ => None,
-                        };
-                        let res = std::fs::File::create(&p).and_then(|f| {
-                            let mut w = std::io::BufWriter::new(f);
-                            netsim_core::pcap::write_pcap(&mut w, s.net.rt.trace.iter(), link)
-                        });
-                        drop(s);
-                        self.status = match res {
-                            Ok(n) => format!("{n} フレームを {} に書き出しました", p.display()),
-                            Err(e) => format!("書き出し失敗: {e}"),
-                        };
-                    }
-                }
-            });
-            ui.menu_button("サンプル", |ui| {
-                for (key, label) in presets::PRESETS {
-                    if ui.button(*label).clicked() {
-                        self.replace_network(presets::build(key));
-                        self.file = None;
-                        self.status = format!("サンプル「{label}」を読み込みました");
-                        ui.close();
-                    }
-                }
-            });
-            ui.menu_button("表示", |ui| {
-                ui.checkbox(&mut self.show_labels, "IPアドレス/ポート名を表示");
-                ui.horizontal(|ui| {
-                    ui.label("STP表示VLAN (PVST+)");
-                    ui.add(egui::DragValue::new(&mut self.stp_vlan).range(1..=4094));
-                });
-                if ui.button("表示位置をリセット").clicked() {
-                    self.pan = egui::Vec2::ZERO;
-                    self.zoom = 1.0;
-                    ui.close();
-                }
-            });
-            ui.menu_button("演習・診断", |ui| {
-                for (page, label) in crate::lab::Page::ALL {
-                    if ui.button(label).clicked() {
-                        self.lab.open(page);
-                        ui.close();
-                    }
-                }
-            });
+            ui.menu_button("ファイル", |ui| self.file_menu(ui));
+            ui.menu_button("サンプル", |ui| self.sample_menu(ui));
+            ui.menu_button("表示", |ui| self.view_menu(ui));
+            ui.menu_button("演習・診断", |ui| self.lab_menu(ui));
             if !compact {
                 ui.separator();
                 self.sim_controls(ui);
@@ -248,21 +233,284 @@ impl YyApp {
         }
     }
 
-    fn save(&mut self, ask: bool) {
-        let path = if ask || self.file.is_none() {
-            rfd::FileDialog::new().add_filter("yy-network", &["json"]).set_file_name("network.json").save_file()
-        } else {
-            self.file.clone()
-        };
-        if let Some(p) = path {
-            let json = lock(&self.shared).net.to_json();
-            match std::fs::write(&p, json) {
-                Ok(_) => {
-                    self.status = format!("{} に保存しました", p.display());
-                    self.file = Some(p);
-                }
-                Err(e) => self.status = format!("保存失敗: {e}"),
+    fn lab_menu(&mut self, ui: &mut egui::Ui) {
+        for (page, label) in crate::lab::Page::ALL {
+            if ui.button(label).clicked() {
+                self.lab.open(page);
+                ui.close();
             }
+        }
+    }
+
+    /// Top bar for phones: everything that the side panels and the wide bar
+    /// offer, as large icon buttons and menus.
+    fn compact_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button(RichText::new("☰").size(18.0), |ui| {
+                ui.menu_button("ファイル", |ui| self.file_menu(ui));
+                ui.menu_button("サンプル", |ui| self.sample_menu(ui));
+                ui.menu_button("表示", |ui| self.view_menu(ui));
+                ui.menu_button("演習・診断", |ui| self.lab_menu(ui));
+                ui.menu_button("速度", |ui| {
+                    let mut s = lock(&self.shared);
+                    Self::speed_controls(ui, &mut s);
+                });
+                if ui.button("リセット (テーブル・トレース・時刻を消去)").clicked() {
+                    self.reset_runtime();
+                    ui.close();
+                }
+            });
+            {
+                let mut s = lock(&self.shared);
+                let (icon, tip) = if s.running { ("⏸", "一時停止") } else { ("▶", "実行") };
+                if ui.button(RichText::new(icon).size(18.0)).on_hover_text(tip).clicked() {
+                    s.running = !s.running;
+                }
+                if ui.add_enabled(!s.running, egui::Button::new(RichText::new("⏭").size(18.0))).clicked() && !s.net.step_event() {
+                    self.status = "処理待ちのフレームはありません".into();
+                }
+            }
+            ui.separator();
+            for (t, icon, name) in [(Tool::Select, "🖱", "選択/移動"), (Tool::Connect, "🔌", "ケーブル接続"), (Tool::Delete, "🗑", "削除")] {
+                if ui.selectable_label(self.tool == t, RichText::new(icon).size(18.0)).on_hover_text(name).clicked() {
+                    self.tool = t;
+                    self.connect_from = None;
+                    self.status = match t {
+                        Tool::Connect => "ケーブル接続: 機器を2つ順にタップ".into(),
+                        Tool::Delete => "削除: 機器かケーブルをタップ".into(),
+                        _ => "選択/移動: タップで選択、ドラッグで移動、2本指で拡大縮小".into(),
+                    };
+                }
+            }
+            let placing = matches!(self.tool, Tool::Place(_));
+            ui.menu_button(RichText::new(if placing { "＋機器 ●" } else { "＋機器" }).size(15.0), |ui| {
+                let max_h = (ui.ctx().content_rect().height() - 60.0).max(120.0);
+                egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                    for t in DeviceType::ALL {
+                        if ui.button(format!("{}  [{}]", t.label(), t.layer())).clicked() {
+                            self.tool = Tool::Place(t);
+                            self.status = format!("{} を置く場所をタップ", t.label());
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            if ui.button(RichText::new("⛶").size(18.0)).on_hover_text("全体を表示").clicked() {
+                self.fit_request = true;
+            }
+            ui.separator();
+            if ui.selectable_label(self.compact_trace, RichText::new("📦").size(18.0)).on_hover_text("パケット・ログ").clicked() {
+                self.compact_trace = !self.compact_trace;
+            }
+            let info = self.compact_info || self.selected != Selection::None;
+            if ui.selectable_label(info, RichText::new("ℹ").size(18.0)).on_hover_text("設定・状態・説明").clicked() {
+                if info {
+                    self.compact_info = false;
+                    self.selected = Selection::None;
+                } else {
+                    self.compact_info = true;
+                }
+            }
+            if !crate::WEB {
+                let mut s = lock(&self.shared);
+                let on = s.bridge_on;
+                let txt = if on {
+                    RichText::new("🌐 外部 ON").color(Color32::from_rgb(20, 140, 60)).strong()
+                } else {
+                    RichText::new("🌐 外部 OFF")
+                };
+                if ui.button(txt.size(15.0)).clicked() {
+                    s.bridge_on = !on;
+                    self.status = if on {
+                        "外部接続を停止しました".into()
+                    } else {
+                        let lan = crate::local_ip().map(|i| i.to_string()).unwrap_or("?".into());
+                        format!("外部接続 ON: この端末は localhost、同じWi-Fiの機器からは {lan} (全IFを許可したポートのみ) で接続できます")
+                    };
+                }
+            }
+            let s = lock(&self.shared);
+            ui.label(RichText::new(format!("t={}s", fmt_time(s.net.rt.now))).small().monospace());
+        });
+    }
+
+    fn reset_runtime(&mut self) {
+        let mut s = lock(&self.shared);
+        s.net.reset_runtime();
+        s.net.start_dhcp_clients();
+        self.selected_trace = None;
+        self.trace_rows = Default::default();
+        self.terminal.invalidate_output();
+        self.route = Default::default();
+        self.bridge_sig.clear();
+    }
+
+    fn speed_controls(ui: &mut egui::Ui, s: &mut crate::Shared) {
+        ui.label("速度");
+        let mut lg = s.speed.log10();
+        let r = ui.add(egui::Slider::new(&mut lg, -4.0..=0.0).show_value(false));
+        if r.changed() {
+            s.speed = 10f64.powf(lg);
+        }
+        let inv = 1.0 / s.speed;
+        ui.label(if inv >= 1.5 { format!("1/{:.0} 倍", inv) } else { format!("{:.2} 倍", s.speed) })
+            .on_hover_text("パケットが流れている間のシミュレーション速度。リンク遅延1msが何秒で見えるかを決めます。");
+        ui.checkbox(&mut s.skip_idle, "待ち時間は実時間")
+            .on_hover_text("パケットが流れていない間はシミュレーション時刻を実時間(1倍)で進めます。pingの送信間隔やタイマーを待たずに済みます。");
+    }
+
+    fn file_menu(&mut self, ui: &mut egui::Ui) {
+                if ui.button("新規 (空のネットワーク)").clicked() {
+                    self.replace_network(Network::new());
+                    self.file = None;
+                    self.status = "新しいネットワークを作成しました".into();
+                    ui.close();
+                }
+                if ui.button("開く…").clicked() {
+                    ui.close();
+                    self.files.opening_snapshot = false;
+                    if let Some(r) = self.files.open_json() {
+                        self.opened(r);
+                    }
+                }
+                if crate::WEB {
+                    if ui.button("保存 (ダウンロード)").clicked() {
+                        ui.close();
+                        self.save(true);
+                    }
+                } else {
+                    if ui.button("保存").clicked() {
+                        ui.close();
+                        self.save(false);
+                    }
+                    if ui.button("名前を付けて保存…").clicked() {
+                        ui.close();
+                        self.save(true);
+                    }
+                }
+                ui.separator();
+                if ui.button("パケットを pcap で書き出し (Wireshark)…").clicked() {
+                    ui.close();
+                    let s = lock(&self.shared);
+                    let link = match self.selected {
+                        Selection::Link(l) => Some(l),
+                        _ => None,
+                    };
+                    let mut buf = Vec::new();
+                    let res = netsim_core::pcap::write_pcap(&mut buf, s.net.rt.trace.iter(), link);
+                    drop(s);
+                    self.status = match res {
+                        Ok(n) => match self.files.save("capture.pcap", ("pcap", "pcap"), &buf, None, true) {
+                            Some(Ok((to, _))) => format!("{n} フレームを {to} に書き出しました"),
+                            Some(Err(e)) => format!("書き出し失敗: {e}"),
+                            None => return,
+                        },
+                        Err(e) => format!("書き出し失敗: {e}"),
+                    };
+                }
+    }
+
+    fn sample_menu(&mut self, ui: &mut egui::Ui) {
+        // the list is longer than a phone screen is tall: let it scroll
+        let max_h = (ui.ctx().content_rect().height() - 60.0).max(120.0);
+        egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+            for (key, label) in presets::PRESETS {
+                if ui.button(*label).clicked() {
+                    self.replace_network(presets::build(key));
+                    self.file = None;
+                    self.status = format!("サンプル「{label}」を読み込みました");
+                    ui.close();
+                }
+            }
+        });
+    }
+
+    fn view_menu(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.show_labels, "IPアドレス/ポート名を表示");
+        if !self.compact {
+            ui.checkbox(&mut self.show_palette, "左パネル (ツール)");
+            ui.checkbox(&mut self.show_inspector, "右パネル (設定・状態)");
+            ui.checkbox(&mut self.show_trace, "下パネル (パケット・ログ)");
+        }
+        ui.horizontal(|ui| {
+            ui.label("STP表示VLAN (PVST+)");
+            ui.add(egui::DragValue::new(&mut self.stp_vlan).range(1..=4094));
+        });
+        if ui.button("全体を表示").clicked() {
+            self.fit_request = true;
+            ui.close();
+        }
+        if ui.button("表示位置をリセット").clicked() {
+            self.pan = egui::Vec2::ZERO;
+            self.zoom = 1.0;
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("このアプリについて・ライセンス").clicked() {
+            self.show_about = true;
+            ui.close();
+        }
+    }
+
+    /// Version, licence (GPL-3.0) and where the source code is: shown in
+    /// every build, since the web and Android copies come without README.
+    fn about_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_about;
+        let screen = ctx.content_rect();
+        egui::Window::new("このアプリについて")
+            .open(&mut open)
+            .collapsible(false)
+            .default_size([560.0, 360.0])
+            .max_width(screen.width() * 0.9)
+            .max_height(screen.height() * 0.85)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    let edition = if crate::WEB { "Web版" } else if crate::ANDROID { "Android版" } else { "デスクトップ版" };
+                    ui.heading(format!("yy-network {} ({edition})", env!("CARGO_PKG_VERSION")));
+                    ui.label("ネットワーク設計 & 通信エミュレータ");
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("ライセンス").strong());
+                    ui.label("GNU General Public License v3.0 only で提供しています。このプログラムは無保証です (NO WARRANTY)。再配布・改変は同ライセンスの条件に従ってください。");
+                    ui.label(RichText::new("ソースコード").strong());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("配布物に同梱の yy-network-source.zip、または");
+                        ui.hyperlink("https://github.com/ykwyuta/yy-network");
+                    });
+                    if crate::WEB {
+                        ui.label(RichText::new("同梱フォント").strong());
+                        ui.label("BIZ UDGothic — SIL Open Font License 1.1 (fonts/OFL.txt)");
+                    }
+                    ui.add_space(6.0);
+                    egui::CollapsingHeader::new("GPL-3.0 全文").show(ui, |ui| {
+                        ui.label(RichText::new(include_str!("../../../LICENSE")).monospace().small());
+                    });
+                });
+            });
+        self.show_about = open;
+    }
+
+    fn opened(&mut self, r: crate::files::Opened) {
+        match r.and_then(|(name, path, text)| Network::from_json(&text).map(|n| (name, path, n))) {
+            Ok((name, path, n)) => {
+                self.replace_network(n);
+                self.status = format!("{name} を開きました");
+                self.file = path;
+            }
+            Err(e) => self.status = format!("読み込み失敗: {e}"),
+        }
+    }
+
+    fn save(&mut self, ask: bool) {
+        let json = lock(&self.shared).net.to_json();
+        match self.files.save("network.json", ("yy-network", "json"), json.as_bytes(), self.file.clone(), ask) {
+            Some(Ok((to, path))) => {
+                self.status = format!("{to} に保存しました");
+                if path.is_some() {
+                    self.file = path;
+                }
+            }
+            Some(Err(e)) => self.status = format!("保存失敗: {e}"),
+            None => {}
         }
     }
 
@@ -279,17 +527,7 @@ impl YyApp {
             && !s.net.step_event() {
                 self.status = "処理待ちのフレームはありません".into();
             }
-        ui.label("速度");
-        let mut lg = s.speed.log10();
-        let r = ui.add(egui::Slider::new(&mut lg, -4.0..=0.0).show_value(false));
-        if r.changed() {
-            s.speed = 10f64.powf(lg);
-        }
-        let inv = 1.0 / s.speed;
-        ui.label(if inv >= 1.5 { format!("1/{:.0} 倍", inv) } else { format!("{:.2} 倍", s.speed) })
-            .on_hover_text("パケットが流れている間のシミュレーション速度。リンク遅延1msが何秒で見えるかを決めます。");
-        ui.checkbox(&mut s.skip_idle, "待ち時間は実時間")
-            .on_hover_text("パケットが流れていない間はシミュレーション時刻を実時間(1倍)で進めます。pingの送信間隔やタイマーを待たずに済みます。");
+        Self::speed_controls(ui, &mut s);
         ui.separator();
         ui.label(RichText::new(format!("t = {} s", fmt_time(s.net.rt.now))).monospace());
         ui.label(format!("送信 {} / 破棄 {}", s.net.rt.frames_sent, s.net.rt.frames_dropped));
@@ -301,6 +539,12 @@ impl YyApp {
             self.terminal.invalidate_output();
             self.route = Default::default();
             self.bridge_sig.clear();
+        }
+        if crate::WEB {
+            ui.separator();
+            ui.label(RichText::new("🌐 Web版 (外部接続なし)").weak())
+                .on_hover_text("ブラウザ版は実PCのポートを開けないため、仮想NAT経由の外部公開はデスクトップ版のみです。");
+            return;
         }
         ui.separator();
         let on = s.bridge_on;
@@ -314,11 +558,12 @@ impl YyApp {
             "「プライベートエンドポイント」で仮想 LAN から実サービスへ接続できます。「インターネット(外部)」で外向き中継や実PCへの公開を設定できます。".to_string()
         } else {
             let mut t = String::from("実PCのポート → 仮想ネットワーク:\n");
+            let lan = crate::local_ip().map(|i| i.to_string()).unwrap_or("0.0.0.0".into());
             for (_, _, m) in &maps {
                 t.push_str(&format!(
                     "  {} {}:{} → {}:{}{}\n",
                     m.protocol.name().to_uppercase(),
-                    if m.bind_all { "0.0.0.0" } else { "127.0.0.1" },
+                    if m.bind_all { lan.as_str() } else { "127.0.0.1" },
                     m.listen_port,
                     m.target_ip,
                     m.target_port,
@@ -381,7 +626,24 @@ impl YyApp {
     }
 }
 
+/// Lay out only above `visible_bottom` (physical pixels): the on-screen
+/// keyboard then never covers the text field being typed into.
+fn clip_to_visible(raw: &mut egui::RawInput, visible_bottom: f32, pixels_per_point: f32) {
+    let Some(screen) = raw.screen_rect.as_mut() else { return };
+    let bottom = visible_bottom / pixels_per_point.max(0.1);
+    // ignore nonsense (window not laid out yet)
+    if bottom > screen.min.y + 120.0 && bottom < screen.max.y {
+        screen.max.y = bottom;
+    }
+}
+
 impl eframe::App for YyApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(bottom) = self.visible_bottom.as_ref().and_then(|f| f()) {
+            clip_to_visible(raw_input, bottom, ctx.pixels_per_point());
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // keyboard shortcuts
@@ -405,7 +667,42 @@ impl eframe::App for YyApp {
             }
         }
         self.sync_bridge();
+        if let Some(r) = self.files.ui(&ctx) {
+            if std::mem::take(&mut self.files.opening_snapshot) {
+                if let Err(e) = self.lab.import_snapshot(r) {
+                    self.status = e;
+                }
+            } else {
+                self.opened(r);
+            }
+        }
+        if crate::WEB {
+            // no threads in the browser: the simulation advances once per frame
+            let now = ctx.input(|i| i.time);
+            let dt = self.last_frame.map(|t| now - t).unwrap_or(0.0);
+            self.last_frame = Some(now);
+            crate::step_sim(&mut lock(&self.shared), dt);
+        }
 
+        // narrow screens (phones): tools move to the top bar, the side and
+        // bottom panels open on demand
+        let width = ctx.content_rect().width();
+        let narrow = width < 1000.0;
+        self.compact = narrow;
+        // touch screens: bigger buttons and spacing (fingers, not a mouse)
+        if !self.touch_style && (crate::ANDROID || ctx.input(|i| i.any_touches())) {
+            self.touch_style = true;
+            ctx.all_styles_mut(|s| {
+                s.spacing.interact_size = egui::vec2(44.0, 34.0);
+                s.spacing.button_padding = egui::vec2(10.0, 6.0);
+                s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+                s.spacing.icon_width = 20.0;
+                s.spacing.icon_width_inner = 12.0;
+                s.spacing.slider_width = 160.0;
+                s.spacing.combo_height = 300.0;
+                s.interaction.resize_grab_radius_side = 12.0;
+            });
+        }
         egui::Panel::top("top").show(ui, |ui| {
             self.top_bar(ui);
         });
@@ -422,32 +719,95 @@ impl eframe::App for YyApp {
                 }
             });
         });
-        egui::Panel::left("palette").resizable(false).default_size(170.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| self.palette(ui));
-        });
-        egui::Panel::right("inspector").resizable(true).default_size(400.0).show(ui, |ui| {
-            egui::ScrollArea::both().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
-                ui.set_max_width(viewport.width());
-                crate::inspector::show(self, ui);
+        if self.compact {
+            self.compact_panels(ui, width);
+            return self.finish_frame(ui);
+        }
+        if self.show_palette {
+            egui::Panel::left("palette").resizable(false).default_size(if narrow { 140.0 } else { 170.0 }).show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.palette(ui));
             });
-        });
-        egui::Panel::bottom("trace").resizable(true).default_size(290.0).show(ui, |ui| {
-            crate::trace_view::show(self, ui);
-        });
+        }
+        if self.show_inspector {
+            egui::Panel::right("inspector").resizable(true).default_size(if narrow { 300.0 } else { 400.0 }).show(ui, |ui| {
+                self.inspector_scroll(ui);
+            });
+        }
+        if self.show_trace {
+            egui::Panel::bottom("trace").resizable(true).default_size(if narrow { 180.0 } else { 290.0 }).show(ui, |ui| {
+                crate::trace_view::show(self, ui);
+            });
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             crate::canvas::show(self, ui);
         });
 
+        self.finish_frame(ui);
+    }
+}
+
+impl YyApp {
+    /// Compact layout: canvas first, the inspector and the packet list as
+    /// panels that open when needed.
+    fn compact_panels(&mut self, ui: &mut egui::Ui, width: f32) {
+        if self.show_inspector && (self.selected != Selection::None || self.compact_info) {
+            egui::Panel::right("inspector")
+                .resizable(true)
+                .default_size((width * 0.45).clamp(260.0, 420.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("✖ 閉じる").clicked() {
+                            self.selected = Selection::None;
+                            self.compact_info = false;
+                        }
+                    });
+                    self.inspector_scroll(ui);
+                });
+        }
+        if self.compact_trace {
+            egui::Panel::bottom("trace").resizable(true).default_size(170.0).show(ui, |ui| {
+                crate::trace_view::show(self, ui);
+            });
+        }
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            crate::canvas::show(self, ui);
+        });
+    }
+
+    fn inspector_scroll(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::both().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+            ui.set_max_width(viewport.width());
+            crate::inspector::show(self, ui);
+        });
+    }
+
+    /// Floating windows and per-frame housekeeping shared by both layouts.
+    fn finish_frame(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         if let Some(device) = self.terminal.show(ui, &self.shared) {
             self.route.open(&lock(&self.shared).net, device);
         }
         if let Some(trace) = self.route.show(ui, &self.shared) {
             self.bottom_tab = BottomTab::Packets;
             self.selected_trace = Some(trace);
+            self.compact_trace = true;
         }
         let mut lab = std::mem::take(&mut self.lab);
         lab.show(ui, self);
         self.lab = lab;
+        if self.show_about {
+            self.about_window(&ctx);
+        }
+
+        // Android has no hardware keyboard: open the on-screen one while a
+        // text field has focus
+        if let Some(kb) = &self.soft_keyboard {
+            let want = ctx.egui_wants_keyboard_input();
+            if want != self.kb_shown {
+                kb(want);
+                self.kb_shown = want;
+            }
+        }
 
         let (running, busy) = {
             let s = lock(&self.shared);
@@ -455,5 +815,24 @@ impl eframe::App for YyApp {
         };
         let interval = if running && busy { 16 } else if running || busy { 100 } else { 250 };
         ctx.request_repaint_after(std::time::Duration::from_millis(interval));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_layout_shrinks_above_the_on_screen_keyboard() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(915.0, 412.0));
+        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        // 2.625 px per point: a keyboard leaving 220 pt visible
+        clip_to_visible(&mut raw, 220.0 * 2.625, 2.625);
+        assert_eq!(raw.screen_rect.unwrap().height(), 220.0);
+        // full height or a bogus value: unchanged
+        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        clip_to_visible(&mut raw, 412.0 * 2.625, 2.625);
+        clip_to_visible(&mut raw, 10.0, 2.625);
+        assert_eq!(raw.screen_rect.unwrap(), screen);
     }
 }

@@ -1,0 +1,16 @@
+[package]
+name = "yy-network-android"
+description = "Android entry point of yy-network (NativeActivity, built with cargo-ndk)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+# loaded by android.app.NativeActivity as libyy_network_android.so
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+yy-network = { path = "../yy-network" }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }

@@ -1,16 +1,50 @@
 [package]
 name = "yy-network"
-description = "Network design & packet-flow emulator (Windows desktop app, pure Rust)"
+description = "Network design & packet-flow emulator (Windows desktop app, WebAssembly and Android, pure Rust)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 netsim-core = { path = "../netsim-core" }
-eframe = { version = "0.38", features = ["glow"] }
-rfd = "0.18"
 serde.workspace = true
 serde_json.workspace = true
+# std::time::Instant panics in the browser; this one works everywhere
+web-time = "1"
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
+eframe = { version = "0.38", features = ["glow"] }
+rfd = "0.18"
+
+# Android: NativeActivity (no Java code). accesskit / clipboard / system
+# fonts are not available with it.
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
+
+# Web version: WebGL (glow) renderer, no external-connection bridge.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+rfd = "0.18"
+wasm-bindgen = "0.2"
+# the engine's TLS (ring) needs randomness: take it from the browser
+getrandom = { version = "0.2", features = ["js"] }
+ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
+rustls-pki-types = { version = "1", features = ["web"] }
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "Location",
+    "Element",
+    "HtmlElement",
+    "HtmlCanvasElement",
+    "HtmlAnchorElement",
+    "Blob",
+    "BlobPropertyBag",
+    "Url",
+    "Response",
+] }
 
 [build-dependencies]
 embed-resource = "3"
