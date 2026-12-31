@@ -9,6 +9,8 @@ license.workspace = true
 netsim-core = { path = "../netsim-core" }
 serde.workspace = true
 serde_json.workspace = true
+# std::time::Instant panics in the browser; this one works everywhere
+web-time = "1"
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
 eframe = { version = "0.38", features = ["glow"] }
@@ -24,6 +26,10 @@ eframe = { version = "0.38", default-features = false, features = ["glow", "defa
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
 rfd = "0.18"
 wasm-bindgen = "0.2"
+# the engine's TLS (ring) needs randomness: take it from the browser
+getrandom = { version = "0.2", features = ["js"] }
+ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
+rustls-pki-types = { version = "1", features = ["web"] }
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
@@ -39,3 +45,6 @@ web-sys = { version = "0.3", features = [
     "Url",
     "Response",
 ] }
+
+[build-dependencies]
+embed-resource = "3"

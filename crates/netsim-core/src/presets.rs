@@ -14,6 +14,10 @@ use std::net::Ipv4Addr;
 pub const PRESETS: &[(&str, &str)] = &[
     ("nat", "NAT + 外部公開 (実PCのブラウザ/telnetから接続)"),
     ("lan", "基本: スイッチで繋いだLAN"),
+    ("web", "Web: HTTP / HTTPS サーバとターミナル"),
+    ("case-lan", "演習1・初級: つながらない受付PC"),
+    ("case-web", "演習2・中級: 迷子のHTTPS"),
+    ("case-ospf", "演習3・上級: 使われない最短経路"),
     ("routing", "ルーティング: 3つのネットワークと2台のルータ"),
     ("vlan", "VLAN + ルータ・オン・ア・スティック"),
     ("l3fw", "L3スイッチ + ファイアウォール(ACL/ステートフル)"),
@@ -31,6 +35,10 @@ pub const PRESETS: &[(&str, &str)] = &[
 pub fn build(name: &str) -> Network {
     match name {
         "lan" => lan(),
+        "web" => web(),
+        "case-lan" => lan_outage(),
+        "case-web" => https_outage(),
+        "case-ospf" => ospf_area_mismatch(),
         "routing" => routing(),
         "vlan" => vlan(),
         "l3fw" => l3fw(),
@@ -79,6 +87,72 @@ impl NetBuilder for Network {
     }
 }
 
+fn web() -> Network {
+    let mut n = Network::new();
+    let terminal = n.dev(DeviceType::Server, "TerminalServer", 145.0, 280.0);
+    let switch = n.dev(DeviceType::Switch, "SW1", 360.0, 280.0);
+    let http = n.dev(DeviceType::Server, "HTTPServer", 590.0, 195.0);
+    let https = n.dev(DeviceType::Server, "HTTPSServer", 590.0, 365.0);
+
+    for (device, port, address) in [
+        (terminal, 0, "192.0.2.10/24"),
+        (http, 1, "192.0.2.80/24"),
+        (https, 2, "192.0.2.43/24"),
+    ] {
+        n.addr(device, 0, address);
+        n.link(device, 0, switch, port);
+        n.ip_mut(device).unwrap().dns_server = Some(ip("192.0.2.10"));
+    }
+    let dns = n.ip_mut(terminal).unwrap();
+    dns.services.http = false;
+    dns.services.https = false;
+    dns.services.dns = true;
+    dns.dns_zones.push("web.test".into());
+    dns.dns_records = vec![
+        DnsRecord::a("http.web.test", ip("192.0.2.80")),
+        DnsRecord::a("https.web.test", ip("192.0.2.43")),
+    ];
+    let http = &mut n.ip_mut(http).unwrap().services;
+    http.https = false;
+    http.http_message = "HTTP サーバからの応答です。".into();
+    let https = &mut n.ip_mut(https).unwrap().services;
+    https.http = false;
+    https.https_names.push("https.web.test".into());
+    https.http_message = "HTTPS サーバからの応答です。".into();
+    n
+}
+
+fn lan_outage() -> Network {
+    let mut n = lan();
+    let pc = n.device_by_name("PC1").unwrap();
+    let access_link = n.links.values_mut().find(|link| link.a.0 == pc || link.b.0 == pc).unwrap();
+    access_link.up = false;
+    n
+}
+
+fn https_outage() -> Network {
+    let mut n = web();
+    let dns = n.device_by_name("TerminalServer").unwrap();
+    let node = n.ip_mut(dns).unwrap();
+    let record = node.dns_records.iter_mut().find(|rr| rr.name == "https.web.test").unwrap();
+    // The name leads to the HTTP-only server instead of the HTTPS server.
+    record.value = "192.0.2.80".into();
+    record.ttl = 15;
+    n
+}
+
+fn ospf_area_mismatch() -> Network {
+    let mut n = ospf();
+    let r1 = n.device_by_name("R1").unwrap();
+    let r2 = n.device_by_name("R2").unwrap();
+    // Give the path through R2 a lower cost while leaving the R4 detour usable.
+    n.ip_mut(r1).unwrap().ifaces[1].ospf_cost = 5;
+    let peer = &mut n.ip_mut(r2).unwrap().ifaces[2];
+    peer.ospf_cost = 5;
+    peer.ospf_area = 1;
+    n
+}
+
 fn nat() -> Network {
     let mut n = Network::new();
     let net = n.dev(DeviceType::Internet, "Internet", 120.0, 260.0);
@@ -105,6 +179,7 @@ fn nat() -> Network {
             PortForward { proto: NatProto::Tcp, outside_port: 8080, inside_ip: ip("192.168.1.10"), inside_port: 80 },
             PortForward { proto: NatProto::Tcp, outside_port: 2323, inside_ip: ip("192.168.1.10"), inside_port: 23 },
             PortForward { proto: NatProto::Tcp, outside_port: 7007, inside_ip: ip("192.168.1.10"), inside_port: 7 },
+            PortForward { proto: NatProto::Udp, outside_port: 7007, inside_ip: ip("192.168.1.10"), inside_port: 7 },
         ];
         r.dhcp_pools.push(DhcpPool {
             iface: "Gi0/1".into(),
@@ -173,13 +248,17 @@ fn nat() -> Network {
     {
         let i = n.ip_mut(net).unwrap();
         let m = |lp: u16, tp: u16| BridgeMapping {
+            protocol: NatProto::Tcp,
             bind_all: false,
             listen_port: lp,
             target_ip: ip("203.0.113.1"),
             target_port: tp,
             enabled: true,
         };
-        i.bridge = vec![m(8080, 8080), m(2323, 2323), m(7007, 7007), m(2300, 23)];
+        i.bridge = vec![
+            m(8080, 8080), m(2323, 2323), m(7007, 7007), m(2300, 23),
+            BridgeMapping { protocol: NatProto::Udp, ..m(7007, 7007) },
+        ];
     }
     n.link(net, 0, r1, 0);
     n.link(net, 1, ext, 0);

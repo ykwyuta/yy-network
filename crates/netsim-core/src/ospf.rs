@@ -420,11 +420,19 @@ pub struct OspfHello {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OspfDbd {
+    #[serde(default = "default_dbd_mtu")]
+    pub mtu: u16,
+    #[serde(default = "default_options")]
+    pub options: u8,
     pub init: bool,
     pub more: bool,
     pub master: bool,
     pub seq: u32,
     pub headers: Vec<LsaHeader>,
+}
+
+fn default_dbd_mtu() -> u16 {
+    1500
 }
 
 fn default_options() -> u8 {
@@ -509,6 +517,7 @@ impl OspfPacket {
             }
             OspfBody::Dbd(d) => {
                 v.push("タイプ: 2 (Database Description)".into());
+                v.push(format!("インターフェースMTU: {}", d.mtu));
                 v.push(format!(
                     "フラグ: {} ({}{}{}) / DDシーケンス番号: {}",
                     if d.flags().is_empty() { "なし".into() } else { d.flags() },
@@ -571,8 +580,8 @@ impl OspfPacket {
                 }
             }
             OspfBody::Dbd(d) => {
-                b.extend_from_slice(&1500u16.to_be_bytes());
-                b.push(0x02);
+                b.extend_from_slice(&d.mtu.to_be_bytes());
+                b.push(d.options);
                 b.push((u8::from(d.init) << 2) | (u8::from(d.more) << 1) | u8::from(d.master));
                 b.extend_from_slice(&d.seq.to_be_bytes());
                 for h in &d.headers {
@@ -862,6 +871,7 @@ pub struct Neighbor {
     /// This router is the master of the database exchange.
     pub master: bool,
     dd_seq: u32,
+    summary: std::collections::VecDeque<LsaHeader>,
     last_dbd: Option<OspfDbd>,
     last_dbd_at: SimTime,
     pub requests: BTreeMap<LsaKey, LsaHeader>,
@@ -1386,6 +1396,7 @@ impl IpNode {
                 bdr: h.bdr,
                 master: false,
                 dd_seq: 0,
+                summary: Default::default(),
                 last_dbd: None,
                 last_dbd_at: 0,
                 requests: BTreeMap::new(),
@@ -1558,9 +1569,32 @@ impl IpNode {
         nb.state = NbrState::ExStart;
         nb.master = true;
         nb.dd_seq = seq;
+        nb.summary.clear();
         nb.requests.clear();
         nb.retrans.clear();
-        self.ospf_send_dbd(ctx, k, OspfDbd { init: true, more: true, master: true, seq, headers: vec![] });
+        let mtu = self.ospf_dbd_mtu(k.0);
+        let options = self.ospf.area_kind(self.rt.ospf.ifaces[k.0].area).options();
+        self.ospf_send_dbd(ctx, k, OspfDbd { mtu, options, init: true, more: true, master: true, seq, headers: vec![] });
+    }
+
+    fn ospf_dbd_mtu(&self, iface: usize) -> u16 {
+        if self.rt.ospf.ifaces[iface].virt.is_some() { 0 } else { self.ifaces[iface].mtu }
+    }
+
+    fn ospf_next_dbd(&mut self, ctx: &mut Ctx, k: (usize, Ipv4Addr)) -> bool {
+        let mtu = self.ospf_dbd_mtu(k.0);
+        let area = self.rt.ospf.ifaces[k.0].area;
+        let options = self.ospf.area_kind(area).options();
+        let link_mtu = if mtu == 0 { 576 } else { usize::from(mtu) };
+        // IPv4 header, OSPF header, DBD fixed fields, and an optional MD5 trailer.
+        let auth_len = if matches!(self.ospf.area(area).auth, OspfAuth::Md5 { .. }) { 16 } else { 0 };
+        let max_headers = link_mtu.saturating_sub(20 + 24 + 8 + auth_len) / 20;
+        let nb = self.rt.ospf.neighbors.get_mut(&k).unwrap();
+        let headers = nb.summary.drain(..max_headers.max(1).min(nb.summary.len())).collect();
+        let more = !nb.summary.is_empty();
+        let d = OspfDbd { mtu, options, init: false, more, master: nb.master, seq: nb.dd_seq, headers };
+        self.ospf_send_dbd(ctx, k, d);
+        more
     }
 
     fn ospf_summary_list(&self, area: u32, now: SimTime) -> Vec<LsaHeader> {
@@ -1610,12 +1644,19 @@ impl IpNode {
         let Some(rid) = self.rt.ospf.router_id else { return };
         let now = ctx.now;
         let area = self.rt.ospf.ifaces[k.0].area;
-        let Some(nb) = self.rt.ospf.neighbors.get(&k).cloned() else { return };
-        match nb.state {
+        let Some(nb) = self.rt.ospf.neighbors.get(&k) else { return };
+        let mtu = self.ospf_dbd_mtu(k.0);
+        if (mtu != 0 && d.mtu > mtu) || d.options != self.ospf.area_kind(area).options() {
+            ctx.log(Layer::L3, format!("OSPF: {} のDBDを破棄 (MTU またはオプション不一致)", k.1));
+            return;
+        }
+        let (state, master, dd_seq, ip) = (nb.state, nb.master, nb.dd_seq, nb.ip);
+        let sent_more = nb.last_dbd.as_ref().is_some_and(|x| x.more);
+        match state {
             NbrState::Down | NbrState::TwoWay => {}
             NbrState::Init => {
                 // a DBD means the neighbour sees us: treat as 2-Way received
-                if self.ospf_should_adjacent(k.0, nb.ip) {
+                if self.ospf_should_adjacent(k.0, ip) {
                     self.ospf_start_exstart(ctx, k);
                     self.ospf_dbd_input(ctx, k, d);
                 }
@@ -1629,12 +1670,13 @@ impl IpNode {
                     nb.master = false;
                     nb.dd_seq = d.seq;
                     nb.state = NbrState::Exchange;
+                    nb.summary = summary.into();
                     ctx.log(
                         Layer::L3,
                         format!("OSPF: {} のルータIDが大きい → 相手がマスタ、自分はスレーブ EXSTART → EXCHANGE (LSAヘッダ {n} 件を送信)", k.1),
                     );
-                    self.ospf_send_dbd(ctx, k, OspfDbd { init: false, more: false, master: false, seq: d.seq, headers: summary });
-                } else if !d.init && !d.master && d.seq == nb.dd_seq && k.1 < rid {
+                    self.ospf_next_dbd(ctx, k);
+                } else if !d.init && !d.master && d.seq == dd_seq && k.1 < rid {
                     // the slave answered our initial DBD: we are the master
                     let got = self.ospf_dbd_headers(k, &d.headers, now);
                     let summary = self.ospf_summary_list(area, now);
@@ -1642,8 +1684,8 @@ impl IpNode {
                     let nb = self.rt.ospf.neighbors.get_mut(&k).unwrap();
                     nb.master = true;
                     nb.state = NbrState::Exchange;
-                    nb.dd_seq += 1;
-                    let seq = nb.dd_seq;
+                    nb.dd_seq = dd_seq.wrapping_add(1);
+                    nb.summary = summary.into();
                     ctx.log(
                         Layer::L3,
                         format!(
@@ -1651,52 +1693,50 @@ impl IpNode {
                             d.headers.len()
                         ),
                     );
-                    self.ospf_send_dbd(ctx, k, OspfDbd { init: false, more: false, master: true, seq, headers: summary });
+                    self.ospf_next_dbd(ctx, k);
                 }
             }
             NbrState::Exchange | NbrState::Loading | NbrState::Full => {
-                if nb.master {
+                if master {
                     if d.master || d.init {
                         if !(d.init && k.1 < rid) {
                             self.ospf_seq_mismatch(ctx, k, "マスタ/スレーブの不一致");
                         }
                         return;
                     }
-                    if d.seq + 1 == nb.dd_seq || nb.state != NbrState::Exchange {
+                    if d.seq.wrapping_add(1) == dd_seq || state != NbrState::Exchange {
                         return; // duplicate
                     }
-                    if d.seq != nb.dd_seq {
+                    if d.seq != dd_seq {
                         return self.ospf_seq_mismatch(ctx, k, "シーケンス番号の不一致");
                     }
                     let got = self.ospf_dbd_headers(k, &d.headers, now);
-                    let sent_more = nb.last_dbd.as_ref().map(|x| x.more).unwrap_or(false);
                     if !d.more && !sent_more {
                         if got > 0 {
                             ctx.log(Layer::L3, format!("OSPF: {} から追加のLSAヘッダ (要求 {got} 件)", k.1));
                         }
                         self.ospf_exchange_done(ctx, k);
                     } else {
-                        let nb = self.rt.ospf.neighbors.get_mut(&k).unwrap();
-                        nb.dd_seq += 1;
-                        let seq = nb.dd_seq;
-                        self.ospf_send_dbd(ctx, k, OspfDbd { init: false, more: false, master: true, seq, headers: vec![] });
+                        self.rt.ospf.neighbors.get_mut(&k).unwrap().dd_seq = dd_seq.wrapping_add(1);
+                        self.ospf_next_dbd(ctx, k);
                     }
                 } else {
                     if !d.master || d.init {
-                        if !(d.init && d.master && nb.state == NbrState::Exchange && d.seq == nb.dd_seq) {
+                        if !(d.init && d.master && state == NbrState::Exchange && d.seq == dd_seq) {
                             self.ospf_seq_mismatch(ctx, k, "マスタ/スレーブの不一致");
-                        }
-                        return;
-                    }
-                    if d.seq == nb.dd_seq {
-                        // duplicate from the master: repeat our last answer
-                        if let Some(last) = nb.last_dbd.clone() {
-                            let ip = nb.ip;
+                        } else if let Some(last) = nb.last_dbd.clone() {
                             self.ospf_send(ctx, k.0, ip, OspfBody::Dbd(last));
                         }
                         return;
                     }
-                    if nb.state != NbrState::Exchange || d.seq != nb.dd_seq.wrapping_add(1) {
+                    if d.seq == dd_seq {
+                        // duplicate from the master: repeat our last answer
+                        if let Some(last) = nb.last_dbd.clone() {
+                            self.ospf_send(ctx, k.0, ip, OspfBody::Dbd(last));
+                        }
+                        return;
+                    }
+                    if state != NbrState::Exchange || d.seq != dd_seq.wrapping_add(1) {
                         return self.ospf_seq_mismatch(ctx, k, "シーケンス番号の不一致");
                     }
                     let got = self.ospf_dbd_headers(k, &d.headers, now);
@@ -1706,8 +1746,8 @@ impl IpNode {
                     );
                     let nb = self.rt.ospf.neighbors.get_mut(&k).unwrap();
                     nb.dd_seq = d.seq;
-                    self.ospf_send_dbd(ctx, k, OspfDbd { init: false, more: false, master: false, seq: d.seq, headers: vec![] });
-                    if !d.more {
+                    let more = self.ospf_next_dbd(ctx, k);
+                    if !d.more && !more {
                         self.ospf_exchange_done(ctx, k);
                     }
                 }

@@ -559,19 +559,41 @@ impl DnsMessage {
         Some(t)
     }
 
+    pub(crate) fn tcp_frame(&self) -> Option<Vec<u8>> {
+        let data = self.encode();
+        let len = u16::try_from(data.len()).ok()?;
+        let mut frame = Vec::with_capacity(data.len() + 2);
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(&data);
+        Some(frame)
+    }
+
     pub fn decode(b: &[u8]) -> Option<DnsMessage> {
+        Self::decode_axfr(b, None)
+    }
+
+    pub(crate) fn decode_axfr(b: &[u8], continuation: Option<&str>) -> Option<DnsMessage> {
         if b.len() < 12 {
             return None;
         }
         let id = u16::from_be_bytes([b[0], b[1]]);
         let cnt = |i: usize| u16::from_be_bytes([b[i], b[i + 1]]) as usize;
         let (qd, an, ns, ar) = (cnt(4), cnt(6), cnt(8), cnt(10));
-        if qd != 1 {
-            return None;
-        }
-        let (question, mut i) = decode_name(b, 12)?;
-        let qtype = u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]);
-        i += 4;
+        let (question, qtype, mut i) = match qd {
+            1 => {
+                let (question, i) = decode_name(b, 12)?;
+                let qtype = u16::from_be_bytes(b.get(i..i + 2)?.try_into().ok()?);
+                let class = u16::from_be_bytes(b.get(i + 2..i + 4)?.try_into().ok()?);
+                if class != 1 {
+                    return None;
+                }
+                (question, qtype, i + 4)
+            }
+            0 if b[2] & 0x80 != 0 && b[3] & 0x0f == RCODE_NOERROR => {
+                (continuation?.to_string(), TYPE_AXFR, 12)
+            }
+            _ => return None,
+        };
         let mut secs = [Vec::new(), Vec::new(), Vec::new()];
         let mut edns = None;
         let mut dnssec_ok = false;

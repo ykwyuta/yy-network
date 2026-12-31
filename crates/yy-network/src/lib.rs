@@ -6,6 +6,9 @@ pub mod app;
 mod canvas;
 pub mod files;
 mod inspector;
+mod lab;
+mod route_view;
+mod terminal;
 mod trace_view;
 mod util;
 
@@ -99,12 +102,28 @@ pub fn spawn_sim_thread(shared: SharedRef) {
         .name("netsim".into())
         .spawn(move || {
             let mut last = Instant::now();
+            let mut target = 0;
+            let mut previous_time = 0;
             loop {
                 thread::sleep(Duration::from_millis(4));
                 let now = Instant::now();
-                let dt = (now - last).as_secs_f64();
+                let dt = (now - last).as_secs_f64().min(0.25);
                 last = now;
-                step_sim(&mut lock(&shared), dt);
+                let mut s = lock(&shared);
+                // a lagging simulation catches up over later slices instead
+                // of blocking the GUI (at most 250 ms behind)
+                let sim_time = s.net.rt.now;
+                if sim_time < previous_time || !s.running {
+                    target = sim_time;
+                }
+                if s.running {
+                    let busy = s.net.pending_events() > 0;
+                    let speed = if busy || !s.skip_idle { s.speed } else { s.speed.max(1.0) };
+                    let elapsed = (dt * 1e6 * speed).max(1.0) as u64;
+                    target = (target.max(sim_time) + elapsed).min(sim_time + 250 * netsim_core::MS);
+                }
+                s.net.advance_slice(target, Duration::from_millis(3));
+                previous_time = s.net.rt.now;
             }
         })
         .expect("failed to start simulation thread");
@@ -122,7 +141,11 @@ pub fn run_desktop() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_inner_size([1500.0, 920.0])
-            .with_min_inner_size([900.0, 600.0]),
+            .with_min_inner_size([900.0, 600.0])
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/yy-network.png"))
+                    .expect("embedded application icon must be a valid PNG"),
+            ),
         ..Default::default()
     };
     if std::env::var("YYNET_RENDERER").map(|v| v == "glow").unwrap_or(false) {

@@ -43,7 +43,7 @@ pub struct YyApp {
     pub selected_trace: Option<u64>,
     pub pan: egui::Vec2,
     pub zoom: f32,
-    pub dragging: Option<DeviceId>,
+    pub canvas_drag: Option<crate::canvas::CanvasDrag>,
     pub edits: Edits,
     pub bottom_tab: BottomTab,
     pub inspector_tab: InspectorTab,
@@ -52,7 +52,12 @@ pub struct YyApp {
     pub lookup_type: &'static str,
     pub http_target: String,
     pub http_port: String,
+    pub http_tls: bool,
+    pub terminal: crate::terminal::TerminalWindow,
+    pub(crate) lab: crate::lab::LabWindow,
+    route: crate::route_view::RouteWindow,
     pub trace_filter: String,
+    pub trace_rows: crate::trace_view::PacketRows,
     pub hide_keepalive: bool,
     pub trace_only_selected: bool,
     pub follow_trace: bool,
@@ -89,10 +94,24 @@ pub struct YyApp {
 }
 
 impl YyApp {
+    /// `font`: Japanese font bytes for platforms without one (web);
+    /// `preset`: the sample loaded at start, for the first status line.
     pub fn new(cc: &eframe::CreationContext<'_>, shared: SharedRef, font: Option<Vec<u8>>, preset: &str) -> Self {
-        util::install_fonts(&cc.egui_ctx, font);
-        cc.egui_ctx.set_theme(egui::Theme::Light);
-        cc.egui_ctx.all_styles_mut(|s| {
+        Self::build(&cc.egui_ctx, shared, font, preset)
+    }
+
+    /// For tests: the bundled fonts and the unfitted 1:1 view.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_context(ctx: &egui::Context, shared: SharedRef) -> Self {
+        let mut app = Self::build(ctx, shared, None, "nat");
+        app.fit_request = false;
+        app
+    }
+
+    fn build(ctx: &egui::Context, shared: SharedRef, font: Option<Vec<u8>>, preset: &str) -> Self {
+        util::install_fonts(ctx, font);
+        ctx.set_theme(egui::Theme::Light);
+        ctx.all_styles_mut(|s| {
             s.spacing.item_spacing = egui::vec2(6.0, 4.0);
         });
         YyApp {
@@ -103,7 +122,7 @@ impl YyApp {
             selected_trace: None,
             pan: egui::vec2(0.0, 0.0),
             zoom: 1.0,
-            dragging: None,
+            canvas_drag: None,
             edits: Edits::default(),
             bottom_tab: BottomTab::Packets,
             inspector_tab: InspectorTab::Config,
@@ -112,7 +131,12 @@ impl YyApp {
             lookup_type: "A",
             http_target: "192.168.1.10".into(),
             http_port: "80".into(),
+            http_tls: false,
+            terminal: Default::default(),
+            lab: Default::default(),
+            route: Default::default(),
             trace_filter: String::new(),
+            trace_rows: Default::default(),
             hide_keepalive: true,
             trace_only_selected: false,
             follow_trace: true,
@@ -144,18 +168,24 @@ impl YyApp {
         }
     }
 
-    fn replace_network(&mut self, mut net: Network) {
+    pub(crate) fn replace_network(&mut self, mut net: Network) {
         let mut s = lock(&self.shared);
         // keep the bridge runtime (listeners) – they will be re-synced
         std::mem::swap(&mut s.net, &mut net);
-        let old_bridge = std::mem::take(&mut net.rt.bridge);
+        let mut old_bridge = std::mem::take(&mut net.rt.bridge);
+        old_bridge.stop_all();
         s.net.rt.bridge = old_bridge;
         s.net.start_dhcp_clients();
         drop(s);
         self.selected = Selection::None;
         self.selected_trace = None;
         self.connect_from = None;
+        self.canvas_drag = None;
         self.edits.clear();
+        self.terminal = Default::default();
+        self.route = Default::default();
+        self.lab.leave_exercise();
+        self.trace_rows = Default::default();
         self.bridge_sig.clear();
         self.fit_request = true;
     }
@@ -166,7 +196,7 @@ impl YyApp {
         }
         let mut s = lock(&self.shared);
         let on = s.bridge_on;
-        let sig = format!("{on}{:?}", s.net.bridge_mappings());
+        let sig = if on { format!("{:?}", s.net.bridge_mappings()) } else { "off".into() };
         if sig != self.bridge_sig {
             s.net.sync_bridge(on);
             self.bridge_sig = sig;
@@ -179,13 +209,30 @@ impl YyApp {
         if self.compact {
             return self.compact_bar(ui);
         }
+        // medium width: the simulation controls get a row of their own
+        let compact = ui.available_width() < 1150.0;
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("ファイル", |ui| self.file_menu(ui));
             ui.menu_button("サンプル", |ui| self.sample_menu(ui));
             ui.menu_button("表示", |ui| self.view_menu(ui));
-            ui.separator();
-            self.sim_controls(ui);
+            ui.menu_button("演習・診断", |ui| self.lab_menu(ui));
+            if !compact {
+                ui.separator();
+                self.sim_controls(ui);
+            }
         });
+        if compact {
+            ui.horizontal_wrapped(|ui| self.sim_controls(ui));
+        }
+    }
+
+    fn lab_menu(&mut self, ui: &mut egui::Ui) {
+        for (page, label) in crate::lab::Page::ALL {
+            if ui.button(label).clicked() {
+                self.lab.open(page);
+                ui.close();
+            }
+        }
     }
 
     /// Top bar for phones: everything that the side panels and the wide bar
@@ -196,6 +243,7 @@ impl YyApp {
                 ui.menu_button("ファイル", |ui| self.file_menu(ui));
                 ui.menu_button("サンプル", |ui| self.sample_menu(ui));
                 ui.menu_button("表示", |ui| self.view_menu(ui));
+                ui.menu_button("演習・診断", |ui| self.lab_menu(ui));
                 ui.menu_button("速度", |ui| {
                     let mut s = lock(&self.shared);
                     Self::speed_controls(ui, &mut s);
@@ -284,6 +332,9 @@ impl YyApp {
         s.net.reset_runtime();
         s.net.start_dhcp_clients();
         self.selected_trace = None;
+        self.trace_rows = Default::default();
+        self.terminal.invalidate_output();
+        self.route = Default::default();
         self.bridge_sig.clear();
     }
 
@@ -310,6 +361,7 @@ impl YyApp {
                 }
                 if ui.button("開く…").clicked() {
                     ui.close();
+                    self.files.opening_snapshot = false;
                     if let Some(r) = self.files.open_json() {
                         self.opened(r);
                     }
@@ -434,6 +486,9 @@ impl YyApp {
             s.net.reset_runtime();
             s.net.start_dhcp_clients();
             self.selected_trace = None;
+            self.trace_rows = Default::default();
+            self.terminal.invalidate_output();
+            self.route = Default::default();
             self.bridge_sig.clear();
         }
         if crate::WEB {
@@ -451,13 +506,14 @@ impl YyApp {
         };
         let maps = s.net.bridge_mappings();
         let tip = if maps.is_empty() {
-            "「インターネット(外部)」機器に外部公開ポートを設定すると、実PCのブラウザやtelnetから仮想ネットワークに接続できます。".to_string()
+            "「プライベートエンドポイント」で仮想 LAN から実サービスへ接続できます。「インターネット(外部)」で外向き中継や実PCへの公開を設定できます。".to_string()
         } else {
             let mut t = String::from("実PCのポート → 仮想ネットワーク:\n");
             let lan = crate::local_ip().map(|i| i.to_string()).unwrap_or("0.0.0.0".into());
             for (_, _, m) in &maps {
                 t.push_str(&format!(
-                    "  {}:{} → {}:{}{}\n",
+                    "  {} {}:{} → {}:{}{}\n",
+                    m.protocol.name().to_uppercase(),
                     if m.bind_all { lan.as_str() } else { "127.0.0.1" },
                     m.listen_port,
                     m.target_ip,
@@ -546,7 +602,13 @@ impl eframe::App for YyApp {
         }
         self.sync_bridge();
         if let Some(r) = self.files.ui(&ctx) {
-            self.opened(r);
+            if std::mem::take(&mut self.files.opening_snapshot) {
+                if let Err(e) = self.lab.import_snapshot(r) {
+                    self.status = e;
+                }
+            } else {
+                self.opened(r);
+            }
         }
         if crate::WEB {
             // no threads in the browser: the simulation advances once per frame
@@ -593,7 +655,7 @@ impl eframe::App for YyApp {
         });
         if self.compact {
             self.compact_panels(ui, width);
-            return self.finish_frame(&ctx);
+            return self.finish_frame(ui);
         }
         if self.show_palette {
             egui::Panel::left("palette").resizable(false).default_size(if narrow { 140.0 } else { 170.0 }).show(ui, |ui| {
@@ -602,9 +664,7 @@ impl eframe::App for YyApp {
         }
         if self.show_inspector {
             egui::Panel::right("inspector").resizable(true).default_size(if narrow { 300.0 } else { 400.0 }).show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    crate::inspector::show(self, ui);
-                });
+                self.inspector_scroll(ui);
             });
         }
         if self.show_trace {
@@ -616,7 +676,7 @@ impl eframe::App for YyApp {
             crate::canvas::show(self, ui);
         });
 
-        self.finish_frame(&ctx);
+        self.finish_frame(ui);
     }
 }
 
@@ -635,9 +695,7 @@ impl YyApp {
                             self.compact_info = false;
                         }
                     });
-                    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                        crate::inspector::show(self, ui);
-                    });
+                    self.inspector_scroll(ui);
                 });
         }
         if self.compact_trace {
@@ -650,8 +708,28 @@ impl YyApp {
         });
     }
 
-    /// Per-frame housekeeping shared by both layouts.
-    fn finish_frame(&mut self, ctx: &egui::Context) {
+    fn inspector_scroll(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::both().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+            ui.set_max_width(viewport.width());
+            crate::inspector::show(self, ui);
+        });
+    }
+
+    /// Floating windows and per-frame housekeeping shared by both layouts.
+    fn finish_frame(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if let Some(device) = self.terminal.show(ui, &self.shared) {
+            self.route.open(&lock(&self.shared).net, device);
+        }
+        if let Some(trace) = self.route.show(ui, &self.shared) {
+            self.bottom_tab = BottomTab::Packets;
+            self.selected_trace = Some(trace);
+            self.compact_trace = true;
+        }
+        let mut lab = std::mem::take(&mut self.lab);
+        lab.show(ui, self);
+        self.lab = lab;
+
         // Android has no hardware keyboard: open the on-screen one while a
         // text field has focus
         if let Some(kb) = &self.soft_keyboard {
@@ -666,10 +744,7 @@ impl YyApp {
             let s = lock(&self.shared);
             (s.running, s.net.pending_events() > 0 || s.bridge_on)
         };
-        if running || busy {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        }
+        let interval = if running && busy { 16 } else if running || busy { 100 } else { 250 };
+        ctx.request_repaint_after(std::time::Duration::from_millis(interval));
     }
 }

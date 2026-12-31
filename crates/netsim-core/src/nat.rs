@@ -14,8 +14,9 @@ pub enum NatSide {
     Outside,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NatProto {
+    #[default]
     Tcp,
     Udp,
 }

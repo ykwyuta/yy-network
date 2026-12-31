@@ -15,6 +15,8 @@ pub struct FileIo {
     pub data_dir: Option<PathBuf>,
     /// Android: the file list shown by "open".
     browse: Option<Vec<PathBuf>>,
+    /// The file being opened is a lab snapshot, not a network.
+    pub opening_snapshot: bool,
 }
 
 impl FileIo {
@@ -65,12 +67,13 @@ impl FileIo {
             let list = self.browse.as_ref()?;
             let mut chosen = None;
             let mut open = true;
-            eframe::egui::Window::new("ネットワークを開く").collapsible(false).open(&mut open).show(ctx, |ui| {
+            let title = if self.opening_snapshot { "スナップショットを開く" } else { "ネットワークを開く" };
+            eframe::egui::Window::new(title).collapsible(false).open(&mut open).show(ctx, |ui| {
                 if let Some(d) = &self.data_dir {
                     ui.label(eframe::egui::RichText::new(format!("保存先: {}", d.display())).small().weak());
                 }
                 if list.is_empty() {
-                    ui.label("保存されたネットワークはまだありません。");
+                    ui.label("保存されたファイルはまだありません。");
                 }
                 for p in list {
                     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();

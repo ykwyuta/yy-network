@@ -2,18 +2,23 @@
 
 
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum App {
+    DnsServer { rx: Vec<u8> },
+    DnsClient {
+        rx: Vec<u8>,
+        query: crate::dns::DnsMessage,
+        transaction: crate::resolver::DnsTransaction,
+        transfer: Vec<crate::dns::Rr>,
+    },
     /// RFC 862 echo server (TCP 7).
     Echo,
-    /// Minimal HTTP/1.1 server (TCP 80).
-    HttpServer { req: Vec<u8> },
+    Web(Box<crate::web::WebConnection>),
+    TcpProbe { output: Option<crate::terminal::CommandSink>, started: crate::SimTime },
     /// Telnet-style device console (TCP 23).
     Cli(CliState),
     /// Socket bridged to a real OS TCP connection.
-    Bridge { conn_id: u64 },
-    /// HTTP client started from the GUI; logs the response.
-    HttpClient { resp: Vec<u8>, path: String },
+    Bridge { conn_id: u64, outbound: bool },
     /// BGP session (TCP 179) with a neighbour.
     Bgp { peer: std::net::Ipv4Addr, rx: Vec<u8> },
 }
@@ -128,15 +133,29 @@ pub fn http_request_complete(req: &[u8]) -> Option<String> {
 }
 
 pub fn http_response(device: &str, server_ip: std::net::IpAddr, client_ip: std::net::IpAddr, request_line: &str, message: &str, now: &str) -> Vec<u8> {
-    let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+    let words: Vec<_> = request_line.split_whitespace().collect();
+    let [method, path, "HTTP/1.0" | "HTTP/1.1"] = words.as_slice() else {
+        return http_error("400 Bad Request");
+    };
+    if !path.starts_with('/') {
+        return http_error("400 Bad Request");
+    }
+    let head = match *method {
+        "GET" => false,
+        "HEAD" => true,
+        _ => return http_error("405 Method Not Allowed"),
+    };
+    let server: String = device.chars().filter(|c| !c.is_control()).collect();
     if let Some(n) = path.strip_prefix("/download/").and_then(|n| n.parse::<usize>().ok()) {
         // bulk data for watching TCP flow / congestion control
         let n = n.min(20_000_000);
         let mut r = format!(
-            "HTTP/1.1 200 OK\r\nServer: yy-network/{device}\r\nContent-Type: application/octet-stream\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nServer: yy-network/{server}\r\nContent-Type: application/octet-stream\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n"
         )
         .into_bytes();
-        r.extend((0..n).map(|i| b'a' + (i % 26) as u8));
+        if !head {
+            r.extend((0..n).map(|i| b'a' + (i % 26) as u8));
+        }
         return r;
     }
     let msg = if message.is_empty() {
@@ -160,12 +179,19 @@ td{{padding:.2em 1em .2em 0}}.msg{{font-size:1.2em}}</style></head><body><div cl
         path = html_escape(path),
     );
     let mut r = format!(
-        "HTTP/1.1 200 OK\r\nServer: yy-network/{device}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nServer: yy-network/{server}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )
     .into_bytes();
-    r.extend_from_slice(body.as_bytes());
+    if !head {
+        r.extend_from_slice(body.as_bytes());
+    }
     r
+}
+
+pub(crate) fn http_error(status: &str) -> Vec<u8> {
+    let allow = if status.starts_with("405") { "Allow: GET, HEAD\r\n" } else { "" };
+    format!("HTTP/1.1 {status}\r\n{allow}Content-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
 }
 
 fn html_escape(s: &str) -> String {

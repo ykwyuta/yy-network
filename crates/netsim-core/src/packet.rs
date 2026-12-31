@@ -30,6 +30,7 @@ pub struct EthernetFrame {
 pub enum EtherPayload {
     Arp(ArpPacket),
     Ipv4(Ipv4Packet),
+    Ipv6(crate::ipv6::Ipv6Packet),
     /// IEEE 802.1D BPDU (802.3 length + LLC encapsulation).
     Bpdu(crate::stp::Bpdu),
     Raw { ethertype: u16, data: Vec<u8> },
@@ -202,6 +203,7 @@ impl EthernetFrame {
             EtherPayload::Ipv4(ip) => match &ip.payload {
                 IpPayload::Ospf(_) => ProtoClass::Ospf,
                 IpPayload::Icmp(_) => ProtoClass::Icmp,
+                IpPayload::Tcp(t) if t.src_port == 53 || t.dst_port == 53 => ProtoClass::Dns,
                 IpPayload::Tcp(_) => ProtoClass::Tcp,
                 IpPayload::Udp(u) => {
                     if matches!(u.src_port, 67 | 68) || matches!(u.dst_port, 67 | 68) {
@@ -214,19 +216,29 @@ impl EthernetFrame {
                 }
                 IpPayload::Fragment(_) | IpPayload::Raw { .. } => ProtoClass::Other,
             },
+            EtherPayload::Ipv6(ip) => ip.class(),
             EtherPayload::Raw { .. } => ProtoClass::Other,
         }
     }
 
     /// Wire length in bytes (without FCS), padded to the Ethernet minimum.
     pub fn wire_len(&self) -> usize {
-        self.encode().len().max(60)
+        let header = 14 + usize::from(self.vlan.is_some()) * 4;
+        let payload = match &self.payload {
+            EtherPayload::Arp(_) => 28,
+            EtherPayload::Ipv4(ip) => ip.total_len(),
+            EtherPayload::Ipv6(ip) => ip.total_len(),
+            EtherPayload::Bpdu(bpdu) => bpdu.encode().len() + if bpdu.vlan.is_some() { 8 } else { 3 },
+            EtherPayload::Raw { data, .. } => data.len(),
+        };
+        (header + payload).max(60)
     }
 
     /// One-line human readable summary, like a packet analyser "Info" column.
     pub fn summary(&self) -> String {
         let vlan = self.vlan.map(|v| format!("[VLAN {v}] ")).unwrap_or_default();
         let body = match &self.payload {
+            EtherPayload::Ipv6(ip) => ip.summary(),
             EtherPayload::Arp(a) => match a.op {
                 ArpOp::Request => format!("ARP Who has {}? Tell {}", a.target_ip, a.sender_ip),
                 ArpOp::Reply => format!("ARP {} is at {}", a.sender_ip, a.sender_mac),
@@ -265,6 +277,7 @@ impl EthernetFrame {
                             )
                         }
                     }
+                    IpPayload::Tcp(t) if dns_tcp_of(t).is_some() => dns_tcp_of(t).unwrap().summary(),
                     IpPayload::Tcp(t) if (t.src_port == 179 || t.dst_port == 179) && !crate::bgp::decode_all(&t.payload).is_empty() => {
                         crate::bgp::decode_all(&t.payload).iter().map(|m| m.summary()).collect::<Vec<_>>().join(" / ")
                     }
@@ -310,6 +323,7 @@ impl EthernetFrame {
         let et = match &self.payload {
             EtherPayload::Arp(_) => ETHERTYPE_ARP,
             EtherPayload::Ipv4(_) => ETHERTYPE_IPV4,
+            EtherPayload::Ipv6(_) => 0x86dd,
             EtherPayload::Bpdu(_) => 0,
             EtherPayload::Raw { ethertype, .. } => *ethertype,
         };
@@ -328,6 +342,7 @@ impl EthernetFrame {
         l2.push(format!("フレーム長: {} bytes", self.wire_len()));
         out.push((title.to_string(), l2));
         match &self.payload {
+            EtherPayload::Ipv6(ip) => out.extend(ip.layers()),
             EtherPayload::Bpdu(b) => out.push(("L2 STP BPDU".into(), b.describe())),
             EtherPayload::Arp(a) => out.push((
                 "L2.5 ARP".into(),
@@ -429,6 +444,8 @@ impl EthernetFrame {
                             for m in bgp {
                                 out.push(("L7 BGP-4".into(), m.describe()));
                             }
+                        } else if let Some(dns) = dns_tcp_of(t) {
+                            out.push(("L7 DNS over TCP".into(), dns.describe()));
                         } else if !t.payload.is_empty() {
                             out.push(("L7 データ".into(), vec![preview(&t.payload)]));
                         }
@@ -501,6 +518,10 @@ impl EthernetFrame {
                 b.extend_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
                 b.extend_from_slice(&ip.encode());
             }
+            EtherPayload::Ipv6(ip) => {
+                b.extend_from_slice(&0x86ddu16.to_be_bytes());
+                b.extend_from_slice(&ip.encode());
+            }
             EtherPayload::Raw { ethertype, data } => {
                 b.extend_from_slice(&ethertype.to_be_bytes());
                 b.extend_from_slice(data);
@@ -564,7 +585,7 @@ impl Ipv4Packet {
             IpPayload::Fragment(f) => f.data.len(),
             IpPayload::Raw { data, .. } => data.len(),
             IpPayload::Udp(u) => 8 + u.payload.len(),
-            IpPayload::Tcp(t) => 20 + if t.mss.is_some() { 4 } else { 0 } + t.payload.len(),
+            IpPayload::Tcp(t) => t.wire_len(),
             _ => self.payload_bytes().len(),
         }
     }
@@ -696,6 +717,14 @@ impl UdpDatagram {
 
 impl TcpSegment {
     pub fn encode(&self, src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
+        self.encode_checksum(pseudo_sum(src, dst, PROTO_TCP, self.wire_len()))
+    }
+
+    pub(crate) fn wire_len(&self) -> usize {
+        20 + self.mss.is_some() as usize * 4 + self.payload.len()
+    }
+
+    pub(crate) fn encode_checksum(&self, pseudo: u32) -> Vec<u8> {
         let hl = if self.mss.is_some() { 24 } else { 20 };
         let len = hl + self.payload.len();
         let mut b = Vec::with_capacity(len);
@@ -712,7 +741,7 @@ impl TcpSegment {
             b.extend_from_slice(&m.to_be_bytes());
         }
         b.extend_from_slice(&self.payload);
-        let c = checksum(&b, pseudo_sum(src, dst, PROTO_TCP, len));
+        let c = checksum(&b, pseudo);
         b[16..18].copy_from_slice(&c.to_be_bytes());
         b
     }
@@ -753,6 +782,14 @@ pub fn unreach_name(code: u8) -> &'static str {
         13 => "管理上禁止",
         _ => "その他",
     }
+}
+
+fn dns_tcp_of(t: &TcpSegment) -> Option<crate::dns::DnsMessage> {
+    if t.src_port != 53 && t.dst_port != 53 {
+        return None;
+    }
+    let len = u16::from_be_bytes(t.payload.get(..2)?.try_into().ok()?) as usize;
+    crate::dns::DnsMessage::decode(t.payload.get(2..2 + len)?)
 }
 
 fn dns_of(u: &UdpDatagram) -> Option<crate::dns::DnsMessage> {

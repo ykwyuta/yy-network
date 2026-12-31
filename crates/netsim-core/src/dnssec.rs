@@ -164,6 +164,10 @@ pub fn sign_zone(zone: &str, seed: &str, rrs: &[Rr]) -> Vec<Rr> {
     let below_cut = |n: &str| cuts.iter().any(|c| n != c && in_zone(n, c));
     // NSEC chain over the authoritative names
     let mut names: Vec<String> = out.iter().map(|r| r.name.clone()).filter(|n| in_zone(n, &zone) && !below_cut(n)).collect();
+    let ancestors: Vec<_> = names.iter().flat_map(|name| {
+        name.match_indices('.').map(|(i, _)| &name[i + 1..])
+    }).filter(|name| in_zone(name, &zone) && !below_cut(name)).map(str::to_string).collect();
+    names.extend(ancestors);
     names.sort_by(|a, b| canonical_cmp(a, b));
     names.dedup();
     let mut nsecs = Vec::new();
