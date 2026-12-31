@@ -92,38 +92,13 @@ impl PacketRows {
 }
 
 pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut app.bottom_tab, BottomTab::Packets, RichText::new("📦 パケット").strong());
-        ui.selectable_value(&mut app.bottom_tab, BottomTab::Log, RichText::new("📝 イベントログ").strong());
-        ui.separator();
-        match app.bottom_tab {
-            BottomTab::Packets => {
-                ui.label("フィルタ");
-                ui.add(egui::TextEdit::singleline(&mut app.trace_filter).desired_width(160.0).hint_text("例: TCP, 192.168.1.10, ARP"));
-                ui.checkbox(&mut app.trace_only_selected, "選択中の機器/ケーブルのみ");
-                ui.checkbox(&mut app.hide_keepalive, "定期制御を隠す").on_hover_text("STPの定期BPDU と OSPF Hello を一覧から隠します (キャンバス上には表示されます)");
-                ui.checkbox(&mut app.follow_trace, "自動スクロール");
-            }
-            BottomTab::Log => {
-                for l in Layer::ALL {
-                    let mut on = app.log_layers.contains(&l);
-                    if ui.checkbox(&mut on, RichText::new(l.name()).color(util::layer_color(l))).changed() {
-                        if on {
-                            app.log_layers.insert(l);
-                        } else {
-                            app.log_layers.remove(&l);
-                        }
-                    }
-                }
-                ui.checkbox(&mut app.log_only_selected, "選択中の機器のみ");
-            }
-        }
-        if ui.button("クリア").clicked() {
-            lock(&app.shared).net.clear_trace();
-            app.selected_trace = None;
-            app.trace_rows = PacketRows::default();
-        }
-    });
+    // The controls must not widen the panel: everything below would follow
+    // and be cut off at the right. Phones have no height for a second row.
+    if app.compact {
+        egui::ScrollArea::horizontal().id_salt("trace_controls").show(ui, |ui| ui.horizontal(|ui| controls(app, ui)));
+    } else {
+        ui.horizontal_wrapped(|ui| controls(app, ui));
+    }
     ui.separator();
     match app.bottom_tab {
         BottomTab::Packets => ui.columns(2, |cols| {
@@ -134,6 +109,40 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             let shared = app.shared.clone();
             log_list(app, ui, &lock(&shared).net);
         }
+    }
+}
+
+/// Tabs, filters and the clear button above the lists.
+fn controls(app: &mut YyApp, ui: &mut egui::Ui) {
+    ui.selectable_value(&mut app.bottom_tab, BottomTab::Packets, RichText::new("📦 パケット").strong());
+    ui.selectable_value(&mut app.bottom_tab, BottomTab::Log, RichText::new("📝 イベントログ").strong());
+    ui.separator();
+    match app.bottom_tab {
+        BottomTab::Packets => {
+            ui.label("フィルタ");
+            ui.add(egui::TextEdit::singleline(&mut app.trace_filter).desired_width(160.0).hint_text("例: TCP, 192.168.1.10, ARP"));
+            ui.checkbox(&mut app.trace_only_selected, "選択中の機器/ケーブルのみ");
+            ui.checkbox(&mut app.hide_keepalive, "定期制御を隠す").on_hover_text("STPの定期BPDU と OSPF Hello を一覧から隠します (キャンバス上には表示されます)");
+            ui.checkbox(&mut app.follow_trace, "自動スクロール");
+        }
+        BottomTab::Log => {
+            for l in Layer::ALL {
+                let mut on = app.log_layers.contains(&l);
+                if ui.checkbox(&mut on, RichText::new(l.name()).color(util::layer_color(l))).changed() {
+                    if on {
+                        app.log_layers.insert(l);
+                    } else {
+                        app.log_layers.remove(&l);
+                    }
+                }
+            }
+            ui.checkbox(&mut app.log_only_selected, "選択中の機器のみ");
+        }
+    }
+    if ui.button("クリア").clicked() {
+        lock(&app.shared).net.clear_trace();
+        app.selected_trace = None;
+        app.trace_rows = PacketRows::default();
     }
 }
 
@@ -419,5 +428,31 @@ mod tests {
             "30,000 packets: full scan median {:?}; cached median {:?}; query rebuild {:?} over {slices} slices",
             baseline[baseline.len() / 2], cached[cached.len() / 2], cold,
         );
+    }
+
+    #[test]
+    fn a_narrow_panel_does_not_grow_beyond_its_width() {
+        let shared = crate::new_shared("nat");
+        let ctx = egui::Context::default();
+        let mut app = YyApp::with_context(&ctx, shared);
+        for tab in [BottomTab::Packets, BottomTab::Log] {
+            for compact in [false, true] {
+                app.bottom_tab = tab;
+                app.compact = compact;
+                let mut used = 0.0;
+                for _ in 0..3 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 400.0))),
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        show(&mut app, ui);
+                        used = ui.min_rect().right();
+                    });
+                    output.textures_delta.clear();
+                }
+                assert!(used <= 420.5, "compact: {compact}, used {used}");
+            }
+        }
     }
 }
