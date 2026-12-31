@@ -6,6 +6,7 @@
 
     <application
         android:label="yy-network"
+        android:icon="@mipmap/ic_launcher"
         android:hasCode="false"
         android:extractNativeLibs="false"
         android:theme="@android:style/Theme.Material.Light.NoActionBar.Fullscreen">

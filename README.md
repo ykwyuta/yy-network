@@ -210,8 +210,19 @@ cargo build --release
 
 同じ GUI をブラウザで動かせます。ブラウザからは OS のソケットを開けないため、
 **外部 (実 PC) からの接続機能だけを省いています** (上部バーに「Web版 (外部接続なし)」と表示され、
-インターネット機器の外部公開設定は出ません)。ネットワークの作成・各サンプル・パケットの観察・
+インターネット機器の外部公開・外向き中継の設定は出ません)。ネットワークの作成・各サンプル・パケットの観察・
 pcap 書き出しはそのまま使えます。ファイルを開くとブラウザのファイル選択、保存と pcap 書き出しはダウンロードになります。
+
+デスクトップ版の機能のうち、Web 版で使えるもの・使えないものは次のとおりです。
+
+| 機能 | Web 版 |
+|---|---|
+| ターミナル (ping / curl / nslookup など)・通信経路 | ○ |
+| 仮想 HTTPS (TLS) サーバ・クライアント | ○ (乱数とTLSはブラウザの暗号APIで動作) |
+| 演習・診断: 自動採点つきの演習 | ○ (採点中は画面が一瞬止まります) |
+| 演習・診断: スナップショット | ○ (読み込みはファイル選択、書き出しはダウンロード) |
+| 演習・診断: 外部通信の診断 | 仮想ネットワーク内の NAT・名前解決・経路のログのみ |
+| 外部公開 (実PC→仮想網)・外向き中継・プライベートエンドポイント | × (設定は保存され、デスクトップ版・Android 版で開くと動きます) |
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -224,7 +235,7 @@ python3 -m http.server -d web/dist 8000            # http://localhost:8000/ を�
 * `?preset=ospf` のように URL でサンプルを指定して開けます (名前は「サンプル」メニューの各項目: `stp`, `pvst`, `mstp`, `ospf`, `bgp` など)。
 * 日本語表示用に BIZ UDゴシック (SIL Open Font License 1.1) を `build.sh` がダウンロードして `web/dist/fonts` に置きます。
 * 描画は WebGL2 (glow)。シミュレーションはブラウザの描画ループの中で進むため、タブが裏に回っている間は止まります。
-* GitHub Actions が Web 版もビルドし、`yy-network-web` という成果物として保存します。
+* GitHub Actions が Web 版もビルドし、`yy-network-web` という成果物として保存します (ライセンス本文と同じコミットのソースアーカイブを同梱)。
 
 ## Android 版
 
@@ -269,7 +280,9 @@ adb install android/app/build/outputs/apk/release/app-release.apk
 
 * Java/Kotlin のコードは無く、`android.app.NativeActivity` が Rust のライブラリ `libyy_network_android.so` を読み込みます (描画は OpenGL ES)。
 * APK はデバッグ鍵で署名されているので、そのままサイドロードできます (ストア配布には独自の署名設定が必要です)。
-* GitHub Actions が APK をビルドし、`yy-network-android` という成果物として保存します。
+* GitHub Actions が APK をビルドし、`yy-network-android` という成果物として保存します (ライセンス本文と同じコミットのソースアーカイブを同梱)。
+* ターミナル・演習・スナップショット・HTTPS・外部公開 (TCP / UDP)・外向き中継・プライベートエンドポイントなど、デスクトップ版の機能はすべて使えます。
+  スナップショットの保存先はネットワークと同じアプリのフォルダです。画面キーボードが開いている間は、キーボードより上の領域に画面を詰めて表示します。
 
 ## 使い方
 
@@ -322,4 +335,4 @@ android/         Android の Gradle プロジェクト (NativeActivity) とビ�
 
 ## ライセンス
 
-yy-network は **GNU General Public License v3.0 only** で提供します。ライセンス本文は [LICENSE](LICENSE) にあります。GitHub Actions の Windows 成果物には、実行ファイルと同じコミットのソースアーカイブおよびライセンス本文を同梱します。
+yy-network は **GNU General Public License v3.0 only** で提供します。ライセンス本文は [LICENSE](LICENSE) にあります。GitHub Actions の Windows・Web・Android の成果物には、それぞれ同じコミットのソースアーカイブおよびライセンス本文を同梱します。アプリの「表示 → このアプリについて・ライセンス」でも、版・ライセンス・ソースの入手先を確認できます。

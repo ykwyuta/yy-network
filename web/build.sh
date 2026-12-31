@@ -18,6 +18,9 @@ if command -v wasm-opt >/dev/null; then
   wasm-opt -Oz -o "$OUT/yy-network_bg.wasm" "$OUT/yy-network_bg.wasm"
 fi
 cp web/index.html "$OUT/"
+cp -r web/icons "$OUT/"
+# GPL-3.0: the licence text goes with every copy
+cp LICENSE "$OUT/LICENSE.txt"
 # Japanese UI font (BIZ UDGothic, SIL Open Font License 1.1)
 if [ ! -s "$OUT/fonts/BIZUDGothic-Regular.ttf" ]; then
   curl -sSfL -o "$OUT/fonts/BIZUDGothic-Regular.ttf" "$FONT_URL/BIZUDGothic-Regular.ttf"

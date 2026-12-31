@@ -339,6 +339,10 @@ impl LabWindow {
     }
 
     fn external(&mut self, ui: &mut egui::Ui, app: &mut YyApp) {
+        if crate::WEB {
+            ui.label(egui::RichText::new("Web版はブラウザから実 OS のソケットを使えないため、外部接続 (公開・外向き中継・プライベートエンドポイント) はありません。ここには仮想ネットワーク内の NAT・名前解決・経路のログだけが表示されます。").color(egui::Color32::from_rgb(170, 90, 20)));
+            ui.separator();
+        }
         let (enabled, flows, logs) = {
             let state = lock(&app.shared);
             let flows = state

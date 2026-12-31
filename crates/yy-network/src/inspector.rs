@@ -451,7 +451,11 @@ fn ip_config(
         let endpoint = ip.private_endpoint.get_or_insert_with(Default::default);
         ui.heading("外部サービス");
         private_endpoint_fields(ui, edits, &format!("pe-target{id}"), endpoint);
-        ui.label(RichText::new("仮想側からは、この機器の IPv4 アドレスと上のポートで接続します。中継には「外部接続」の有効化が必要です。").small().weak());
+        if crate::WEB {
+            ui.label(RichText::new("Web版ではブラウザから実サービスへ接続できないため、この機器は中継しません (設定は保存され、デスクトップ版・Android版で開くと動きます)。").small().color(Color32::from_rgb(170, 90, 20)));
+        } else {
+            ui.label(RichText::new("仮想側からは、この機器の IPv4 アドレスと上のポートで接続します。中継には「外部接続」の有効化が必要です。").small().weak());
+        }
     } else {
         let mut addresses: Vec<_> = ip.ifaces.iter()
             .filter(|iface| iface.enabled)
@@ -462,6 +466,9 @@ fn ip_config(
         egui::CollapsingHeader::new("プライベートエンドポイント (既存IP)")
             .default_open(!ip.bound_private_endpoints.is_empty())
             .show(ui, |ui| {
+                if crate::WEB {
+                    ui.label(RichText::new("Web版では実サービスへの中継は行いません (デスクトップ版・Android版の機能)。").small().weak());
+                }
                 let mut remove = None;
                 for (index, bind) in ip.bound_private_endpoints.iter_mut().enumerate() {
                     ui.group(|ui| {

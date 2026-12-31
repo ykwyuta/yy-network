@@ -75,6 +75,9 @@ pub struct YyApp {
     last_frame: Option<f64>,
     /// Android: show / hide the on-screen keyboard.
     pub soft_keyboard: Option<Box<dyn Fn(bool)>>,
+    /// Android: bottom edge (in physical pixels) of the part of the window
+    /// the user can see; it moves up while the on-screen keyboard is open.
+    pub visible_bottom: Option<Box<dyn Fn() -> Option<f32>>>,
     kb_shown: bool,
     pub show_palette: bool,
     pub show_inspector: bool,
@@ -91,6 +94,8 @@ pub struct YyApp {
     pub fit_request: bool,
     /// Pan so that this device is visible (after a panel opened over it).
     pub ensure_visible: Option<DeviceId>,
+    /// The "about / licence" window is open.
+    show_about: bool,
 }
 
 impl YyApp {
@@ -155,6 +160,7 @@ impl YyApp {
             files: Default::default(),
             last_frame: None,
             soft_keyboard: None,
+            visible_bottom: None,
             kb_shown: false,
             show_palette: true,
             show_inspector: true,
@@ -165,6 +171,7 @@ impl YyApp {
             touch_style: false,
             fit_request: true,
             ensure_visible: None,
+            show_about: false,
         }
     }
 
@@ -438,6 +445,48 @@ impl YyApp {
             self.zoom = 1.0;
             ui.close();
         }
+        ui.separator();
+        if ui.button("このアプリについて・ライセンス").clicked() {
+            self.show_about = true;
+            ui.close();
+        }
+    }
+
+    /// Version, licence (GPL-3.0) and where the source code is: shown in
+    /// every build, since the web and Android copies come without README.
+    fn about_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_about;
+        let screen = ctx.content_rect();
+        egui::Window::new("このアプリについて")
+            .open(&mut open)
+            .collapsible(false)
+            .default_size([560.0, 360.0])
+            .max_width(screen.width() * 0.9)
+            .max_height(screen.height() * 0.85)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    let edition = if crate::WEB { "Web版" } else if crate::ANDROID { "Android版" } else { "デスクトップ版" };
+                    ui.heading(format!("yy-network {} ({edition})", env!("CARGO_PKG_VERSION")));
+                    ui.label("ネットワーク設計 & 通信エミュレータ");
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("ライセンス").strong());
+                    ui.label("GNU General Public License v3.0 only で提供しています。このプログラムは無保証です (NO WARRANTY)。再配布・改変は同ライセンスの条件に従ってください。");
+                    ui.label(RichText::new("ソースコード").strong());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("配布物に同梱の yy-network-source.zip、または");
+                        ui.hyperlink("https://github.com/ykwyuta/yy-network");
+                    });
+                    if crate::WEB {
+                        ui.label(RichText::new("同梱フォント").strong());
+                        ui.label("BIZ UDGothic — SIL Open Font License 1.1 (fonts/OFL.txt)");
+                    }
+                    ui.add_space(6.0);
+                    egui::CollapsingHeader::new("GPL-3.0 全文").show(ui, |ui| {
+                        ui.label(RichText::new(include_str!("../../../LICENSE")).monospace().small());
+                    });
+                });
+            });
+        self.show_about = open;
     }
 
     fn opened(&mut self, r: crate::files::Opened) {
@@ -577,7 +626,24 @@ impl YyApp {
     }
 }
 
+/// Lay out only above `visible_bottom` (physical pixels): the on-screen
+/// keyboard then never covers the text field being typed into.
+fn clip_to_visible(raw: &mut egui::RawInput, visible_bottom: f32, pixels_per_point: f32) {
+    let Some(screen) = raw.screen_rect.as_mut() else { return };
+    let bottom = visible_bottom / pixels_per_point.max(0.1);
+    // ignore nonsense (window not laid out yet)
+    if bottom > screen.min.y + 120.0 && bottom < screen.max.y {
+        screen.max.y = bottom;
+    }
+}
+
 impl eframe::App for YyApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(bottom) = self.visible_bottom.as_ref().and_then(|f| f()) {
+            clip_to_visible(raw_input, bottom, ctx.pixels_per_point());
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // keyboard shortcuts
@@ -729,6 +795,9 @@ impl YyApp {
         let mut lab = std::mem::take(&mut self.lab);
         lab.show(ui, self);
         self.lab = lab;
+        if self.show_about {
+            self.about_window(&ctx);
+        }
 
         // Android has no hardware keyboard: open the on-screen one while a
         // text field has focus
@@ -746,5 +815,24 @@ impl YyApp {
         };
         let interval = if running && busy { 16 } else if running || busy { 100 } else { 250 };
         ctx.request_repaint_after(std::time::Duration::from_millis(interval));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_layout_shrinks_above_the_on_screen_keyboard() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(915.0, 412.0));
+        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        // 2.625 px per point: a keyboard leaving 220 pt visible
+        clip_to_visible(&mut raw, 220.0 * 2.625, 2.625);
+        assert_eq!(raw.screen_rect.unwrap().height(), 220.0);
+        // full height or a bogus value: unchanged
+        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        clip_to_visible(&mut raw, 412.0 * 2.625, 2.625);
+        clip_to_visible(&mut raw, 10.0, 2.625);
+        assert_eq!(raw.screen_rect.unwrap(), screen);
     }
 }

@@ -19,6 +19,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     let shared = yy_network::new_shared(preset);
     yy_network::spawn_sim_thread(shared.clone());
     let kb = app.clone();
+    let content = app.clone();
     let options = eframe::NativeOptions { android_app: Some(app), renderer: eframe::Renderer::Glow, ..Default::default() };
     let _ = eframe::run_native(
         "yy-network",
@@ -32,6 +33,12 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
                 } else {
                     kb.hide_soft_input(true);
                 }
+            }));
+            // NativeActivity shrinks its content rect (adjustResize) when the
+            // keyboard opens, but winit keeps the full window size
+            a.visible_bottom = Some(Box::new(move || {
+                let r = content.content_rect();
+                (r.bottom > r.top).then_some(r.bottom as f32)
             }));
             Ok(Box::new(a))
         }),
