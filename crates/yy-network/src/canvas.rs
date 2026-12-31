@@ -94,7 +94,19 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     let mut s = lock(&app.shared);
     let net = &mut s.net;
     let now = net.rt.now;
-    let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+    // A lifted finger sends the release and "pointer gone" together, which
+    // leaves no hover position: a tap is where the finger was released.
+    let pointer = ui
+        .input(|i| {
+            let released = i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+                _ => None,
+            });
+            i.pointer.hover_pos().or(released)
+        })
+        .filter(|p| rect.contains(*p));
+    // fingers are less exact than a mouse: also accept taps just beside things
+    let (device_slop, link_reach, packet_reach) = if app.touch_style { (12.0, 12.0, 14.0) } else { (4.0, 6.0, 9.0) };
 
     // highlight path of the selected trace
     let mut path_links = HashSet::new();
@@ -108,7 +120,13 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
 
     // ---------------- hit testing ----------------
     let hit_device = |p: Pos2, devs: &std::collections::BTreeMap<DeviceId, Device>| -> Option<DeviceId> {
-        devs.values().rev().find(|d| to_screen(d.pos).distance(p) < R * zoom + 4.0).map(|d| d.id)
+        let distance = |d: &Device| to_screen(d.pos).distance(p);
+        let near = || devs.values().rev().filter(|d| distance(d) < R * zoom + device_slop);
+        // on top first; with only the margins hit, the closest
+        near()
+            .find(|d| distance(d) < R * zoom + 4.0)
+            .or_else(|| near().min_by(|a, b| distance(a).total_cmp(&distance(b))))
+            .map(|d| d.id)
     };
     let hovered_dev = pointer.and_then(|p| hit_device(p, &net.devices));
     let hovered_link = if hovered_dev.is_none() {
@@ -116,7 +134,7 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             net.links.values().find_map(|l| {
                 let a = to_screen(net.devices.get(&l.a.0)?.pos);
                 let b = to_screen(net.devices.get(&l.b.0)?.pos);
-                (dist_to_segment(p, a, b) < 6.0).then_some(l.id)
+                (dist_to_segment(p, a, b) < link_reach).then_some(l.id)
             })
         })
     } else {
@@ -143,7 +161,7 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             packets.push((t.id, p, t.frame.class()));
         }
     }
-    let hovered_packet = pointer.and_then(|p| packets.iter().find(|(_, pp, _)| pp.distance(p) < 9.0).map(|x| x.0));
+    let hovered_packet = pointer.and_then(|p| packets.iter().find(|(_, pp, _)| pp.distance(p) < packet_reach).map(|x| x.0));
 
     // ---------------- interaction ----------------
     let (press, release, cursor, down) = ui.input(|input| {
@@ -650,5 +668,44 @@ mod tests {
         assert_eq!(lock(&shared).net.devices[&id].pos, [185.0, 180.0]);
         assert_eq!(app.selected, Selection::Device(id));
         assert_eq!(app.pan, egui::Vec2::ZERO);
+    }
+
+    #[test]
+    fn a_tap_selects_a_device_although_the_pointer_is_gone_on_release() {
+        let mut net = netsim_core::Network::new();
+        let id = net.add_device(DeviceType::Router, [100.0, 100.0]);
+        let shared = Arc::new(Mutex::new(Shared { net, running: false, speed: 1.0, skip_idle: true, bridge_on: false }));
+        let ctx = egui::Context::default();
+        let mut app = YyApp::with_context(&ctx, shared.clone());
+        let panel = |app: &mut YyApp, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| show(app, ui));
+            });
+            output.textures_delta.clear();
+        };
+        let tap = |app: &mut YyApp, pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            panel(app, vec![egui::Event::PointerMoved(pos), button(true)]);
+            panel(app, vec![button(false), egui::Event::PointerGone]);
+        };
+        panel(&mut app, Vec::new());
+        tap(&mut app, pos2(105.0, 102.0));
+        assert_eq!(app.selected, Selection::Device(id));
+        tap(&mut app, pos2(400.0, 300.0));
+        assert_eq!(app.selected, Selection::None);
+        // just outside the icon: only for fingers
+        let beside = pos2(100.0 + R + 9.0, 100.0);
+        tap(&mut app, beside);
+        assert_eq!(app.selected, Selection::None);
+        app.touch_style = true;
+        tap(&mut app, beside);
+        assert_eq!(app.selected, Selection::Device(id));
     }
 }

@@ -14,3 +14,5 @@ crate-type = ["cdylib"]
 yy-network = { path = "../yy-network" }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
 winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+# window insets (camera cutout, gesture areas); same version as android-activity
+jni = "0.22"

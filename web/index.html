@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <title>yy-network — ネットワーク設計 & 通信エミュレータ (Web版)</title>
@@ -21,6 +21,17 @@
 <noscript>JavaScript と WebAssembly を有効にしてください。</noscript>
 <script type="module">
   import init from "./yy-network.js";
+  // Keep the canvas above the on-screen keyboard. Browsers that ignore
+  // "interactive-widget" (Safari) only shrink the visual viewport.
+  const view = window.visualViewport;
+  const canvas = document.getElementById("yy_canvas");
+  const fit = () => {
+    const covered = view.scale === 1 && window.innerHeight - view.height > 80;
+    canvas.style.height = covered ? view.height + "px" : "";
+    canvas.style.top = covered ? view.offsetTop + "px" : "";
+  };
+  view?.addEventListener("resize", fit);
+  view?.addEventListener("scroll", fit);
   init().catch((e) => {
     document.getElementById("loading").textContent = "起動に失敗しました: " + e;
   });

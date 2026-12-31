@@ -78,6 +78,10 @@ pub struct YyApp {
     /// Android: bottom edge (in physical pixels) of the part of the window
     /// the user can see; it moves up while the on-screen keyboard is open.
     pub visible_bottom: Option<Box<dyn Fn() -> Option<f32>>>,
+    /// Android: widths (left, top, right, bottom in physical pixels) of the
+    /// window edges under the camera cutout or reserved for system gestures,
+    /// where taps do not reliably reach the app.
+    pub edge_insets: Option<Box<dyn Fn() -> [f32; 4]>>,
     kb_shown: bool,
     pub show_palette: bool,
     pub show_inspector: bool,
@@ -161,6 +165,7 @@ impl YyApp {
             last_frame: None,
             soft_keyboard: None,
             visible_bottom: None,
+            edge_insets: None,
             kb_shown: false,
             show_palette: true,
             show_inspector: true,
@@ -637,8 +642,33 @@ fn clip_to_visible(raw: &mut egui::RawInput, visible_bottom: f32, pixels_per_poi
     }
 }
 
+/// Keep the layout out of the window edges `insets` (left, top, right, bottom
+/// in physical pixels). Call before `clip_to_visible`, passing the same
+/// `visible_bottom`: an open keyboard already covers the bottom edge.
+fn inset_edges(raw: &mut egui::RawInput, insets: [f32; 4], visible_bottom: Option<f32>, pixels_per_point: f32) {
+    let Some(screen) = raw.screen_rect else { return };
+    let ppp = pixels_per_point.max(0.1);
+    let [left, top, right, mut bottom] = insets.map(|v| v.max(0.0) / ppp);
+    let mut clipped = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+    if let Some(b) = visible_bottom {
+        clip_to_visible(&mut clipped, b, pixels_per_point);
+    }
+    let covered = screen.max.y - clipped.screen_rect.unwrap_or(screen).max.y;
+    bottom = (bottom - covered).max(0.0);
+    raw.safe_area_insets = Some(egui::SafeAreaInsets(egui::epaint::MarginF32 { left, right, top, bottom }));
+}
+
 impl eframe::App for YyApp {
+    /// Seen in the window edges left free by `inset_edges`.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(insets) = self.edge_insets.as_ref().map(|f| f()) {
+            let bottom = self.visible_bottom.as_ref().and_then(|f| f());
+            inset_edges(raw_input, insets, bottom, ctx.pixels_per_point());
+        }
         if let Some(bottom) = self.visible_bottom.as_ref().and_then(|f| f()) {
             clip_to_visible(raw_input, bottom, ctx.pixels_per_point());
         }
@@ -683,6 +713,10 @@ impl eframe::App for YyApp {
             self.last_frame = Some(now);
             crate::step_sim(&mut lock(&self.shared), dt);
         }
+
+        // the root ui spans the whole window: lay out inside the safe area only
+        let mut safe = ui.new_child(egui::UiBuilder::new().max_rect(ctx.content_rect()));
+        let ui = &mut safe;
 
         // narrow screens (phones): tools move to the top bar, the side and
         // bottom panels open on demand
@@ -803,7 +837,10 @@ impl YyApp {
         // text field has focus
         if let Some(kb) = &self.soft_keyboard {
             let want = ctx.egui_wants_keyboard_input();
-            if want != self.kb_shown {
+            // a tap brings back a keyboard that the user closed while the field
+            // kept the focus
+            let tapped = want && ctx.input(|i| i.pointer.any_click());
+            if want != self.kb_shown || tapped {
                 kb(want);
                 self.kb_shown = want;
             }
@@ -834,5 +871,19 @@ mod tests {
         clip_to_visible(&mut raw, 412.0 * 2.625, 2.625);
         clip_to_visible(&mut raw, 10.0, 2.625);
         assert_eq!(raw.screen_rect.unwrap(), screen);
+    }
+
+    #[test]
+    fn the_layout_stays_out_of_the_system_edges() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 400.0));
+        let insets = |visible_bottom| {
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            inset_edges(&mut raw, [120.0, 70.0, 80.0, 80.0], visible_bottom, 2.0);
+            raw.safe_area_insets.unwrap().0
+        };
+        let open = insets(Some(800.0));
+        assert_eq!((open.left, open.top, open.right, open.bottom), (60.0, 35.0, 40.0, 40.0));
+        // the keyboard covers more than the bottom edge: no extra gap above it
+        assert_eq!(insets(Some(500.0)).bottom, 0.0);
     }
 }

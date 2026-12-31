@@ -20,6 +20,9 @@ rfd = "0.18"
 # fonts are not available with it.
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
+# "default_fonts" has no emoji since egui 0.38: without this the toolbar icons
+# are drawn as empty boxes (the desktop version takes them from system fonts)
+egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 
 # Web version: WebGL (glow) renderer, no external-connection bridge.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
