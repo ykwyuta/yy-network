@@ -288,6 +288,8 @@ pub struct IpRuntime {
     pub mcast: crate::mcast::McastRuntime,
     pub voice: crate::voice::VoiceRuntime,
     pub desk: crate::desk::DeskRuntime,
+    pub cloud: crate::cloud::CloudRuntime,
+    pub swg: crate::swg::SwgRuntime,
     /// Just switched on: ask for an address at the first tick.
     pub(crate) restarted: bool,
     /// IPv4 reassembly buffers.
@@ -360,6 +362,17 @@ pub struct IpNode {
     /// Forward proxy.
     #[serde(default, skip_serializing_if = "crate::proxy::ProxyConfig::is_default")]
     pub proxy: crate::proxy::ProxyConfig,
+    /// Provider of identities.
+    #[serde(default, skip_serializing_if = "crate::cloud::idp::Tenant::is_default")]
+    pub tenant: crate::cloud::idp::Tenant,
+    #[serde(default, skip_serializing_if = "crate::cloud::Cloud::is_default")]
+    pub cloud: crate::cloud::Cloud,
+    /// Security gateway for the web (a stronger kind of proxy).
+    #[serde(default, skip_serializing_if = "crate::swg::Swg::is_default")]
+    pub swg: crate::swg::Swg,
+    /// Trust the authority that inspecting gateways use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub corporate_ca: bool,
     /// Proxy this device's web client uses ("host:port").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_proxy: Option<String>,
@@ -1221,7 +1234,10 @@ impl IpNode {
             WebConnection::server(None, ctx.now)
         };
         match result {
-            Ok(web) => Some(App::Web(Box::new(web))),
+            Ok(mut web) => {
+                web.hold = self.special_site();
+                Some(App::Web(Box::new(web)))
+            }
             Err(e) => {
                 ctx.log(Layer::App, format!("HTTPSサーバ: {e}"));
                 None
@@ -1232,6 +1248,7 @@ impl IpNode {
     pub(crate) fn web_server_config(&mut self, ctx: &Ctx) -> Result<Arc<rustls::ServerConfig>, String> {
         let mut names = self.services.https_names.clone();
         names.extend(self.office.certificate_names(&ctx.dev_name));
+        names.extend(Some(self.tenant.host.clone()).filter(|h| self.tenant.enabled && !h.is_empty()));
         for iface in self.ifaces.iter().filter(|i| i.enabled) {
             names.extend(iface.addr.map(|a| a.addr.to_string()));
             names.extend(iface.addr6.map(|a| a.addr.to_string()));
@@ -1297,6 +1314,11 @@ impl IpNode {
     }
 
     pub(crate) fn tcp_segment_in(&mut self, ctx: &mut Ctx, key: ConnKey, seg: TcpSegment) {
+        self.tcp_segment(ctx, key, seg);
+        self.cloud_run(ctx);
+    }
+
+    fn tcp_segment(&mut self, ctx: &mut Ctx, key: ConnKey, seg: TcpSegment) {
         if let Some((mut conn, app)) = self.rt.conns.remove(&key) {
             let (segs, evs) = conn.on_segment(&seg, ctx.now);
             for s in segs {
@@ -1463,7 +1485,7 @@ impl IpNode {
             App::FtpClient(c) => self.ftp_client(ctx, key, c, d),
             App::Desk(x) => self.desk_data(ctx, key, x, d),
             App::ProxyFront(f) => self.proxy_front_data(ctx, key, f, d),
-            App::ProxyBack(b) => self.proxy_back_data(ctx, key, b, d),
+            App::ProxyBack(b) => self.proxy_back_data(ctx, b, d),
             App::LbProbe(p) => {
                 self.lb_probe_data(p, d);
                 vec![]
@@ -1481,7 +1503,14 @@ impl IpNode {
                 AppAction::Write(d.to_vec()),
             ],
             App::Web(web) => match web.data(ctx, key, d, &self.services.http_message) {
-                Ok(actions) => actions,
+                Ok(mut actions) => {
+                    if let Some(r) = web.asked.take() {
+                        if let Some(b) = self.site(ctx, key, &r, web.encrypted()) {
+                            actions.extend(web.respond(key, b));
+                        }
+                    }
+                    actions
+                }
                 Err(e) => {
                     self.report_web_finished(ctx, web, Some(&e));
                     web.close()
@@ -1691,6 +1720,7 @@ impl IpNode {
             .or_else(|| self.mcast_command(ctx, words).map(|s| (s, false)))
             .or_else(|| self.voice_command(ctx, sink, words))
             .or_else(|| self.desk_command(ctx, sink, words))
+            .or_else(|| self.cloud_command(ctx, sink, words))
     }
 
     // ------------------------------------------------------------------
@@ -1927,10 +1957,14 @@ impl IpNode {
     pub(crate) fn open_web(&mut self, ctx: &mut Ctx, dst: IpAddr, request: WebRequest, sink: Option<CommandSink>) {
         let protocol = request.protocol();
         let port = request.connect_to().1;
+        let mut request = request;
+        request.corporate_ca |= self.corporate_ca;
+        let then = request.then.clone();
         let result = WebConnection::client(ctx, request, sink).and_then(|web| {
             self.open_conn(ctx, dst, port, App::Web(Box::new(web))).ok_or_else(|| "宛先への経路がありません".into())
         });
         if let Err(e) = result {
+            self.rt.cloud.fetched.extend(then.map(|t| (t, Err(e.clone()))));
             let message = format!("{protocol}: {e}");
             if let Some(sink) = sink {
                 self.complete_command(ctx, sink, message);
@@ -1951,6 +1985,7 @@ impl IpNode {
         if let Some((sink, output)) = web.finish(ctx, error) {
             self.complete_command(ctx, sink, output);
         }
+        self.rt.cloud.fetched.extend(web.fetched.take());
     }
 
     fn tcp_app_finished(&mut self, ctx: &mut Ctx, app: &mut App, key: ConnKey, error: Option<&str>) {
@@ -2112,6 +2147,7 @@ impl IpNode {
         self.mcast_tick(ctx);
         self.voice_tick(ctx);
         self.desk_tick(ctx);
+        self.cloud_tick(ctx);
         self.ospf_tick(ctx);
         self.rip_tick(ctx);
         self.bgp_tick(ctx);

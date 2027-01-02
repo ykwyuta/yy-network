@@ -10,7 +10,8 @@ use crate::network::Layer;
 use crate::resolver::AfterResolve;
 use crate::tcp::ConnKey;
 use crate::{fmt_time, SimTime, SEC};
-use rustls::ServerConnection;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConnection, ServerConnection};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -58,6 +59,10 @@ pub struct AccessLog {
     pub status: String,
     /// The server that answered, or "cache".
     pub via: String,
+    /// What a security gateway knows about it.
+    pub user: String,
+    pub category: String,
+    pub verdict: String,
 }
 
 #[derive(Debug, Default)]
@@ -69,29 +74,33 @@ pub struct ProxyRuntime {
 }
 
 #[derive(Clone, Debug, Default)]
-struct Request {
-    method: String,
-    host: String,
-    port: u16,
-    path: String,
-    headers: Vec<String>,
-    body: Vec<u8>,
+pub(crate) struct Request {
+    pub method: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub headers: Vec<String>,
+    pub body: Vec<u8>,
 }
 
 impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().filter_map(|h| h.split_once(':')).find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.trim())
     }
     fn url(&self) -> String {
         format!("{}:{}{}", self.host, self.port, self.path)
     }
     fn line(&self) -> String {
-        if self.method == "CONNECT" { format!("CONNECT {}:{}", self.host, self.port) } else { format!("{} {}", self.method, self.url()) }
+        if self.method == "CONNECT" {
+            format!("CONNECT {}:{}", self.host, self.port)
+        } else if self.port == 443 {
+            format!("{} https://{}{}", self.method, self.host, self.path)
+        } else { format!("{} {}", self.method, self.url()) }
     }
 }
 
 /// None: more bytes are needed.
-fn parse(rx: &[u8], default_port: u16) -> Option<Result<Request, &'static str>> {
+pub(crate) fn parse(rx: &[u8], default_port: u16) -> Option<Result<Request, &'static str>> {
     let Some(end) = rx.windows(4).position(|w| w == b"\r\n\r\n") else {
         return (rx.len() > REQUEST_LIMIT).then_some(Err("431 Request Header Fields Too Large"));
     };
@@ -156,10 +165,20 @@ pub struct ProxyFront {
     tls: Option<ServerConnection>,
     rx: Vec<u8>,
     state: State,
-    request: Request,
+    pub(crate) request: Request,
     back: Option<ConnKey>,
     tried: Vec<usize>,
     progress: SimTime,
+    /// A tunnel we look into: where it goes.
+    pub(crate) inspected: Option<(String, u16)>,
+    /// The client did not ask for a proxy; what it sent before the tunnel.
+    early: Option<Vec<u8>>,
+    /// Header lines to add for the server.
+    extra: String,
+    pub(crate) user: String,
+    pub(crate) category: String,
+    pub(crate) rule: String,
+    pub(crate) verdict: String,
 }
 
 /// The side towards the server.
@@ -177,9 +196,36 @@ pub struct ProxyBack {
     copy: Vec<u8>,
     started: SimTime,
     done: bool,
+    tls: Option<ClientConnection>,
+    /// The whole answer waits here until it was looked at.
+    held: Option<Vec<u8>>,
+    path: String,
+    to: (IpAddr, u16),
 }
 
 impl ProxyBack {
+    fn wire(&mut self) -> Vec<AppAction> {
+        let Some(t) = &mut self.tls else { return vec![] };
+        let mut b = vec![];
+        while t.wants_write() && t.write_tls(&mut b).is_ok() {}
+        if b.is_empty() { vec![] } else { vec![AppAction::Write(b)] }
+    }
+
+    /// What is inside the TLS records.
+    fn plain(&mut self, d: &[u8]) -> Result<Vec<u8>, String> {
+        let Some(t) = &mut self.tls else { return Ok(d.to_vec()) };
+        let (mut input, mut out) = (d, vec![]);
+        while !input.is_empty() {
+            if t.read_tls(&mut input).map_err(|e| e.to_string())? == 0 {
+                break;
+            }
+            t.process_new_packets().map_err(|e| e.to_string())?;
+            // (the end of the data is no error here)
+            let _ = t.reader().read_to_end(&mut out);
+        }
+        Ok(out)
+    }
+
     pub(crate) fn timed_out(&self, now: SimTime) -> bool {
         !self.done && !self.head_done && now.saturating_sub(self.started) >= TIMEOUT
     }
@@ -187,7 +233,7 @@ impl ProxyBack {
 
 impl ProxyFront {
     fn new(vs: Option<usize>, tls: Option<ServerConnection>, now: SimTime) -> Self {
-        ProxyFront { vs, tls, rx: vec![], state: State::Reading, request: Request::default(), back: None, tried: vec![], progress: now }
+        ProxyFront { vs, tls, rx: vec![], state: State::Reading, request: Request::default(), back: None, tried: vec![], progress: now, inspected: None, early: None, extra: String::new(), user: String::new(), category: String::new(), rule: String::new(), verdict: String::new() }
     }
     pub(crate) fn label(&self) -> &'static str {
         match (self.vs, &self.tls) {
@@ -225,7 +271,7 @@ impl ProxyFront {
         v
     }
 
-    fn end(&mut self, data: &[u8]) -> Vec<AppAction> {
+    pub(crate) fn end(&mut self, data: &[u8]) -> Vec<AppAction> {
         let mut v = self.write(data);
         v.extend(self.close());
         v
@@ -305,11 +351,11 @@ impl IpNode {
             .then(|| App::ProxyFront(Box::new(ProxyFront::new(vs, tls, ctx.now))))
     }
 
-    fn access(&mut self, ctx: &mut Ctx, client: IpAddr, f: &ProxyFront, status: &str, via: &str) {
+    pub(crate) fn access(&mut self, ctx: &mut Ctx, client: IpAddr, f: &ProxyFront, status: &str, via: &str) {
         let (time, request) = (ctx.now, f.request.line());
         ctx.log(Layer::App, format!("プロキシ: {client} {request} → {status} ({via})"));
         let log = &mut self.rt.proxy.log;
-        log.push_back(AccessLog { time, client, request, status: status.into(), via: via.into() });
+        log.push_back(AccessLog { time, client, request, status: status.into(), via: via.into(), user: f.user.clone(), category: f.category.clone(), verdict: f.verdict.clone() });
         if log.len() > 500 {
             log.pop_front();
         }
@@ -321,7 +367,7 @@ impl IpNode {
     }
 
     /// Run something on a front connection that is not being processed.
-    fn front(&mut self, ctx: &mut Ctx, key: ConnKey, run: impl FnOnce(&mut Self, &mut Ctx, &mut ProxyFront) -> Vec<AppAction>) {
+    pub(crate) fn front(&mut self, ctx: &mut Ctx, key: ConnKey, run: impl FnOnce(&mut Self, &mut Ctx, &mut ProxyFront) -> Vec<AppAction>) {
         let Some((mut conn, mut app)) = self.rt.conns.remove(&key) else { return };
         if let App::ProxyFront(f) = &mut app {
             for a in run(self, ctx, f) {
@@ -358,10 +404,19 @@ impl IpNode {
             }
             State::Reading => {
                 f.rx.extend_from_slice(&plain);
-                match parse(&f.rx, key.1) {
+                if f.vs.is_none() && f.tls.is_none() && f.rx.first() == Some(&0x16) {
+                    return self.proxy_client_hello(ctx, key, f);
+                }
+                // (REDIRECT hides the port that was meant)
+                let port = if f.vs.is_none() && key.1 == self.proxy.port { 80 } else { key.1 };
+                match parse(&f.rx, f.inspected.as_ref().map_or(port, |i| i.1)) {
                     None => {}
                     Some(Err(status)) => out.extend(f.end(&http_error(status))),
-                    Some(Ok(r)) => {
+                    Some(Ok(mut r)) => {
+                        if let Some((host, port)) = &f.inspected {
+                            // (what the tunnel was for counts)
+                            (r.host, r.port) = (host.clone(), *port);
+                        }
                         f.request = r;
                         f.state = State::Waiting;
                         out.extend(self.proxy_request(ctx, key, f));
@@ -369,6 +424,50 @@ impl IpNode {
                 }
             }
             _ => {}
+        }
+        out
+    }
+
+    /// TLS without CONNECT: the connection was diverted to us.
+    fn proxy_client_hello(&mut self, ctx: &mut Ctx, key: ConnKey, f: &mut ProxyFront) -> Vec<AppAction> {
+        let mut a = rustls::server::Acceptor::default();
+        let mut input = &f.rx[..];
+        while !input.is_empty() && a.read_tls(&mut input).is_ok_and(|n| n > 0) {}
+        let name = match a.accept() {
+            Ok(None) => return vec![],
+            Ok(Some(h)) => h.client_hello().server_name().map(str::to_string),
+            Err(_) => None,
+        };
+        let host = name.unwrap_or_else(|| key.0.to_string());
+        f.request = Request { method: "CONNECT".into(), host, port: if key.1 == self.proxy.port { 443 } else { key.1 }, ..Default::default() };
+        f.early = Some(std::mem::take(&mut f.rx));
+        f.state = State::Waiting;
+        self.proxy_request(ctx, key, f)
+    }
+
+    /// Be the server for the client of a tunnel.
+    fn proxy_inspect(&mut self, ctx: &mut Ctx, key: ConnKey, f: &mut ProxyFront) -> Vec<AppAction> {
+        let (host, port) = (f.request.host.clone(), f.request.port);
+        let names = vec!["(検査)".to_string(), host.clone()];
+        let config = match self.rt.proxy.tls.get(&names) {
+            Some(c) => Ok(c.clone()),
+            None => ctx.tls.inspection_config(&host),
+        };
+        let made = config.and_then(|c| Ok((c.clone(), ServerConnection::new(c).map_err(|e| e.to_string())?)));
+        let (c, mut t) = match made {
+            Ok(x) => x,
+            Err(e) => return self.refuse(ctx, key, f, "502 Bad Gateway", &format!("検査用の証明書を作れません: {e}")),
+        };
+        t.set_buffer_limit(None);
+        self.rt.proxy.tls.insert(names, c);
+        ctx.log(Layer::App, format!("SWG: {host}:{port} への HTTPS を開いて検査 (検査用 CA の証明書で代わりに応答)"));
+        let early = f.early.take();
+        // (the answer to CONNECT is not encrypted yet)
+        let mut out = if early.is_none() { f.write(b"HTTP/1.1 200 Connection established\r\n\r\n") } else { vec![] };
+        (f.tls, f.inspected, f.state) = (Some(t), Some((host, port)), State::Reading);
+        f.rx.clear();
+        if let Some(d) = early {
+            out.extend(self.proxy_front_data(ctx, key, f, &d));
         }
         out
     }
@@ -431,7 +530,23 @@ impl IpNode {
         let mut send = send.into_bytes();
         send.extend_from_slice(&r.body);
         let cache = cache.filter(|_| r.method == "GET" && r.header("Cookie").is_none() && r.header("Authorization").is_none());
+        let tls = match f.inspected.is_some() {
+            false => None,
+            true => {
+                let made = ServerName::try_from(r.host.clone()).map_err(|e| e.to_string())
+                    .and_then(|n| ClientConnection::new(ctx.tls.client_config()?, n).map_err(|e| e.to_string()));
+                match made {
+                    Ok(mut t) => {
+                        t.set_buffer_limit(None);
+                        Some(t)
+                    }
+                    Err(e) => return self.refuse(ctx, key, f, "502 Bad Gateway", &format!("TLS: {e}")),
+                }
+            }
+        };
+        let held = (self.swg.enabled && f.vs.is_none() && !tunnel).then(Vec::new);
         let back = ProxyBack {
+            tls, held, path: r.path.clone(), to: (ip, port),
             front: key, member, send, tunnel, head: vec![], head_done: false, cookie, cache, copy: vec![], started: ctx.now, done: false,
         };
         f.back = self.open_conn(ctx, ip, port, App::ProxyBack(Box::new(back)));
@@ -442,7 +557,7 @@ impl IpNode {
     }
 
     fn cached(&self, ctx: &Ctx, on: bool, r: &Request) -> Option<Vec<u8>> {
-        if !on || r.method != "GET" || r.header("Cache-Control").is_some_and(|c| c.contains("no-cache")) {
+        if !on || r.method != "GET" || r.header("Cookie").is_some() || r.header("Authorization").is_some() || r.header("Cache-Control").is_some_and(|c| c.contains("no-cache")) {
             return None;
         }
         let (data, until) = self.rt.proxy.cache.get(&r.url())?;
@@ -451,11 +566,13 @@ impl IpNode {
 
     fn forward_request(&mut self, ctx: &mut Ctx, key: ConnKey, f: &mut ProxyFront) -> Vec<AppAction> {
         let (r, cfg) = (f.request.clone(), self.proxy.clone());
+        let mut extra = String::new();
         let allowed = cfg.clients.is_empty() || matches!(key.2, IpAddr::V4(c) if cfg.clients.iter().any(|n| n.contains(c)));
         if !allowed {
             return self.refuse(ctx, key, f, "403 Forbidden", "このクライアントはプロキシを使えません");
         }
-        if !cfg.users.is_empty() {
+        // (inside an opened tunnel nobody says it again)
+        if !cfg.users.is_empty() && f.inspected.is_none() && f.early.is_none() {
             let given = r.header("Proxy-Authorization").and_then(|a| a.strip_prefix("Basic "));
             if !cfg.users.iter().any(|u| given == Some(&base64(u.as_bytes()))) {
                 self.access(ctx, key.2, f, "407", "認証が必要");
@@ -466,6 +583,13 @@ impl IpNode {
             self.alert(ctx, "プロキシ", "URLフィルタ", key.2, format!("→ {} (禁止 {d})", r.host), true);
             return self.refuse(ctx, key, f, "403 Forbidden", "URLフィルタで禁止されたサイトです");
         }
+        if self.swg.enabled {
+            match self.swg_step(ctx, key, f, &r) {
+                crate::swg::Step::Pass(h) => extra = h.iter().map(|h| format!("{h}\r\n")).collect(),
+                crate::swg::Step::Open => return self.proxy_inspect(ctx, key, f),
+                crate::swg::Step::Done(a) => return a,
+            }
+        }
         if r.host.is_empty() {
             return self.refuse(ctx, key, f, "400 Bad Request", "宛先のホスト名がありません");
         }
@@ -475,8 +599,9 @@ impl IpNode {
         }
         // the client's address was kept (TPROXY): the destination is known
         if !matches!(key.0, IpAddr::V4(a) if self.is_my_ip(a)) && !self.has_address(key.0) {
-            return self.open_back(ctx, key, f, key.0, key.1, None, String::new(), false, cfg.cache.then(|| r.url()));
+            return self.open_back(ctx, key, f, key.0, key.1, None, extra, false, cfg.cache.then(|| r.url()));
         }
+        f.extra = extra;
         let text = self.run_target(ctx, &r.host, AfterResolve::Proxy { front: key });
         if text.contains("DNSサーバが設定されていません") {
             return self.refuse(ctx, key, f, "502 Bad Gateway", "名前を解決できません (プロキシに DNS サーバが設定されていません)");
@@ -490,11 +615,13 @@ impl IpNode {
                 Ok(ip) => {
                     let cache = me.proxy.cache.then(|| f.request.url());
                     let port = f.request.port;
-                    me.open_back(ctx, key, f, ip, port, None, String::new(), false, cache)
+                    let extra = std::mem::take(&mut f.extra);
+                    me.open_back(ctx, key, f, ip, port, None, extra, false, cache)
                 }
                 Err(e) => me.refuse(ctx, key, f, "502 Bad Gateway", &e),
             });
         }
+        self.swg_tick(ctx.now);
         if !self.rt.proxy.cache.is_empty() {
             self.rt.proxy.cache.retain(|_, c| c.1 > ctx.now);
         }
@@ -502,28 +629,68 @@ impl IpNode {
 
     pub(crate) fn proxy_back_open(&mut self, ctx: &mut Ctx, b: &mut ProxyBack) -> Vec<AppAction> {
         if !b.tunnel {
-            return vec![AppAction::Write(std::mem::take(&mut b.send))];
+            let send = std::mem::take(&mut b.send);
+            if let Some(t) = &mut b.tls {
+                let _ = t.writer().write_all(&send);
+                return b.wire();
+            }
+            return vec![AppAction::Write(send)];
         }
         b.head_done = true;
+        let mut first = None;
         self.front(ctx, b.front, |me, ctx, f| {
             f.state = State::Tunnel;
             me.access(ctx, b.front.2, f, "200", "TLSのままトンネル");
-            f.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            first = f.early.take();
+            if first.is_some() { vec![] } else { f.write(b"HTTP/1.1 200 Connection established\r\n\r\n") }
         });
-        vec![]
+        first.map_or(vec![], |d| vec![AppAction::Write(d)])
     }
 
-    pub(crate) fn proxy_back_data(&mut self, ctx: &mut Ctx, key: ConnKey, b: &mut ProxyBack, d: &[u8]) -> Vec<AppAction> {
+    pub(crate) fn proxy_back_data(&mut self, ctx: &mut Ctx, b: &mut ProxyBack, d: &[u8]) -> Vec<AppAction> {
+        let plain = match b.plain(d) {
+            Ok(p) => p,
+            Err(e) => {
+                let why = if e.contains("UnknownIssuer") { format!("サーバの証明書の発行元を信頼できません: {e}") } else { format!("TLS: {e}") };
+                let mut out = b.wire();
+                self.proxy_back_done(ctx, b, Some(&why));
+                out.push(AppAction::Close);
+                return out;
+            }
+        };
+        let out = b.wire();
+        if plain.is_empty() {
+            return out;
+        }
+        match &mut b.held {
+            None => self.proxy_back_plain(ctx, b, &plain),
+            Some(h) => {
+                b.started = ctx.now;
+                h.extend_from_slice(&plain);
+                if h.len() > crate::swg::SCAN_LIMIT {
+                    ctx.log(Layer::App, "SWG: 大きいため、中身を検査せずに通す");
+                    let all = b.held.take().unwrap_or_default();
+                    self.proxy_back_plain(ctx, b, &all);
+                }
+            }
+        }
+        out
+    }
+
+    fn proxy_back_plain(&mut self, ctx: &mut Ctx, b: &mut ProxyBack, d: &[u8]) {
         let mut data = d.to_vec();
         if !b.head_done {
             b.head.extend_from_slice(d);
             if !b.head.windows(4).any(|w| w == b"\r\n\r\n") {
-                return vec![];
+                return;
             }
             b.head_done = true;
             data = std::mem::take(&mut b.head);
             let status = String::from_utf8_lossy(&data[..data.len().min(64)]).split_whitespace().nth(1).unwrap_or("?").to_string();
-            if status != "200" {
+            let head = String::from_utf8_lossy(&data[..data.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(0)]).to_ascii_lowercase();
+            // (what is meant for one person must not reach the next)
+            let personal = head.lines().any(|l| l.starts_with("set-cookie:") || l.starts_with("cache-control:") && ["no-store", "private", "no-cache"].iter().any(|w| l.contains(w)));
+            if status != "200" || personal {
                 b.cache = None;
             }
             let mut add = String::new();
@@ -541,7 +708,7 @@ impl IpNode {
                 data = with_headers(&data, &add);
             }
             self.front(ctx, b.front, |me, ctx, f| {
-                me.access(ctx, b.front.2, f, &status, &format!("{}:{}", key.2, key.3));
+                me.access(ctx, b.front.2, f, &status, &format!("{}:{}", b.to.0, b.to.1));
                 vec![]
             });
         } else if b.cache.is_some() {
@@ -551,13 +718,20 @@ impl IpNode {
             }
         }
         self.front(ctx, b.front, |_, _, f| f.write(&data));
-        vec![]
     }
 
     /// The server closed, or could not be reached.
     pub(crate) fn proxy_back_done(&mut self, ctx: &mut Ctx, b: &mut ProxyBack, error: Option<&str>) {
         if std::mem::replace(&mut b.done, true) {
             return;
+        }
+        // an answer that was kept back: may it pass?
+        if let Some(all) = b.held.take().filter(|h| !h.is_empty() && error.is_none()) {
+            if let Some(why) = self.swg.danger(&b.path, &all) {
+                b.head_done = true;
+                return self.front(ctx, b.front, |me, ctx, f| me.swg_page(ctx, b.front, f, "危険なファイル", &why));
+            }
+            self.proxy_back_plain(ctx, b, &all);
         }
         if b.head_done {
             if let (Some(url), None) = (b.cache.take(), error) {

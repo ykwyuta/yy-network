@@ -21,6 +21,7 @@ p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
 serde.workspace = true
 serde_json.workspace = true
 regex-lite = "0.1"
+miniz_oxide = { version = "0.8", features = ["with-alloc"] }
 ring = "0.17"
 sha1 = "0.10"
 sha2 = "0.10"

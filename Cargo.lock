@@ -2325,6 +2325,7 @@ dependencies = [
  "hmac",
  "md-5",
  "md4",
+ "miniz_oxide 0.8.9",
  "p256",
  "rcgen",
  "regex-lite",

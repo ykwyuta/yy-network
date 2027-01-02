@@ -49,6 +49,8 @@
 | L3 | **VPN・トンネル**: GRE、IPIP、IPsec (IKEv2 + ESP、トンネル / トランスポート、NAT-T、DPD、鍵の更新)、WireGuard、VXLAN。中身は実際に暗号化されます |
 | L4/L7 | **ロードバランサ**: L4 NAT / DSR / L7 HTTP、ラウンドロビン・最小接続・送信元ハッシュ・重み、TCP / HTTP 死活監視、送信元 IP / Cookie による固定、ホスト名・パスによる振り分け、HTTPS 終端、X-Forwarded-For、キャッシュ |
 | L7 | **プロキシ**: フォワードプロキシ (CONNECT、サイト制限、利用者認証、キャッシュ)、リバースプロキシ |
+| L7 | **クラウド ID (Entra ID 風)**: OpenID Connect / OAuth 2.0 / SAML 2.0、多要素認証 (認証アプリのコード)、条件付きアクセス、機器の登録、社内ドメインからの利用者の同期、サインインログ。ログインが必要なサイトと、仮想の機器のブラウザ |
+| L7 | **セキュア Web ゲートウェイ (SWG)**: HTTPS の検査、サイトの分類、利用者・グループ・時間帯ごとの許可 / 警告 / 禁止、マルウェアとファイル形式の検査、情報の持ち出し防止 (DLP)、テナント制限、詳しいログ |
 | L2〜L7 | **セキュリティ機器**: WAF (SQL インジェクション・XSS・パストラバーサル・コマンド実行・回数制限)、IDS / IPS (シグネチャ、ポートスキャン、SYN フラッド、総当たり)、ポートミラーリング (SPAN) |
 | L7 | **FTP / TFTP**: ダウンロード、アップロード、ログイン、一覧、ディレクトリ |
 | L7 | DHCP (DISCOVER/OFFER/REQUEST/ACK, 実フォーマット)、HTTP / HTTPS サーバとクライアント、Linux 風ターミナル、Echo サーバ、Telnet コンソール (show ip route / show arp / show ip ospf neighbor / show ip ospf database / show ip ospf interface / show dns / ping / traceroute / nslookup -type=MX …) |
@@ -67,7 +69,7 @@
 * **パケット分析**: Wireshark のように、仮想ネットワークを流れるパケットを集めて調べられます ([詳しく](#パケット分析))。
 * **pcapng 書き出し**: キャプチャを Wireshark で開けます (チェックサムも正しく計算しています)。無線のフレームも 802.11 として解析され、Wireshark に SSID のパスワードを登録すると WPA2-Personal の通信を復号できます。
 * **保存 / 読み込み**: トポロジと設定を JSON で保存。
-* **サンプル**: NAT + 外部公開 (+ DNS) / 社内 LAN 有線編 (ドメイン・共有・印刷・メール・IP 電話・監視) / 実機のドメイン参加 / 基本 LAN / ルーティング / VLAN / L3 スイッチ + ファイアウォール /
+* **サンプル**: NAT + 外部公開 (+ DNS) / クラウド (Entra ID 風のサインインと SWG) / 社内 LAN 有線編 (ドメイン・共有・印刷・メール・IP 電話・監視) / 実機のドメイン参加 / 基本 LAN / ルーティング / VLAN / L3 スイッチ + ファイアウォール /
   ハブとスイッチの比較 / STP (ループのあるスイッチ網) / Rapid-PVST+ (VLAN ごとの負荷分散) /
   MSTP / OSPF (4 台のルータのリング) / OSPF マルチエリア (DR/BDR・ABR・外部経路) /
   OSPF 仮想リンク / RIPv2 / BGP-4 / iptables (LAN・DMZ・WAN を分ける Linux ルータ) / Web (HTTP・HTTPS・ターミナル) /
@@ -119,9 +121,10 @@
 | L3 スイッチ (VXLAN) | 離れた 2 か所が 1 つの L2 ネットワークになる | VXLAN |
 | アクセスポイント、無線コントローラ、ノート PC、スマートフォン | 実行中に端末をドラッグすると電波の強さが変わり、別の AP へ移る。端末か AP を選ぶと電波の届く範囲が表示される | 無線LAN |
 | ドメインコントローラ、メールサーバ、プリンタ、IP 電話、IP-PBX、ネットワークカメラ、監視サーバ | 下の「社内 LAN 有線編」 | 社内LAN 有線編 |
+| クラウド ID、SWG | 下の「クラウドのサインインと SWG」 | クラウド |
 | 認証サーバ (RADIUS) | 社員の PC が名前とパスワード、または証明書で接続し、部署の VLAN に入る。AUTH1 のケーブルを切っても AUTH2 で認証できる | 社内LAN |
 
-端末の確認用コマンド: `show lb` `show proxy` `show alerts` `show vrrp` `show etherchannel` `show tunnel` `show ipsec` `show wg` `show vxlan` `show wifi` `show radius` `show guard` `show lldp` `show qos` `show syslog` `show monitor` `show voice` `show printer` `show mail` `klist` `gpresult`
+端末の確認用コマンド: `show lb` `show proxy` `show alerts` `show vrrp` `show etherchannel` `show tunnel` `show ipsec` `show wg` `show vxlan` `show wifi` `show radius` `show guard` `show lldp` `show qos` `show syslog` `show monitor` `show voice` `show printer` `show mail` `show signin` `show sync` `show swg` `klist` `gpresult`
 
 `nmap` は仮想ネットワーク内のアドレスだけを調べます。実際のネットワークには送りません。
 
@@ -154,6 +157,24 @@
 デスクトップ版で外部公開すると、実 PC の `ssh`・`smbclient`・`ldapsearch`・`kinit`・`scp`・`sftp`・`snmpwalk -v3`・メールソフト (SMTP / IMAP / POP3、TLS あり・なし) からも使えます。TLS の証明書はこのアプリの認証局が発行するため、相手側で信頼するか、確認を省く設定が要ります。
 
 ![社内LAN 有線編](docs/company.png)
+
+### クラウドのサインインと SWG を試す
+
+サンプル「クラウド」は、社内の PC が SWG だけを通って Web を見る会社と、外にあるクラウド ID・社員ポータル・経費精算・SNS・ファイル置き場、そして自宅の PC です。利用者は `tanaka@corp.example` / `pw-tanaka` (営業部) と `suzuki@corp.example` / `pw-suzuki` (開発部) です。
+
+メニューの「演習・診断」→「仮想の機器のブラウザ」か、PC の設定の「ブラウザを開く」から始めます。「☆ サイト」で行き先を選べます。「通信の流れ」タブには、サイトとクラウド ID の間の行き来と、運ばれた値の意味が出ます。
+
+* **自宅から**: 社員ポータルを開くとサインインの画面へ移り、社外なので多要素認証を求められます。「コードを入れる」で認証アプリのコードが入ります。経費精算 (SAML) は「登録済みの機器だけ」なので、はじめは断られます。PC の設定でクラウドに登録すると入れます。
+* **社内から**: 一度 SWG でサインインすると、社員ポータルと経費精算にはそのまま入れます。SNS は営業部だけが見られます。ファイル置き場は警告のあとで開けますが、`tool.exe` は止められます (このツール専用の無害な目印を使います)。
+* **持ち出し**: PC-tanaka の端末で `curl -d memo=社外秘 https://storage.example/` が止められます (先にブラウザでサインインしておきます)。
+* **記録**: クラウド ID と SWG の設定にある「ログ」タブに、だれが何をして、どのルールが効いたかが残ります。
+* **同期**: DC で利用者のパスワードや所属を変えると、すぐにクラウドにも反映されます。
+
+端末からも使えます: `browser -u 名前@ドメイン:パスワード <URL>`、`browser submit 項目=値`、`authenticator`、`entra join`。プログラム向けのトークン発行 (認可コード + PKCE、更新トークン、クライアント資格情報、機器コード、パスワード) は `curl -d` で試せます。
+
+SWG は、端末にプロキシを設定しなくても、`iptables -t nat -A PREROUTING -i eth0 -p tcp -m multiport --dports 80,443 -j REDIRECT --to-ports 3128` で通信を引き込んで検査できます。
+
+![クラウド](docs/cloud.png)
 
 ## iptables
 
@@ -484,6 +505,8 @@ crates/
     leases.rs manage.rs  DHCP のサーバ・クライアント・リレー、NTP / Syslog / SNMP / mDNS
     desk.rs krb5.rs policy.rs smb.rs smb3.rs  ログオン、Kerberos、グループポリシー、ファイル共有
     ad.rs ldap.rs rpc.rs adrpc.rs ndr.rs gss.rs  ドメインコントローラ (ディレクトリ, MS-RPC, 署名と暗号化)
+    cloud/       クラウド ID (OIDC / OAuth / SAML)、ログインが必要なサイト、ディレクトリ同期、ブラウザ
+    swg.rs       セキュア Web ゲートウェイ
     printing.rs mail.rs ssh.rs sftp.rs usm.rs voice.rs  印刷、メール、SSH、SNMPv3、IP 電話
     tftp.rs scan.rs  TFTP、ポートスキャン
     netfilter/   iptables / ip6tables / ipset (conntrack, ルールの照合, コマンド解析, 1 台と経路全体のシミュレーション)
@@ -494,6 +517,7 @@ crates/
   yy-network/    GUI ライブラリ + Windows デスクトップアプリ (eframe/egui)。Web 版・Android 版も共通
     equipment.rs 専用機器の設定画面
     office.rs    ポートの保護・電話・業務サービスの設定画面
+    cloud.rs browser.rs  クラウド ID と SWG の設定画面、仮想の機器のブラウザ
     join.rs      実機の PC をドメインに参加させる案内
     iptables.rs  iptables の画面 (フロー図, 到達表, ルール編集, スクリプト)
     files.rs     ファイルを開く・保存 (デスクトップ: ダイアログ / Web: ファイル選択とダウンロード / Android: アプリのフォルダ)
@@ -515,6 +539,10 @@ android/         Android の Gradle プロジェクト (NativeActivity) とビ�
 * 無線の電波は距離と壁による減衰だけを計算し、反射や人の動きは考慮しません。減衰量は代表的な値です。速度は信号強度から決まる目安で、ビームフォーミング、複数端末への同時送信 (OFDMA / MU-MIMO)、RTS / CTS、6 GHz 帯は対象外です。
 * 無線の認証: グループ鍵の定期更新、RADIUS からの強制切断 (CoA)、WPA3-Enterprise の 192 ビットモード、グループ宛て管理フレームの保護 (BIP) は未対応です。EAP-TLS の証明書は利用者名から自動で発行され、失効は RADIUS サーバ側で利用者を無効にして行います。
 * ドメインコントローラは 1 台だけで、複製や信頼関係はありません。DNS の安全な動的更新 (GSS-TSIG)、NTLMv1、RC4 の Kerberos には対応しません。実機の Windows PC の参加は Samba などのツールで確かめたもので、本物の Windows では未確認です。仮想の共有フォルダが、参加していないドメインの NTLM の利用者を確かめる通信には、独自の拡張を使います。
+* クラウド ID は Entra ID の考え方をまねた別物で、本物の Microsoft のサービスには接続しません。署名は ES256 です (本物は RS256)。エラー番号は本物に合わせていますが、リスク検出、パスキー、パスワードの書き戻し、管理用の画面や Graph API の大部分はありません。機器の登録とログインの引き継ぎ (PRT) は簡略化した独自の形式です。
+* SAML の応答は、このツールのサイトが読める形だけに対応しています。ほかの製品の IdP の応答を読むことは想定していません。
+* 仮想のブラウザは、文字・リンク・フォームを表示するもので、画像や JavaScript は動きません。Cookie はホストごとに保存し、Domain 属性は無視します。
+* SWG の分類は代表的なサイト名と、ホスト名に含まれる語だけで決めます。マルウェアの検査は目印を見つけるだけで、圧縮ファイルの中は見ません。3 MB を超える応答は検査せずに通します。サインインした利用者は PC の IP アドレスで見分けます。
 * マルチキャストの中継は、つながったネットワークの間だけです (PIM はありません)。IPv4 だけが対象です。
 * JSON には設定のほか、メールボックス、DHCP の貸し出し、印刷待ち、集めたログも保存します。通信中の接続、ARP や MAC アドレスの表、パケット一覧は保存しません。
 * コントローラと AP の通信は CAPWAP と同じポートを使う独自の形式で、暗号化 (DTLS) していません。802.11r で AP どうしが鍵を渡すメッセージも独自の形式です (規格でもメーカーごとに異なる部分です)。

@@ -135,6 +135,8 @@ pub enum Request {
     Join(DeviceId),
     /// Study the packets at this place.
     Capture(netsim_core::analyze::Point),
+    /// The browser of a device.
+    Browse(DeviceId, String),
     /// A command in the terminal of a device.
     Run(DeviceId, String),
 }

@@ -347,6 +347,7 @@ mod tests {
             speed: 1.0,
             skip_idle: true,
             bridge_on: false,
+            hurry: false,
         }));
         let ctx = egui::Context::default();
         let mut app = crate::YyApp::with_context(&ctx, shared.clone());

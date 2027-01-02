@@ -16,6 +16,7 @@ pub const HTTP_PORT: u16 = 80;
 pub const HTTPS_PORT: u16 = 443;
 const HEADER_LIMIT: usize = 16 * 1024;
 const OUTPUT_LIMIT: usize = 16 * 1024;
+const FETCH_LIMIT: usize = 4 * 1024 * 1024;
 const TIMEOUT: SimTime = 30 * SEC;
 
 #[derive(Clone, Debug, Default)]
@@ -34,6 +35,12 @@ pub struct WebRequest {
     pub proxy: Option<(String, u16)>,
     /// "name:password" for the proxy.
     pub proxy_user: Option<String>,
+    /// Who wants the whole answer.
+    pub(crate) then: Option<crate::cloud::Then>,
+    /// Also trust the authority of the company's gateway.
+    pub(crate) corporate_ca: bool,
+    /// Trust anybody.
+    pub insecure: bool,
 }
 
 /// "host:port" of a proxy, with or without "http://".
@@ -167,6 +174,10 @@ pub struct WebConnection {
     finished: bool,
     /// Bytes of the proxy's answer to CONNECT, until it is complete.
     connecting: Option<Vec<u8>>,
+    /// Server: somebody else answers the requests.
+    pub(crate) hold: bool,
+    pub(crate) asked: Option<crate::proxy::Request>,
+    pub(crate) fetched: Option<(crate::cloud::Then, Result<Vec<u8>, String>)>,
 }
 
 impl WebConnection {
@@ -208,7 +219,7 @@ impl WebConnection {
         let tls = if request.https {
             let name = ServerName::try_from(request.host.clone()).map_err(|e| e.to_string())?;
             Some(Connection::Client(
-                ClientConnection::new(ctx.tls.client_config()?, name).map_err(|e| e.to_string())?,
+                ClientConnection::new(ctx.tls.client_config_for(request.corporate_ca, request.insecure)?, name).map_err(|e| e.to_string())?,
             ))
         } else {
             None
@@ -241,6 +252,9 @@ impl WebConnection {
             tls_peer_closed: false,
             finished: false,
             connecting: None,
+            hold: false,
+            asked: None,
+            fetched: None,
         }
     }
 
@@ -373,6 +387,20 @@ impl WebConnection {
         }
         let scheme = protocol(self.tls.is_some());
         match &mut self.role {
+            Role::Server { header } if self.hold => {
+                header.extend_from_slice(data);
+                match crate::proxy::parse(header, key.1) {
+                    None => vec![],
+                    Some(Ok(r)) => {
+                        self.asked = Some(r);
+                        vec![]
+                    }
+                    Some(Err(status)) => {
+                        self.finished = true;
+                        vec![AppAction::Write(apps::http_error(status)), AppAction::Close]
+                    }
+                }
+            }
             Role::Server { header } => {
                 header.extend_from_slice(
                     &data[..data.len().min(HEADER_LIMIT.saturating_sub(header.len()))],
@@ -424,15 +452,37 @@ impl WebConnection {
                 ]
             }
             Role::Client {
-                response, received, ..
+                response, received, request, ..
             } => {
                 *received += data.len();
+                let limit = if request.then.is_some() { FETCH_LIMIT } else { OUTPUT_LIMIT };
                 response.extend_from_slice(
-                    &data[..data.len().min(OUTPUT_LIMIT.saturating_sub(response.len()))],
+                    &data[..data.len().min(limit.saturating_sub(response.len()))],
                 );
                 vec![]
             }
         }
+    }
+
+    /// Server: the answer to what was asked.
+    pub(crate) fn respond(&mut self, key: ConnKey, response: Vec<u8>) -> Vec<AppAction> {
+        self.finished = true;
+        let status = status_line(&response).unwrap_or("HTTP 応答");
+        let mut out = vec![AppAction::Log(format!("{}サーバ: {} へ {status} ({} bytes)", protocol(self.tls.is_some()), key.2, response.len()))];
+        match &mut self.tls {
+            Some(tls) => {
+                let _ = tls.writer().write_all(&response);
+                tls.send_close_notify();
+                out.extend(tls_output(tls).unwrap_or_default());
+            }
+            None => out.push(AppAction::Write(response)),
+        }
+        out.push(AppAction::Close);
+        out
+    }
+
+    pub(crate) fn encrypted(&self) -> bool {
+        self.tls.is_some()
     }
 
     pub(crate) fn close(&mut self) -> Vec<AppAction> {
@@ -493,6 +543,7 @@ impl WebConnection {
         if let Some(error) = error {
             let line = format!("{}: {error}", request.protocol());
             ctx.log(Layer::App, line.clone());
+            self.fetched = request.then.take().map(|t| (t, Err(error.to_string())));
             return output.take().map(|out| (out, line));
         }
         let status = status_line(response).unwrap_or_default();
@@ -503,6 +554,7 @@ impl WebConnection {
                 request.protocol()
             ),
         );
+        self.fetched = request.then.take().map(|t| (t, Ok(std::mem::take(response))));
         output.take().map(|out| {
             let body = header_length;
             let data = if request.include_headers || request.head {

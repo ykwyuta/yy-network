@@ -598,3 +598,99 @@ pub(crate) fn company() -> Network {
     rapid(&mut n);
     n
 }
+
+/// A company whose people sign in with a provider in the cloud, and reach
+/// the web only through a security gateway.
+pub(crate) fn cloud() -> Network {
+    use crate::cloud::idp::{Access, CloudApp, CloudUser, Demand, Place};
+    use crate::cloud::login::{Sso, SsoKind};
+    use crate::swg::{Action, Rule};
+    const DC: &str = "10.0.1.10";
+    const IDP: &str = "login.cloud.test";
+    let mut n = Network::new();
+    let lan = n.dev(Switch, "社内", 330.0, 280.0);
+    let wan = n.dev(Switch, "インターネット", 700.0, 280.0);
+    let person = |name: &str, full: &str, group: &str| Account { name: name.into(), password: format!("pw-{name}"), full_name: full.into(), groups: vec![group.into()], ..Default::default() };
+
+    // at home: a directory that is copied to the cloud
+    let dc = host(&mut n, DirectoryServer, "DC", (330.0, 90.0), &format!("{DC}/24"), "");
+    n.link(dc, 0, lan, 0);
+    let d = n.ip_mut(dc).unwrap();
+    d.dns_server = Some(ip(DC));
+    d.dns_records = vec![DnsRecord::a("swg.corp.example", ip("10.0.1.5"))];
+    d.office.accounts = vec![person("tanaka", "田中", "営業部"), person("suzuki", "鈴木", "開発部")];
+    d.office.policies = vec![Policy { name: "Web の出口".into(), proxy: "swg.corp.example:3128".into(), corporate_ca: true, message: "Web は SWG を通して見ます".into(), ..Default::default() }];
+    (d.http_proxy, d.corporate_ca, d.cloud.sync.enabled) = (Some("swg.corp.example:3128".into()), true, true);
+    for (i, user) in ["tanaka", "suzuki"].into_iter().enumerate() {
+        let pc = host(&mut n, Pc, &format!("PC-{user}"), (110.0, 200.0 + 170.0 * i as f32), &format!("10.0.1.{}/24", 101 + i), "");
+        n.link(pc, 0, lan, 1 + i);
+        let p = n.ip_mut(pc).unwrap();
+        p.dns_server = Some(ip(DC));
+        // (the group policy says the same, but only after the logon)
+        (p.http_proxy, p.corporate_ca) = (Some("swg.corp.example:3128".into()), true);
+        let o = &mut p.office;
+        (o.user, o.password) = (user.into(), format!("pw-{user}"));
+        (o.directory_server, o.domain) = (Some(ip(DC)), "corp.example".into());
+    }
+
+    // the only way out
+    let gw = host(&mut n, Swg, "SWG", (510.0, 280.0), "10.0.1.5/24", "");
+    n.addr(gw, 1, "203.0.113.5/24");
+    n.link(gw, 0, lan, 7);
+    n.link(gw, 1, wan, 7);
+    let g = n.ip_mut(gw).unwrap();
+    g.dns_server = Some(ip("203.0.113.53"));
+    let s = &mut g.swg;
+    s.rules.extend([
+        Rule { name: "営業部は SNS を使える".into(), who: vec!["営業部".into()], what: vec!["SNS".into()], action: Action::Allow, ..Default::default() },
+        Rule { name: "SNS は禁止".into(), what: vec!["SNS".into()], ..Default::default() },
+        Rule { name: "ファイル共有は確認してから".into(), what: vec!["ファイル共有".into()], action: Action::Warn, ..Default::default() },
+    ]);
+    (s.cards, s.my_number, s.keywords, s.tenants) = (true, true, vec!["社外秘".into()], vec!["corp.example".into()]);
+    s.login = Sso { enabled: true, client_id: "swg".into(), secret: "swg-secret".into(), ..Default::default() };
+
+    // outside
+    let idp = host(&mut n, IdentityProvider, "クラウド ID", (700.0, 90.0), "203.0.113.10/24", "");
+    n.link(idp, 0, wan, 0);
+    let t = &mut n.ip_mut(idp).unwrap().tenant;
+    t.trusted = vec![cidr("203.0.113.5/32")];
+    t.users = vec![CloudUser { name: "admin".into(), password: "pw-admin".into(), full_name: "クラウド管理者".into(), groups: vec!["管理者".into()], ..Default::default() }];
+    t.apps = vec![
+        CloudApp { name: "社員ポータル".into(), client_id: "portal".into(), secret: "portal-secret".into(), redirects: vec!["https://portal.example/signin-oidc".into()], ..Default::default() },
+        CloudApp { name: "経費精算".into(), entity: "https://keihi.example".into(), redirects: vec!["https://keihi.example/saml/acs".into()], allowed: vec!["営業部".into(), "管理者".into()], ..Default::default() },
+        CloudApp { name: "SWG".into(), client_id: "swg".into(), secret: "swg-secret".into(), redirects: vec!["http://swg.corp.example/signin-oidc".into()], ..Default::default() },
+    ];
+    t.policies = vec![
+        Access { name: "社外からは多要素認証".into(), place: Place::Untrusted, ..Default::default() },
+        Access { name: "社外からの経費精算は登録済みの機器だけ".into(), apps: vec!["経費精算".into()], place: Place::Untrusted, demand: Demand::Device, ..Default::default() },
+    ];
+    let mut names = vec![DnsRecord::a(IDP, ip("203.0.113.10"))];
+    for (i, (name, h, x, y)) in [("社員ポータル", "portal.example", 890.0, 150.0), ("経費精算", "keihi.example", 890.0, 250.0), ("SNS", "sns.example", 890.0, 350.0), ("ファイル置き場", "storage.example", 890.0, 450.0)].into_iter().enumerate() {
+        let a = format!("203.0.113.{}", 20 + i);
+        let sv = host(&mut n, Server, name, (x, y), &format!("{a}/24"), "");
+        n.link(sv, 0, wan, 1 + i);
+        names.push(DnsRecord::a(h, ip(&a)));
+        let sv = n.ip_mut(sv).unwrap();
+        sv.services.https_names = vec![h.into()];
+        sv.dns_server = Some(ip("203.0.113.53"));
+        sv.services.http_message = format!("{name}のページです");
+        match i {
+            0 => sv.cloud.sso = Sso { enabled: true, client_id: "portal".into(), secret: "portal-secret".into(), ..Default::default() },
+            1 => sv.cloud.sso = Sso { enabled: true, kind: SsoKind::Saml, client_id: "https://keihi.example".into(), ..Default::default() },
+            3 => {
+                sv.linux.files.insert("www/catalog.txt".into(), "商品の一覧\n".into());
+                sv.linux.files.insert("www/tool.exe".into(), format!("無料の便利なツール\n{}\n", crate::swg::TEST_MALWARE));
+            }
+            _ => {}
+        }
+    }
+    let dns = host(&mut n, Server, "外の DNS", (560.0, 450.0), "203.0.113.53/24", "");
+    n.link(dns, 0, wan, 5);
+    let d = n.ip_mut(dns).unwrap();
+    (d.services.dns, d.dns_records) = (true, names);
+    let home = host(&mut n, Pc, "自宅のPC", (700.0, 450.0), "203.0.113.200/24", "");
+    n.link(home, 0, wan, 6);
+    n.ip_mut(home).unwrap().dns_server = Some(ip("203.0.113.53"));
+    rapid(&mut n);
+    n
+}

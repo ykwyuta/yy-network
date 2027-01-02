@@ -11,6 +11,9 @@ use std::sync::{Arc, OnceLock};
 #[derive(Debug, Default)]
 pub(crate) struct LabTls {
     authority: OnceLock<Result<Authority, String>>,
+    inspector: OnceLock<Result<CertifiedIssuer<'static, KeyPair>, String>>,
+    corporate: OnceLock<Result<Arc<ClientConfig>, String>>,
+    careless: OnceLock<Result<Arc<ClientConfig>, String>>,
     /// The secrets of every connection, for the packet analyser.
     pub(crate) keys: Arc<crate::analyze::KeyStore>,
 }
@@ -33,18 +36,67 @@ impl LabTls {
         Ok(self.authority()?.client.clone())
     }
 
+    /// For a device that may also trust the gateway of the company.
+    pub(crate) fn client_config_for(&self, corporate: bool, insecure: bool) -> Result<Arc<ClientConfig>, String> {
+        if !corporate && !insecure {
+            return self.client_config();
+        }
+        let slot = if insecure { &self.careless } else { &self.corporate };
+        slot.get_or_init(|| {
+            let mut c = (*self.client_config()?).clone();
+            if insecure {
+                c.dangerous().set_certificate_verifier(Arc::new(TrustAnybody));
+                return Ok(Arc::new(c));
+            }
+            let make = || -> Result<_, Box<dyn std::error::Error>> {
+                let mut roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+                roots.add(self.authority()?.issuer.der().clone())?;
+                roots.add(self.inspector()?.der().clone())?;
+                Ok(rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), tls_provider()).build()?)
+            };
+            let v = make().map_err(|e| e.to_string())?;
+            c.dangerous().set_certificate_verifier(v);
+            Ok(Arc::new(c))
+        }).clone()
+    }
+
+    /// The authority of gateways that open TLS. Nobody trusts it unless told.
+    fn inspector(&self) -> Result<&CertifiedIssuer<'static, KeyPair>, String> {
+        self.inspector.get_or_init(|| {
+            let make = || -> Result<_, rcgen::Error> {
+                let mut p = CertificateParams::default();
+                p.distinguished_name.push(DnType::CommonName, "yy-network corporate inspection CA");
+                p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+                p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+                CertifiedIssuer::self_signed(p, KeyPair::generate()?)
+            };
+            make().map_err(|e| e.to_string())
+        }).as_ref().map_err(Clone::clone)
+    }
+
+    pub(crate) fn inspector_pem(&self) -> Result<String, String> {
+        Ok(self.inspector()?.pem())
+    }
+
+    pub(crate) fn inspection_config(&self, name: &str) -> Result<Arc<ServerConfig>, String> {
+        self.config_from(vec![name.to_string()], self.inspector()?)
+    }
+
     pub(crate) fn ca_pem(&self) -> Result<String, String> {
         Ok(self.authority()?.issuer.pem())
     }
 
     pub(crate) fn server_config(&self, names: Vec<String>) -> Result<Arc<ServerConfig>, String> {
-        let authority = self.authority()?;
+        self.config_from(names, &self.authority()?.issuer)
+    }
+
+    fn config_from(&self, names: Vec<String>, issuer: &CertifiedIssuer<'static, KeyPair>) -> Result<Arc<ServerConfig>, String> {
         let mut params = CertificateParams::new(names).map_err(|e| e.to_string())?;
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         let key = KeyPair::generate().map_err(|e| e.to_string())?;
         let cert = params
-            .signed_by(&key, &authority.issuer)
+            .signed_by(&key, issuer)
             .map_err(|e| e.to_string())?;
         let mut config = ServerConfig::builder_with_provider(tls_provider())
             .with_safe_default_protocol_versions()

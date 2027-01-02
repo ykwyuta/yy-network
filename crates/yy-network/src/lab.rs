@@ -709,6 +709,7 @@ mod tests {
             speed: 1.0,
             skip_idle: true,
             bridge_on: false,
+            hurry: false,
         }));
         let mut app = YyApp::with_context(&egui::Context::default(), shared.clone());
         let before = Snapshot::capture(&app, "開始".into(), &[]);
@@ -744,6 +745,7 @@ mod tests {
             speed: 1.0,
             skip_idle: true,
             bridge_on: false,
+            hurry: false,
         }));
         let ctx = egui::Context::default();
         let mut app = YyApp::with_context(&ctx, shared.clone());

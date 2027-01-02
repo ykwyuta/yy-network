@@ -508,6 +508,7 @@ fn policies(ui: &mut egui::Ui, e: &mut Edits, o: &mut Office, id: DeviceId, a: &
         entry(ui, "ログオン時の知らせ", &mut p.message, 190.0, "なし");
         entry(ui, "メールサーバ", &mut p.mail_server, 150.0, "変えない");
         entry(ui, "プロキシ", &mut p.proxy, 150.0, "変えない 例 proxy:3128");
+        ui.checkbox(&mut p.corporate_ca, "SWG の検査用証明書を信頼させる (仮想の PC だけ)");
         server(e, ui, &format!("poln{id}-{i}"), "時刻の相手", &mut p.ntp, "変えない", a, Offer::Time);
         ui.checkbox(&mut p.secure, "ディレクトリとメールへの接続を TLS にする");
         del = delete_button(ui, "このポリシーを削除");

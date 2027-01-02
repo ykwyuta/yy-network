@@ -150,6 +150,8 @@ pub(crate) const HELP: &str = "Linux ネットワークコマンド\n\
   date | ntpq -p | logger <文字列> | show syslog | show monitor | snmpget | snmpwalk -v2c -c <コミュニティ> <IP> [項目]\n\
   snmpget -v3 -u <名前> -a SHA -A <認証> -x AES -X <暗号> <IP> <項目>\n\
   ssh-keygen | ssh-copy-id 名前:パスワード@<IP> | scp <ファイル> 名前@<IP>:<ファイル> | sftp 名前@<IP> ls [フォルダ]\n\
+  browser [-u 名前@ドメイン:パスワード] <URL> | browser submit 項目=値 | browser open <番号> | browser show|cookies|clear\n\
+  entra join 名前@ドメイン パスワード [IdP] | entra status|leave | authenticator | show signin | show sync | show swg\n\
   wakeonlan <MAC> | mcast join|leave|send <グループ> | show lldp | show guard | show qos\n\
   iptables | ip6tables (-h で使い方) | iptables-save | iptables-restore (< ファイル または <<EOF) | ipset | nfqueue\n\
   conntrack -L [expect] | dmesg | sysctl [-a] [-w] 名前[=値] | nfct timeout | ip rule | ip route add … table N\n\
@@ -402,7 +404,7 @@ impl IpNode {
         // the words come split at spaces: join what was quoted
         let args = crate::terminal::unquote(args);
         let mut args = args.iter().map(String::as_str);
-        const USAGE: &str = "使い方: curl [-I|-i] [-d 本文] [-H ヘッダ] [-b Cookie] [-x プロキシ:ポート [-U 名前:パスワード]] <http(s)://URL>";
+        const USAGE: &str = "使い方: curl [-I|-i|-k] [-d 本文] [-H ヘッダ] [-b Cookie] [-x プロキシ:ポート [-U 名前:パスワード]] <http(s)://URL>";
         while let Some(arg) = args.next() {
             match arg {
                 "-P" | "--ftp-port" => {
@@ -435,6 +437,7 @@ impl IpNode {
                     args.next();
                     extra.proxy = None;
                 }
+                "-k" | "--insecure" => extra.insecure = true,
                 "-I" | "--head" => head = true,
                 "-i" | "--include" => headers = true,
                 "-s" | "--silent" | "-S" | "--show-error" => {}
@@ -459,7 +462,7 @@ impl IpNode {
                     extra.body = Some(data);
                 }
                 (request.body, request.headers) = (extra.body, extra.headers);
-                (request.proxy, request.proxy_user) = (extra.proxy, extra.proxy_user);
+                (request.proxy, request.proxy_user, request.insecure) = (extra.proxy, extra.proxy_user, extra.insecure);
                 let host = request.connect_to().0;
                 (
                     self.run_target(

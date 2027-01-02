@@ -63,6 +63,7 @@ pub struct YyApp {
     pub(crate) lab: crate::lab::LabWindow,
     join: crate::join::JoinWindow,
     pub(crate) capture: crate::capture::CaptureWindow,
+    pub(crate) browser: crate::browser::BrowserWindow,
     route: crate::route_view::RouteWindow,
     pub trace_filter: String,
     pub trace_rows: crate::trace_view::PacketRows,
@@ -170,6 +171,7 @@ impl YyApp {
             lab: Default::default(),
             join: Default::default(),
             capture: Default::default(),
+            browser: Default::default(),
             route: Default::default(),
             trace_filter: String::new(),
             trace_rows: Default::default(),
@@ -285,6 +287,10 @@ impl YyApp {
         ui.separator();
         if ui.button("🔍 パケット分析 (Wireshark 風)").clicked() {
             self.capture.open();
+            ui.close();
+        }
+        if ui.button("🌐 仮想の機器のブラウザ").clicked() {
+            self.browser.open(None, "");
             ui.close();
         }
         if ui.button("実機の PC をドメインに参加させる").clicked() {
@@ -454,7 +460,7 @@ impl YyApp {
         } else if self.show_about {
             self.show_about = false;
             None
-        } else if self.files.close_picker() || self.route.close() || self.terminal.close() || self.iptables.close() || self.lab.close() || self.join.close() || self.capture.close() {
+        } else if self.files.close_picker() || self.route.close() || self.terminal.close() || self.iptables.close() || self.lab.close() || self.join.close() || self.capture.close() || self.browser.close() {
             None
         } else if self.compact_trace && (self.sheet_trace_front || !(self.compact_info || self.selected != Selection::None)) {
             self.compact_trace = false;
@@ -1059,6 +1065,7 @@ impl YyApp {
         match self.edits.request.take() {
             Some(Request::Join(dc)) => self.join.open(Some(dc)),
             Some(Request::Capture(at)) => self.capture.listen(&lock(&self.shared).net, at),
+            Some(Request::Browse(id, url)) => self.browser.open(Some(id), &url),
             Some(Request::Run(id, line)) => {
                 lock(&self.shared).net.terminal_command(id, &line);
                 self.terminal.open(id);
@@ -1071,6 +1078,9 @@ impl YyApp {
         let mut capture = std::mem::take(&mut self.capture);
         capture.show(ui, self);
         self.capture = capture;
+        let mut browser = std::mem::take(&mut self.browser);
+        browser.show(ui, self);
+        self.browser = browser;
         if self.show_about {
             self.about_window(&ctx);
         }

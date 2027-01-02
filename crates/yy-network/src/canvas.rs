@@ -729,6 +729,8 @@ pub fn device_color(t: DeviceType) -> Color32 {
         DeviceType::DirectoryServer => Color32::from_rgb(50, 90, 170),
         DeviceType::MailServer => Color32::from_rgb(170, 100, 50),
         DeviceType::MonitorServer => Color32::from_rgb(50, 120, 80),
+        DeviceType::IdentityProvider => Color32::from_rgb(0, 110, 190),
+        DeviceType::Swg => Color32::from_rgb(150, 75, 40),
     }
 }
 
@@ -905,7 +907,7 @@ fn draw_device(p: &egui::Painter, c: Pos2, r: f32, t: DeviceType, selected: bool
             p.text(c + vec2(0.0, 0.05 * r), Align2::CENTER_CENTER, "WAN", FontId::proportional(0.45 * r), white);
         }
         DeviceType::LoadBalancer | DeviceType::Proxy | DeviceType::Waf | DeviceType::Ips | DeviceType::VpnGateway | DeviceType::WirelessController | DeviceType::RadiusServer
-        | DeviceType::Pbx | DeviceType::DirectoryServer | DeviceType::MailServer | DeviceType::MonitorServer => {
+        | DeviceType::Pbx | DeviceType::DirectoryServer | DeviceType::MailServer | DeviceType::MonitorServer | DeviceType::IdentityProvider | DeviceType::Swg => {
             let rect = Rect::from_center_size(c, vec2(1.9 * r, 1.4 * r));
             p.rect_filled(rect, 5.0, col);
             p.rect_stroke(rect, 5.0, outline, StrokeKind::Outside);
@@ -942,6 +944,23 @@ fn draw_device(p: &egui::Painter, c: Pos2, r: f32, t: DeviceType, selected: bool
                     for x in [0.3, 0.48] {
                         p.line_segment([o + vec2(x * r, 0.0), o + vec2(x * r, 0.18 * r)], thin);
                     }
+                }
+                // a person in front of a cloud
+                DeviceType::IdentityProvider => {
+                    for (x, y, s) in [(-0.38, 0.05, 0.2), (0.38, 0.05, 0.2), (0.0, -0.08, 0.34)] {
+                        p.circle_filled(o + vec2(x, y) * r, s * r, white);
+                    }
+                    p.circle_filled(o + vec2(0.0, -0.15 * r), 0.11 * r, col);
+                    p.rect_filled(Rect::from_center_size(o + vec2(0.0, 0.1 * r), vec2(0.36, 0.2) * r), 0.09 * r, col);
+                }
+                // the globe behind a gate
+                DeviceType::Swg => {
+                    let g = o + vec2(0.3 * r, 0.0);
+                    p.circle_stroke(g, 0.27 * r, thin);
+                    p.line_segment([g - vec2(0.27 * r, 0.0), g + vec2(0.27 * r, 0.0)], thin);
+                    p.line_segment([g - vec2(0.0, 0.27 * r), g + vec2(0.0, 0.27 * r)], thin);
+                    p.line_segment([o + vec2(-0.1, -0.3) * r, o + vec2(-0.1, 0.3) * r], thin);
+                    p.arrow(o - vec2(0.65 * r, 0.0), vec2(0.45 * r, 0.0), thin);
                 }
                 // a switchboard
                 DeviceType::Pbx => {
@@ -1125,7 +1144,7 @@ mod tests {
     fn a_fast_drag_keeps_the_device_grabbed_at_the_press_position() {
         let mut net = netsim_core::Network::new();
         let id = net.add_device(DeviceType::Router, [100.0, 100.0]);
-        let shared = Arc::new(Mutex::new(Shared { net, running: false, speed: 1.0, skip_idle: true, bridge_on: false }));
+        let shared = Arc::new(Mutex::new(Shared { net, running: false, speed: 1.0, skip_idle: true, bridge_on: false, hurry: false }));
         let ctx = egui::Context::default();
         let mut app = YyApp::with_context(&ctx, shared.clone());
         let input = |events| egui::RawInput {
@@ -1166,7 +1185,7 @@ mod tests {
             net.start_dhcp_clients();
             net.advance_to(20 * netsim_core::SEC);
             let ids: Vec<_> = net.devices.keys().copied().collect();
-            let shared = Arc::new(Mutex::new(Shared { net, running: false, speed: 1.0, skip_idle: true, bridge_on: false }));
+            let shared = Arc::new(Mutex::new(Shared { net, running: false, speed: 1.0, skip_idle: true, bridge_on: false, hurry: false }));
             for (size, touch) in [(vec2(830.0, 560.0), false), (vec2(412.0, 780.0), true)] {
                 for selected in [None, ids.first(), ids.last()] {
                     let ctx = egui::Context::default();
@@ -1203,7 +1222,7 @@ mod tests {
 
     #[test]
     fn walls_are_drawn_and_deleted() {
-        let shared = Arc::new(Mutex::new(Shared { net: netsim_core::Network::new(), running: false, speed: 1.0, skip_idle: true, bridge_on: false }));
+        let shared = Arc::new(Mutex::new(Shared { net: netsim_core::Network::new(), running: false, speed: 1.0, skip_idle: true, bridge_on: false, hurry: false }));
         let ctx = egui::Context::default();
         let mut app = YyApp::with_context(&ctx, shared.clone());
         let panel = |app: &mut YyApp, events| {
@@ -1234,7 +1253,7 @@ mod tests {
     fn a_tap_selects_a_device_although_the_pointer_is_gone_on_release() {
         let mut net = netsim_core::Network::new();
         let id = net.add_device(DeviceType::Router, [100.0, 100.0]);
-        let shared = Arc::new(Mutex::new(Shared { net, running: false, speed: 1.0, skip_idle: true, bridge_on: false }));
+        let shared = Arc::new(Mutex::new(Shared { net, running: false, speed: 1.0, skip_idle: true, bridge_on: false, hurry: false }));
         let ctx = egui::Context::default();
         let mut app = YyApp::with_context(&ctx, shared.clone());
         let panel = |app: &mut YyApp, events| {

@@ -24,6 +24,9 @@ pub struct Policy {
     pub ntp: Option<Ipv4Addr>,
     /// Encrypt connections to the directory and the mail server.
     pub secure: bool,
+    /// Trust the authority of the gateway that opens HTTPS.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub corporate_ca: bool,
     /// Shown at the logon.
     pub message: String,
 }
@@ -32,7 +35,7 @@ impl Policy {
     fn lines(&self) -> Vec<(&'static str, String)> {
         let mut v: Vec<(&str, String)> = self.drives.iter().map(|d| ("drive", d.clone())).collect();
         v.extend([("mail-server", self.mail_server.clone()), ("proxy", self.proxy.clone()), ("ntp", self.ntp.map_or(String::new(), |a| a.to_string())),
-            ("encrypt", if self.secure { "yes".into() } else { String::new() }), ("message", self.message.replace('\n', " "))]);
+            ("encrypt", if self.secure { "yes".into() } else { String::new() }), ("trust-gateway", if self.corporate_ca { "yes".into() } else { String::new() }), ("message", self.message.replace('\n', " "))]);
         v.retain(|x| !x.1.is_empty());
         v
     }
@@ -156,6 +159,7 @@ fn parse(s: &str) -> Vec<Policy> {
             "proxy" => p.proxy = x,
             "ntp" => p.ntp = x.parse().ok(),
             "encrypt" => p.secure = x == "yes",
+            "trust-gateway" => p.corporate_ca = x == "yes",
             "message" => p.message = x,
             _ => {}
         }
@@ -243,6 +247,7 @@ impl IpNode {
                 self.manage.ntp_from = p.ntp;
             }
             self.office.secure |= p.secure;
+            self.corporate_ca |= p.corporate_ca;
             if !p.message.is_empty() {
                 ctx.notice(6, "POLICY", p.message);
             }

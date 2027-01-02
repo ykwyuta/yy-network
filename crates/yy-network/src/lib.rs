@@ -4,7 +4,9 @@
 
 pub mod app;
 mod canvas;
+mod browser;
 mod capture;
+mod cloud;
 mod equipment;
 pub mod files;
 mod inspector;
@@ -68,6 +70,15 @@ pub struct Shared {
     /// Run in real time while no frame is in flight.
     pub skip_idle: bool,
     pub bridge_on: bool,
+    /// Somebody waits for a page: do not play it in slow motion.
+    pub hurry: bool,
+}
+
+impl Shared {
+    fn pace(&self) -> f64 {
+        let speed = if self.hurry { self.speed.max(0.1) } else { self.speed };
+        if self.net.pending_events() > 0 || !self.skip_idle { speed } else { speed.max(1.0) }
+    }
 }
 
 pub type SharedRef = Arc<Mutex<Shared>>;
@@ -89,8 +100,7 @@ pub fn step_sim(s: &mut Shared, dt: f64) {
     let dt = dt.clamp(0.0, 0.25);
     s.net.set_real_time(unix_ms());
     if s.running {
-        let busy = s.net.pending_events() > 0;
-        let speed = if busy || !s.skip_idle { s.speed } else { s.speed.max(1.0) };
+        let speed = s.pace();
         let t = s.net.rt.now + (dt * 1e6 * speed).max(1.0) as u64;
         s.net.advance_to(t);
     } else {
@@ -102,7 +112,7 @@ pub fn step_sim(s: &mut Shared, dt: f64) {
 pub fn new_shared(preset: &str) -> SharedRef {
     let mut net = netsim_core::presets::build(preset);
     net.start_dhcp_clients();
-    Arc::new(Mutex::new(Shared { net, running: true, speed: 0.005, skip_idle: true, bridge_on: false }))
+    Arc::new(Mutex::new(Shared { net, running: true, speed: 0.005, skip_idle: true, bridge_on: false, hurry: false }))
 }
 
 pub const TITLE: &str = "yy-network — ネットワーク設計 & 通信エミュレータ";
@@ -133,8 +143,7 @@ pub fn spawn_sim_thread(shared: SharedRef) {
                     target = sim_time;
                 }
                 if s.running {
-                    let busy = s.net.pending_events() > 0;
-                    let speed = if busy || !s.skip_idle { s.speed } else { s.speed.max(1.0) };
+                    let speed = s.pace();
                     let elapsed = (dt * 1e6 * speed).max(1.0) as u64;
                     target = (target.max(sim_time) + elapsed).min(sim_time + 250 * netsim_core::MS);
                 }

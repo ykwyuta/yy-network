@@ -43,10 +43,12 @@ pub enum DeviceType {
     DirectoryServer,
     MailServer,
     MonitorServer,
+    IdentityProvider,
+    Swg,
 }
 
 impl DeviceType {
-    pub const ALL: [DeviceType; 27] = [
+    pub const ALL: [DeviceType; 29] = [
         DeviceType::Pc,
         DeviceType::Laptop,
         DeviceType::Smartphone,
@@ -69,9 +71,11 @@ impl DeviceType {
         DeviceType::MonitorServer,
         DeviceType::LoadBalancer,
         DeviceType::Proxy,
+        DeviceType::Swg,
         DeviceType::Waf,
         DeviceType::Ips,
         DeviceType::VpnGateway,
+        DeviceType::IdentityProvider,
         DeviceType::Internet,
         DeviceType::PrivateEndpoint,
     ];
@@ -105,6 +109,8 @@ impl DeviceType {
             DeviceType::DirectoryServer => "ドメインコントローラ",
             DeviceType::MailServer => "メールサーバ",
             DeviceType::MonitorServer => "監視サーバ",
+            DeviceType::IdentityProvider => "クラウド ID (Entra ID 風)",
+            DeviceType::Swg => "セキュア Web ゲートウェイ (SWG)",
         }
     }
     pub fn prefix(&self) -> &'static str {
@@ -136,6 +142,8 @@ impl DeviceType {
             DeviceType::DirectoryServer => "DC",
             DeviceType::MailServer => "MAIL",
             DeviceType::MonitorServer => "MON",
+            DeviceType::IdentityProvider => "IDP",
+            DeviceType::Swg => "SWG",
         }
     }
     pub fn layer(&self) -> &'static str {
@@ -157,7 +165,7 @@ impl DeviceType {
             DeviceType::Hub => (4, "p"),
             DeviceType::Internet => (2, "wan"),
             DeviceType::PrivateEndpoint | DeviceType::FileServer | DeviceType::RadiusServer => (1, "eth"),
-            DeviceType::LoadBalancer | DeviceType::Proxy | DeviceType::Waf => (2, "eth"),
+            DeviceType::LoadBalancer | DeviceType::Proxy | DeviceType::Waf | DeviceType::Swg => (2, "eth"),
             DeviceType::Ips => (3, "eth"),
             DeviceType::VpnGateway => (6, "lan"),
             DeviceType::AccessPoint => (1, "eth"),
@@ -165,7 +173,7 @@ impl DeviceType {
             DeviceType::Laptop => (2, "eth"),
             DeviceType::Smartphone => (1, "wlan"),
             DeviceType::IpPhone => (2, "sw"),
-            DeviceType::Pbx | DeviceType::Printer | DeviceType::Camera | DeviceType::DirectoryServer | DeviceType::MailServer | DeviceType::MonitorServer => (1, "eth"),
+            DeviceType::Pbx | DeviceType::Printer | DeviceType::Camera | DeviceType::DirectoryServer | DeviceType::MailServer | DeviceType::MonitorServer | DeviceType::IdentityProvider => (1, "eth"),
         }
     }
     pub fn port_name(&self, i: usize) -> String {
@@ -424,13 +432,14 @@ impl Device {
                     }
                     node.services = Services { http: true, ..Default::default() };
                 }
-                DeviceType::LoadBalancer | DeviceType::Proxy | DeviceType::Waf => {
+                DeviceType::LoadBalancer | DeviceType::Proxy | DeviceType::Waf | DeviceType::Swg => {
                     node.forwarding = dtype == DeviceType::LoadBalancer;
                     for (i, p) in ports.iter().enumerate() {
                         node.ifaces.push(L3Iface::physical(&p.name, i, p.mac));
                     }
                     node.services = Services { telnet: true, ..Default::default() };
-                    node.proxy.enabled = dtype == DeviceType::Proxy;
+                    node.proxy.enabled = matches!(dtype, DeviceType::Proxy | DeviceType::Swg);
+                    node.swg.enabled = dtype == DeviceType::Swg;
                 }
                 DeviceType::Ips => {
                     let p = &ports[crate::ips::MONITOR];
@@ -478,6 +487,9 @@ impl Device {
                             (node.services.dns, node.dns_zones, node.dns_updates) = (true, vec!["corp.example".into()], true);
                         }
                         DeviceType::MailServer => (node.office.mail, node.office.mail_domain) = (true, "corp.example".into()),
+                        DeviceType::IdentityProvider => {
+                            (node.tenant.enabled, node.services.http, node.services.https) = (true, true, true);
+                        }
                         DeviceType::Printer => node.office.printer = Some(Default::default()),
                         _ => {}
                     }

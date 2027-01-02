@@ -700,6 +700,9 @@ impl IpNode {
                 if let AfterResolve::Desk { job, .. } = then {
                     self.desk_go(ctx, job, Err(format!("{name} にアドレスがありません")));
                 }
+                if let AfterResolve::Web { request: WebRequest { then: Some(t), .. }, .. } = &then {
+                    self.rt.cloud.fetched.push((t.clone(), Err(format!("{name} にアドレスがありません"))));
+                }
                 let notify = then.notify();
                 self.finish_cli_later(notify);
                 format!("{name} にアドレスレコードがありません\n")
@@ -831,6 +834,9 @@ impl IpNode {
         }
         if let AfterResolve::Desk { job, .. } = r.then {
             self.desk_go(ctx, job, Err(line.clone()));
+        }
+        if let AfterResolve::Web { request: WebRequest { then: Some(t), .. }, .. } = &r.then {
+            self.rt.cloud.fetched.push((t.clone(), Err(line.clone())));
         }
         let notify = r.then.notify();
         self.ping_line(ctx, notify, line);

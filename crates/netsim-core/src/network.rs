@@ -1122,6 +1122,24 @@ impl Network {
         });
     }
 
+    /// Open an address in the browser of a device.
+    pub fn browse(&mut self, dev: DeviceId, address: &str) {
+        self.run_ip(dev, |ip, ctx| {
+            ip.browse(ctx, address, None);
+            ip.cloud_run(ctx);
+        });
+    }
+
+    /// Follow a link of the page.
+    pub fn browser_open(&mut self, dev: DeviceId, link: &str) {
+        self.run_ip(dev, |ip, ctx| ip.browser_open(ctx, link));
+    }
+
+    /// Send a form of the page.
+    pub fn browser_submit(&mut self, dev: DeviceId, form: usize, values: &[(String, String)]) {
+        self.run_ip(dev, |ip, ctx| ip.browser_submit(ctx, form, values));
+    }
+
     /// Resolve a name through DNS (result appears in the log).
     pub fn nslookup(&mut self, dev: DeviceId, name: impl std::fmt::Display) {
         let t = name.to_string();

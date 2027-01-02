@@ -145,10 +145,13 @@ pub struct Around {
     pub(crate) domains: Vec<(Ipv4Addr, String, Vec<String>)>,
     /// "//server/share"
     pub(crate) shares: Vec<String>,
+    pub(crate) providers: Vec<crate::cloud::Provider>,
+    pub(crate) sites: Vec<crate::cloud::Site>,
 }
 
 pub fn around(net: &Network) -> Around {
     let mut a = Around { wg: wg_choices(net), ..Default::default() };
+    (a.providers, a.sites) = crate::cloud::around(net);
     for d in net.devices.values() {
         let Some(ip) = &d.ip else { continue };
         let Some(at) = ip.primary_ip() else { continue };
@@ -714,13 +717,16 @@ pub fn ip_config(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId
     let mut parts: Vec<(&str, crate::office::Part, bool, bool)> = vec![
         ("認証サーバ (RADIUS)", radius, dtype == DeviceType::RadiusServer, ip.radius.enabled),
         ("ロードバランサ / リバースプロキシ / WAF", lb, matches!(dtype, LoadBalancer | Waf), !ip.lb.is_empty()),
-        ("フォワードプロキシ", proxy, dtype == Proxy, ip.proxy.enabled),
+        ("フォワードプロキシ", proxy, matches!(dtype, Proxy | Swg), ip.proxy.enabled),
         ("ファイルサーバ (FTP / TFTP)", files, dtype == FileServer, ip.services.tftp || !ip.services.ftp_users.is_empty()),
         ("トンネル (GRE / IPIP / WireGuard)", tunnels, dtype == VpnGateway, !ip.tunnels.is_empty()),
         ("IPsec", ipsec, dtype == VpnGateway, !ip.ipsec.is_empty()),
         ("ゲートウェイの冗長化 (VRRP)", vrrp, matches!(dtype, Router | L3Switch | Firewall), !ip.vrrp.is_empty()),
     ];
-    parts.extend(crate::office::parts(dtype, ip));
+    parts.splice(0..0, crate::office::parts(dtype, ip));
+    parts.splice(0..0, crate::cloud::parts(dtype, ip));
+    // (the domain first, then where it goes)
+    parts.sort_by_key(|p| p.0 == crate::cloud::SYNC);
     let router = matches!(dtype, Router | L3Switch | Firewall | Pc | Laptop | Smartphone | Server);
     for (title, part, own, used) in &parts {
         let first = *own && !router;
