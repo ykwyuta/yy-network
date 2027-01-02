@@ -6,6 +6,7 @@ pub mod app;
 mod canvas;
 pub mod files;
 mod inspector;
+mod iptables;
 mod lab;
 mod route_view;
 mod terminal;

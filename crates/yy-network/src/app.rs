@@ -54,6 +54,7 @@ pub struct YyApp {
     pub http_port: String,
     pub http_tls: bool,
     pub terminal: crate::terminal::TerminalWindow,
+    pub(crate) iptables: crate::iptables::IptablesWindow,
     pub(crate) lab: crate::lab::LabWindow,
     route: crate::route_view::RouteWindow,
     pub trace_filter: String,
@@ -156,6 +157,7 @@ impl YyApp {
             http_port: "80".into(),
             http_tls: false,
             terminal: Default::default(),
+            iptables: Default::default(),
             lab: Default::default(),
             route: Default::default(),
             trace_filter: String::new(),
@@ -216,6 +218,7 @@ impl YyApp {
         self.canvas_drag = None;
         self.edits.clear();
         self.terminal = Default::default();
+        self.iptables = Default::default();
         self.route = Default::default();
         self.lab.leave_exercise();
         self.trace_rows = Default::default();
@@ -429,7 +432,7 @@ impl YyApp {
         } else if self.show_about {
             self.show_about = false;
             None
-        } else if self.files.close_picker() || self.route.close() || self.terminal.close() || self.lab.close() {
+        } else if self.files.close_picker() || self.route.close() || self.terminal.close() || self.iptables.close() || self.lab.close() {
             None
         } else if self.compact_trace && (self.sheet_trace_front || !(self.compact_info || self.selected != Selection::None)) {
             self.compact_trace = false;
@@ -1013,6 +1016,11 @@ impl YyApp {
             self.route.open(&lock(&self.shared).net, device);
         }
         if let Some(trace) = self.route.show(ui, &self.shared) {
+            self.bottom_tab = BottomTab::Packets;
+            self.selected_trace = Some(trace);
+            self.compact_trace = true;
+        }
+        if let Some(trace) = self.iptables.show(ui, &self.shared) {
             self.bottom_tab = BottomTab::Packets;
             self.selected_trace = Some(trace);
             self.compact_trace = true;

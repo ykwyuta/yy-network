@@ -253,7 +253,7 @@ fn hex_string(s: &str) -> Result<Vec<u8>> {
             continue;
         }
         let h: String = part.chars().filter(|c| !c.is_whitespace()).collect();
-        if h.len() % 2 != 0 || !h.is_ascii() {
+        if !h.len().is_multiple_of(2) || !h.is_ascii() {
             return Err("--hex-string: 16進数の桁数が奇数です".into());
         }
         for k in (0..h.len()).step_by(2) {

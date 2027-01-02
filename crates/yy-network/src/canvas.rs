@@ -460,6 +460,9 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         if d.ip.as_ref().map(|i| i.services.dns).unwrap_or(false) {
             badge("DNS", util::proto_color(netsim_core::packet::ProtoClass::Dns), 1.0);
         }
+        if d.ip.as_ref().is_some_and(|i| !i.netfilter.is_empty()) {
+            badge("iptables", util::layer_color(netsim_core::Layer::Acl), 2.0);
+        }
         painter.text(
             c + vec2(0.0, R * zoom + 4.0),
             Align2::CENTER_TOP,
@@ -596,6 +599,10 @@ fn device_menu(app: &mut YyApp, ui: &egui::Ui, net: &mut netsim_core::Network) {
                 }
                 if has_ip && ui.button("🖥 ターミナル").clicked() {
                     app.terminal.open(id);
+                    close = true;
+                }
+                if has_ip && ui.button("🛡 iptables").clicked() {
+                    app.iptables.open(net, id);
                     close = true;
                 }
                 if ui.button("🔌 ここからケーブル接続").clicked() {

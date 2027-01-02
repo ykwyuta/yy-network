@@ -96,6 +96,7 @@ WAN=Gi0/0
 LAN=Gi0/1
 DMZ=Gi0/2
 WEB=192.168.20.80
+WAN_IP=203.0.113.1
 
 sysctl -w net.ipv4.ip_forward=1
 iptables -F
@@ -128,8 +129,8 @@ iptables -A FORWARD -i $DMZ -o $LAN -j REJECT --reject-with icmp-admin-prohibite
 iptables -A FORWARD -j LOGDROP
 
 # NAT: 公開サーバ (DNAT) と、外へ出る通信 (MASQUERADE)
-iptables -t nat -A PREROUTING -i $WAN -p tcp --dport 80 -j DNAT --to-destination $WEB
-iptables -t nat -A PREROUTING -i $WAN -p tcp --dport 8443 -j DNAT --to-destination $WEB:443
+iptables -t nat -A PREROUTING -i $WAN -d $WAN_IP -p tcp --dport 80 -j DNAT --to-destination $WEB
+iptables -t nat -A PREROUTING -i $WAN -d $WAN_IP -p tcp --dport 8443 -j DNAT --to-destination $WEB:443
 iptables -t nat -A POSTROUTING -o $WAN -j MASQUERADE
 "#;
 

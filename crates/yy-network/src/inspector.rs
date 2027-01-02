@@ -193,12 +193,15 @@ fn device(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId) {
             ui.label(RichText::new(format!("{} [{}]", d.dtype.label(), d.dtype.layer())).weak());
         });
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.selectable_value(&mut app.inspector_tab, InspectorTab::Config, "設定");
         ui.selectable_value(&mut app.inspector_tab, InspectorTab::State, "状態(テーブル)");
         ui.selectable_value(&mut app.inspector_tab, InspectorTab::Actions, "操作 / ログ");
         if net.devices[&id].ip.is_some() && ui.button("ターミナル").clicked() {
             app.terminal.open(id);
+        }
+        if net.devices[&id].ip.is_some() && ui.button("iptables").clicked() {
+            app.iptables.open(net, id);
         }
     });
     ui.separator();
@@ -807,6 +810,9 @@ fn ip_config(
         egui::CollapsingHeader::new(RichText::new("ACL / ファイアウォール").strong()).default_open(!ip.acls.is_empty()).show(ui, |ui| {
             ui.checkbox(&mut ip.stateful_firewall, "ステートフル検査 (許可した通信の戻りパケットを自動で許可)");
             ui.label(RichText::new("上から順に評価し、最初に一致したルールを適用。どれにも一致しなければ拒否 (暗黙のdeny)。IFの ACL in/out に割り当てて使います。").small().weak());
+            if !ip.netfilter.is_empty() {
+                ui.label(format!("ほかに iptables のルールが {} 件あります (上の「iptables」ボタン)", ip.netfilter.rule_count()));
+            }
             let mut del_acl = None;
             for (ai, acl) in ip.acls.iter_mut().enumerate() {
                 ui.group(|ui| {

@@ -446,7 +446,9 @@ impl Conntrack {
     }
 
     /// Bind a new connection to an address of `range` (nf_nat_setup_info).
-    /// Returns (before, after) when something changes.
+    /// Returns (before, after) when something changes, or Err when every
+    /// port of the range is taken.
+    #[allow(clippy::result_unit_err)]
     pub fn setup_nat(&mut self, id: u64, range: NatRange, m: Manip, rnd: u32) -> Result<Option<(Tuple, Tuple)>, ()> {
         let Some(e) = self.entries.get(&id) else { return Ok(None) };
         let cur = e.reply.invert();

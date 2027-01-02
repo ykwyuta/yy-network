@@ -35,6 +35,7 @@
 | L3 | **IPv4 フラグメント**: MTU に応じた分割、宛先での再構成、DF 設定時の ICMP Fragmentation Needed |
 | L3/L4 | NAPT (PAT) と静的 NAT (ポートフォワード)、NAT テーブルのタイムアウト、NAT 越しの ICMP エラー変換 |
 | L3/L4 | ACL (permit/deny, プロトコル, 送信元/宛先, ポート範囲, 暗黙の deny)、ステートフルファイアウォール |
+| L3/L4 | **iptables (Linux netfilter)**: 5 テーブル × 5 フック、conntrack、NAT、主な拡張マッチ / ターゲット、`iptables` / `iptables-save` / `conntrack` コマンド。**適用前のシミュレーション**とフロー図・到達表による可視化 |
 | L4 | TCP (3 ウェイハンドシェイク、シーケンス/確認応答番号、MSS、スロースタート、輻輳回避と高速再送、RTO、受信ウィンドウ、Path MTU Discovery、FIN による切断、RST)、UDP |
 | L7 | **DNS** (RFC 1035 形式, 名前圧縮対応): A / AAAA / NS / CNAME / SOA / PTR / MX / TXT、権威ゾーン (ゾーン内の不存在には NXDOMAIN + SOA、子ゾーンへの**委任 = リファーラル + グルー**、ゾーン内 CNAME の追跡)、**キャッシュサーバ** (フォワーダ方式 または **ルートヒントからの反復問い合わせ**、TTL 付きキャッシュと否定キャッシュ)、逆引き (in-addr.arpa / ip6.arpa)、UDP 応答の切り詰めに対する TCP フォールバック、許可クライアントへの AXFR、DNSSEC 署名と直接の信頼アンカーによる検証、DHCP による DNS サーバ配布。ping / traceroute / HTTP / Telnet コンソールで**ホスト名が使えます** |
 | L7 | DHCP (DISCOVER/OFFER/REQUEST/ACK, 実フォーマット)、HTTP / HTTPS サーバとクライアント、Linux 風ターミナル、Echo サーバ、Telnet コンソール (show ip route / show arp / show ip ospf neighbor / show ip ospf database / show ip ospf interface / show dns / ping / traceroute / nslookup -type=MX …) |
@@ -55,7 +56,7 @@
 * **サンプル**: NAT + 外部公開 (+ DNS) / 基本 LAN / ルーティング / VLAN / L3 スイッチ + ファイアウォール /
   ハブとスイッチの比較 / STP (ループのあるスイッチ網) / Rapid-PVST+ (VLAN ごとの負荷分散) /
   MSTP / OSPF (4 台のルータのリング) / OSPF マルチエリア (DR/BDR・ABR・外部経路) /
-  OSPF 仮想リンク / RIPv2 / BGP-4 / Web (HTTP・HTTPS・ターミナル)。
+  OSPF 仮想リンク / RIPv2 / BGP-4 / iptables (LAN・DMZ・WAN を分ける Linux ルータ) / Web (HTTP・HTTPS・ターミナル)。
 
 ### STP / OSPF / DNS を試す
 
@@ -87,6 +88,33 @@
 * **IPv6**: 各機器の「設定」で「IPv6/プレフィックス」を入力します。別セグメントへ到達するには「IPv6 スタティックルート」で宛先プレフィックスと同一リンク上のネクストホップを指定します。デフォルトルートの宛先は `::/0` です。「操作 / ログ」から IPv6 アドレスへの ping・traceroute・HTTP GET を実行できます。状態テーブルに IPv6 経路と近隣キャッシュが表示されます。
 * **DNS AXFR**: 権威サーバの「AXFR 許可クライアント」に要求元の IPv4 アドレスを登録します。クライアントは参照 DNS サーバをその権威サーバに設定し、ゾーン名を指定して `nslookup -type=AXFR example.com` を実行します。「操作 / ログ」のレコード種別からも AXFR を選べます。転送したレコードはログに表示します。
 * **DNSSEC**: 権威ゾーンを設定した DNS サーバにシミュレーション用の署名シードを入力し、「公開鍵をコピー」で取得した `ゾーン=公開鍵` をクライアントの「DNSSEC 信頼アンカー」に貼り付けます。クライアントの参照 DNS サーバには、署名する権威サーバを指定します。対象ゾーンへの問い合わせで署名と否定応答を検証し、結果をログに表示します。
+
+## iptables
+
+IP を持つすべての機器 (PC・サーバ・ルータ・L3 スイッチなど) で、Linux と同じ規則の iptables が動きます。
+サンプル「iptables」は、ルータ **FW** が LAN / DMZ / WAN を分け、DMZ の Web サーバを DNAT で公開する構成です。
+
+機器を選んで右パネルの **iptables** を押す (タッチ操作では機器を長押し → 🛡 iptables) と、専用の画面が開きます。
+
+| タブ | できること |
+|---|---|
+| フロー図・シミュレーション | 送信元・宛先・ポートなどを入れると、そのパケットが PREROUTING → … → POSTROUTING をどう通るかを図に表示。一致したルール、一致しなかった理由、NAT の変換結果、**応答が戻れるか**まで確認できます。「実際の通信」では本当に流れたパケットの経路を、「通信量」ではフックごとの通過数を表示します |
+| (同) 到達表 | 各ネットワークとこの機器の全組み合わせを、指定したポートで一度に判定 |
+| ルール | テーブル・チェイン・カウンタの表示、ルールの追加・編集・並べ替え・削除、ポリシーの変更。コマンド入力のほか、フォームからも作れます |
+| スクリプト | iptables コマンドのシェルスクリプト (変数・`sudo`・`sysctl`・行継続)、または `iptables-save` の出力を貼り付けて検証・一括適用。1 行でもエラーがあれば適用しません。「適用せずに試す」で、機器に触れずにシミュレーションできます |
+| 接続・ログ | conntrack の接続一覧、LOG / TRACE の出力 (`dmesg`)、recent のリスト |
+
+シミュレーションは実際の通信と同じエンジンを複製の上で動かすため、結果が実際の動作とずれません。カウンタや接続は変わりません。
+
+ターミナルと Telnet でも `iptables` (`-A -I -D -R -C -L -S -F -Z -N -X -P -E`)、`iptables-save`、`conntrack -L | -C | -F`、`dmesg`、
+`sysctl -w net.ipv4.ip_forward=1` が使えます。
+
+* **テーブル**: raw / mangle / nat / filter / security。評価順はカーネルと同じで、nat は接続の最初のパケットだけが参照します。
+* **マッチ**: tcp, udp, icmp, multiport, state, conntrack, limit, hashlimit, recent, connlimit, iprange, mac, mark, connmark, comment,
+  length, ttl, tos, dscp, pkttype, addrtype, string, time, owner, statistic, quota, connbytes, tcpmss, rpfilter
+* **ターゲット**: ACCEPT, DROP, RETURN, REJECT, LOG, NFLOG, NFQUEUE, SNAT, DNAT, MASQUERADE, REDIRECT, NETMAP, MARK, CONNMARK, TOS, DSCP, TTL,
+  TCPMSS, CT --notrack / NOTRACK, TRACE、ユーザー定義チェイン (`-j` / `-g`)
+* ルールはネットワークの JSON に `iptables-save` 形式で保存されます。
 
 ## 仮想 Web サーバとターミナル
 
@@ -308,6 +336,7 @@ adb install android/app/build/outputs/apk/release/app-release.apk
 | 移動 / 画面移動 / 拡大 | 機器をドラッグ / 空白をドラッグ / マウスホイール |
 | 設定 | 機器をクリック → 右パネル「設定」(IP、VLAN、STP、ルート、OSPF、DNS、NAT、DHCP、ACL、サービス、外部公開) |
 | 通信の実行 | 右パネル「操作 / ログ」から ping / traceroute / nslookup / HTTP・HTTPS GET / DHCP 再取得 (宛先はホスト名でも可) |
+| iptables | IP を持つ機器を選択 → 右パネル「iptables」 |
 | ターミナル | IP を持つ機器を選択 → 右パネル「ターミナル」→ help |
 | 観察 | パケット (●) や下の一覧をクリック → 各層の詳細と機器の判断を表示 |
 | 再生制御 | Space で実行/一時停止、一時停止中は「1ステップ」 |
@@ -330,10 +359,12 @@ crates/
     tcp.rs       TCP ステートマシン
     web.rs tls.rs terminal.rs  HTTP/HTTPS、トポロジの CA、仮想ターミナル
     nat.rs acl.rs dhcp.rs apps.rs
+    netfilter/   iptables (conntrack, ルールの照合, コマンド解析, シミュレーション)
     network.rs   離散イベントシミュレータ (イベントキュー, リンク, トレース, ログ)
     bridge.rs internet.rs  実 TCP / UDP ソケット ⇄ 仮想ネットワークの中継
     pcap.rs presets.rs
   yy-network/    GUI ライブラリ + Windows デスクトップアプリ (eframe/egui)。Web 版・Android 版も共通
+    iptables.rs  iptables の画面 (フロー図, 到達表, ルール編集, スクリプト)
     files.rs     ファイルを開く・保存 (デスクトップ: ダイアログ / Web: ファイル選択とダウンロード / Android: アプリのフォルダ)
   yy-network-android/  Android の入口 (android_main)
 web/             Web 版のページ (index.html) とビルドスクリプト
@@ -346,6 +377,8 @@ android/         Android の Gradle プロジェクト (NativeActivity) とビ�
 
 * IPv6 は手動設定のユニキャストが対象です。SLAAC、DHCPv6、IPv6 拡張ヘッダと送信元フラグメント、IPv6 の動的ルーティングは対象外です。NAT・ACL・ステートフルファイアウォールの設定は IPv4 用です。
 * DNSSEC 検証の対象は、信頼アンカーを登録した権威ゾーンへの直接問い合わせです。親ゾーンから DS をたどる委任チェーンの検証、IXFR、セカンダリの自動同期は対象外です。
+* iptables は IPv4 のみで、`ip6tables` には対応していません。ipset (`-m set`)、u32、bpf、cgroup、policy、socket、physdev、helper の各マッチ、TEE / TPROXY / CLASSIFY、conntrack ヘルパー (FTP など)、TCP ウィンドウの検査も対象外で、未対応のものを指定するとエラーになります。NFQUEUE には受信プログラムがないため、`--queue-bypass` がなければ破棄します。`127.0.0.1` 宛ては実 PC への接続に使うので、`lo` を通るのは機器自身のアドレス宛ての通信です。
+* iptables のシミュレーションは、その機器 1 台での判定です。同じ機器の ACL / NAPT 設定と、経路の途中にあるほかの機器は評価しません。
 * 外部接続は IPv4 の TCP / UDP に対応しています。ICMP の ping や traceroute は仮想ネットワーク内の観察に使います。
 
 ## ライセンス
