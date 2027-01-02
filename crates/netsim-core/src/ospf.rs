@@ -1194,6 +1194,7 @@ impl IpNode {
         p.ttl = 1;
         p.dscp = 48; // CS6, network control
         p.id = self.next_ip_id();
+        let Some(p) = self.nf_originate(ctx, i, p) else { return };
         if dst == ALL_SPF_ROUTERS {
             self.emit(ctx, i, ALL_SPF_MAC, EtherPayload::Ipv4(p));
         } else if dst == ALL_D_ROUTERS {

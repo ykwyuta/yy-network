@@ -34,6 +34,7 @@ pub mod frag;
 mod internet;
 pub mod ipnode;
 pub mod nat;
+pub mod netfilter;
 pub mod network;
 pub mod observability;
 pub mod exercises;

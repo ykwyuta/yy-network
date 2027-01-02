@@ -35,6 +35,7 @@ impl IpNode {
             && (self.ifaces.iter().any(|i| i.addr.map(|a| a.addr) == Some(p.dst))
                 || self.ifaces[ifx].addr.map(|a| a.broadcast()) == Some(p.dst)
                 || self.ifaces.iter().any(|i| i.nat != NatSide::None)
+                || self.nf_defrag()
                 || self.stateful_firewall)
     }
 

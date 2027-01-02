@@ -114,7 +114,8 @@ pub(crate) const HELP: &str = "Linux ネットワークコマンド\n\
   ping [-4|-6] [-c 回数] [-s サイズ] <IP|名前> | traceroute [-n] <IP|名前> | tracepath <IP|名前>\n\
   dig [@IPv4] <名前> [種別] | dig -x <IP> | nslookup <名前|IP> | host <名前|IP>\n\
   curl [-I|-i] <http(s)://URL> | wget -O - <http(s)://URL>\n\
-  nc -zv <IP|名前> <ポート> | udp <IPv4> <ポート> <文字列> | tcpdump [-n] [-i IF] [-c 件数] | clear\n";
+  nc -zv <IP|名前> <ポート> | udp <IPv4> <ポート> <文字列> | tcpdump [-n] [-i IF] [-c 件数] | clear\n\
+  iptables (-h で使い方) | iptables-save [-c] [-t テーブル] | conntrack -L | dmesg | sysctl [-w] net.ipv4.ip_forward[=1]\n";
 
 impl IpNode {
     pub fn terminal_command(&mut self, ctx: &mut Ctx, command: &str) {

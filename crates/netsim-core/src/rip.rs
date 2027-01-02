@@ -358,6 +358,7 @@ impl IpNode {
             p.ttl = if dst == RIP_GROUP { 1 } else { 64 };
             p.dscp = 48;
             p.id = self.next_ip_id();
+            let Some(p) = self.nf_originate(ctx, i, p) else { continue };
             if dst == RIP_GROUP {
                 self.emit(ctx, i, RIP_MAC, EtherPayload::Ipv4(p));
             } else {

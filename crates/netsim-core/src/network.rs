@@ -328,6 +328,7 @@ impl Network {
             }
             if let Some(ip) = &mut d.ip {
                 ip.rt = Default::default();
+                ip.netfilter.reset_runtime();
                 for i in &mut ip.ifaces {
                     if i.dhcp_client {
                         i.addr = None;
