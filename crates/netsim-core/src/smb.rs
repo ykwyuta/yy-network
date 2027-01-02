@@ -6,11 +6,13 @@ use crate::desk::{Answer, Desk, Identity, Role};
 use crate::device::Ctx;
 use crate::ipnode::IpNode;
 use crate::network::Layer;
+use crate::rpc::{self, Rpc};
 use crate::smb3::{self, Crypto, ShareInfo};
 use crate::tcp::ConnKey;
 use crate::terminal::CommandSink;
+use crate::SimTime;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::net::IpAddr;
 
@@ -28,6 +30,9 @@ const EXISTS: u32 = 0xc000_0035;
 const LOGON_FAILURE: u32 = 0xc000_006d;
 const NOT_SUPPORTED: u32 = 0xc000_00bb;
 const BAD_SHARE: u32 = 0xc000_00cc;
+const MORE_DATA: u32 = 0x8000_0005;
+const PIPE_EMPTY: u32 = 0xc000_00d9;
+const PIPE_BROKEN: u32 = 0xc000_014b;
 const IS_DIRECTORY: u32 = 0xc000_00ba;
 const SESSION_GONE: u32 = 0xc000_0203;
 
@@ -98,9 +103,13 @@ pub(crate) mod ntlm {
     pub fn narrow(b: &[u8]) -> String {
         String::from_utf16_lossy(&b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
     }
+    /// Of a password in UTF-16.
+    pub fn nt_hash(password: &[u8]) -> [u8; 16] {
+        Md4::digest(password).into()
+    }
     /// The hash everything else is made of.
-    fn owf(user: &str, domain: &str, password: &str) -> [u8; 16] {
-        hmac(&Md4::digest(wide(password)), &[&wide(&user.to_uppercase()), &wide(domain)])
+    fn owf(user: &str, domain: &str, nt: &[u8; 16]) -> [u8; 16] {
+        hmac(nt, &[&wide(&user.to_uppercase()), &wide(domain)])
     }
 
     /// The NTLM message in a security token, with its type.
@@ -163,7 +172,7 @@ pub(crate) mod ntlm {
     pub fn authenticate(challenge: &[u8], user: &str, domain: &str, password: &str, random: [u8; 8]) -> Option<(Vec<u8>, [u8; 16])> {
         let (2, m) = find(challenge)? else { return None };
         let (c, info) = (m.get(24..32)?, field(m, 40)?);
-        let hash = owf(user, domain, password);
+        let hash = owf(user, domain, &nt_hash(&wide(password)));
         // (no clock here that the other side would trust)
         let blob = [&[1, 1, 0, 0, 0, 0, 0, 0][..], &[0; 8], &random, &[0; 4], info, &[0; 4]].concat();
         let proof = hmac(&hash, &[c, &blob]);
@@ -177,8 +186,8 @@ pub(crate) mod ntlm {
 
     pub struct Login {
         pub user: String,
-        domain: String,
-        response: Vec<u8>,
+        pub domain: String,
+        pub response: Vec<u8>,
     }
 
     impl Login {
@@ -187,9 +196,9 @@ pub(crate) mod ntlm {
             Some(Login { user: narrow(field(m, 36)?), domain: narrow(field(m, 28)?), response: field(m, 20)?.to_vec() })
         }
         /// The key of the session if the password is right.
-        pub fn check(&self, challenge: &[u8; 8], password: &str) -> Option<[u8; 16]> {
+        pub fn check(&self, challenge: &[u8; 8], nt: &[u8; 16]) -> Option<[u8; 16]> {
             let (proof, blob) = self.response.split_at_checked(16).filter(|x| !x.1.is_empty())?;
-            let hash = owf(&self.user, &self.domain, password);
+            let hash = owf(&self.user, &self.domain, nt);
             (hmac(&hash, &[challenge, blob]) == proof).then(|| hmac(&hash, &[proof]))
         }
     }
@@ -349,6 +358,8 @@ pub(crate) struct Server {
     /// tree number → share; None: IPC$
     trees: BTreeMap<u32, Option<Share>>,
     files: BTreeMap<u64, Open>,
+    /// Remote procedure calls over pipes, with the answers not fetched yet.
+    pipes: BTreeMap<u64, (Rpc, VecDeque<Vec<u8>>)>,
     next: u32,
     /// The directory is checking this login.
     waiting: Option<(Header, bool)>,
@@ -362,11 +373,21 @@ struct Open {
     write: bool,
     delete: bool,
     listed: bool,
-    /// Answers of a pipe.
-    pipe: Option<Vec<u8>>,
+    pipe: bool,
 }
 
 type Reply = (u32, Vec<u8>);
+
+/// What there is to read from a pipe: a message, or the part that fits.
+fn fetch(queue: &mut VecDeque<Vec<u8>>, room: usize) -> Option<(u32, Vec<u8>)> {
+    let mut m = queue.pop_front()?;
+    let rest = m.split_off(m.len().min(room));
+    if rest.is_empty() {
+        return Some((OK, m));
+    }
+    queue.push_front(rest);
+    Some((MORE_DATA, m))
+}
 
 impl Server {
     fn respond(&mut self, h: &Header, (status, body): Reply, last: bool) -> Vec<u8> {
@@ -400,9 +421,10 @@ impl Server {
         if strict && self.crypto.cipher == 0 {
             return (DENIED, vec![]);
         }
+        let nobody = who.name.is_empty();
         self.who = Some(who);
         let mut b = setup_body(blob);
-        b[2] = if strict { 4 } else { 0 };
+        b[2] = if nobody { 2 } else if strict { 4 } else { 0 };
         (OK, b)
     }
 }
@@ -443,7 +465,7 @@ impl IpNode {
             if b.starts_with(b"\xffSMB") {
                 // an old hello that offers SMB 2 as well
                 let h = Header { command: NEGOTIATE, status: 0, flags: 0, message: 0, tree: 0, session: 0, credits: 1 };
-                let r = self.smb_hello(0x2ff, &[], 0);
+                let r = self.smb_hello(ctx.now, 0x2ff, &[], 0);
                 out.push(AppAction::Write(framed(s.respond(&h, r, true))));
                 continue;
             }
@@ -498,13 +520,14 @@ impl IpNode {
         out
     }
 
-    fn smb_hello(&self, dialect: u16, contexts: &[u8], caps: u32) -> Reply {
+    fn smb_hello(&self, now: SimTime, dialect: u16, contexts: &[u8], caps: u32) -> Reply {
+        let time = crate::ad::nt_time(self.clock(now).div_euclid(1000));
         let blob = spnego::init(None, self.has_service_key());
         let mut b = vec![];
         le![b; 2 => 65, 2 => 1, 2 => dialect, 2 => smb3::contexts(contexts).len()];
         b.extend([&self.ifaces.first().map_or([0; 6], |i| i.mac.0)[..], &[0; 10]].concat());
         let at = if contexts.is_empty() { 0 } else { (128 + blob.len()).next_multiple_of(8) };
-        le![b; 4 => caps, 4 => 65536, 4 => 65536, 4 => 65536, 8 => TIME, 8 => TIME, 2 => 128, 2 => blob.len(), 4 => at];
+        le![b; 4 => caps, 4 => 65536, 4 => 65536, 4 => 65536, 8 => time, 8 => TIME, 2 => 128, 2 => blob.len(), 4 => at];
         b.extend(blob);
         if at > 0 {
             b.resize(at - 64, 0);
@@ -528,7 +551,7 @@ impl IpNode {
                 let c = s.crypto.choose(best, u32at(p, 8), b.get(u32at(p, 28) as usize..).unwrap_or(&[]), &salt);
                 s.caps = if best < 0x311 && s.crypto.cipher != 0 { 0x40 } else { 0 };
                 let caps = s.caps;
-                return Some(self.smb_hello(best, &c, caps));
+                return Some(self.smb_hello(ctx.now, best, &c, caps));
             }
             SETUP => {
                 let token = bytes(u16at(p, 12).into(), u16at(p, 14).into()).unwrap_or(&[]);
@@ -605,6 +628,9 @@ impl IpNode {
                 let path = narrow(bytes(u16at(p, 4).into(), u16at(p, 6).into()).unwrap_or(&[]));
                 let name = path.rsplit('\\').next().unwrap_or("").to_string();
                 let share = self.all_shares().into_iter().find(|x| x.name.eq_ignore_ascii_case(&name));
+                if share.is_some() && who.name.is_empty() {
+                    return Some((DENIED, vec![]));
+                }
                 if share.is_none() && !name.eq_ignore_ascii_case("IPC$") {
                     return Some((BAD_SHARE, vec![]));
                 }
@@ -631,10 +657,12 @@ impl IpNode {
             }
             CREATE => {
                 let rel = narrow(bytes(u16at(p, 44).into(), u16at(p, 46).into()).unwrap_or(&[])).replace('\\', "/");
-                if matches!(s.trees.get(&h.tree), Some(None)) && rel.trim_matches('/').eq_ignore_ascii_case("srvsvc") {
+                if matches!(s.trees.get(&h.tree), Some(None)) && rpc::pipe(&rel, self.is_dc()).is_some() {
+                    let pipe = rpc::pipe(&rel, self.is_dc())?;
                     s.next += 1;
                     let id = u64::from(s.next);
-                    s.files.insert(id, Open { name: "\0srvsvc".into(), folder: false, write: false, delete: false, listed: false, pipe: Some(vec![]) });
+                    s.files.insert(id, Open { name: format!("\0{pipe}"), folder: false, write: false, delete: false, listed: false, pipe: true });
+                    s.pipes.insert(id, (Rpc::on_pipe(pipe, who, s.crypto.app), VecDeque::new()));
                     *last = id;
                     let mut b = vec![];
                     le![b; 2 => 89, 2 => 0, 4 => 1];
@@ -643,7 +671,7 @@ impl IpNode {
                     return Some((OK, b));
                 }
                 let Some(Some(share)) = s.trees.get(&h.tree) else { return Some((NOT_FOUND, vec![])) };
-                let full = format!("{}{}", share.prefix(), rel.trim_matches('/'));
+                let full = self.any_case(format!("{}{}", share.prefix(), rel.trim_matches('/')));
                 let (access, how, options) = (u32at(p, 24), u32at(p, 36), u32at(p, 40));
                 let is_folder = rel.is_empty() || self.linux.files.keys().any(|f| f.starts_with(&format!("{full}/")));
                 let exists = self.linux.files.contains_key(&full);
@@ -673,7 +701,7 @@ impl IpNode {
                 s.next += 1;
                 let id = u64::from(s.next);
                 let size = self.linux.files.get(&full).map_or(0, |f| crate::blob::size(f) as u64);
-                s.files.insert(id, Open { name: full, folder, write: wants && may, delete: options & 0x1000 != 0, listed: false, pipe: None });
+                s.files.insert(id, Open { name: full, folder, write: wants && may, delete: options & 0x1000 != 0, listed: false, pipe: false });
                 *last = id;
                 let mut b = vec![];
                 le![b; 2 => 89, 2 => 0, 4 => if exists || is_folder { 1 } else { 2 }];
@@ -682,6 +710,7 @@ impl IpNode {
                 (OK, b)
             }
             CLOSE => {
+                s.pipes.remove(&fid);
                 let Some(f) = s.files.remove(&fid) else { return Some((INVALID, vec![])) };
                 if f.delete {
                     self.linux.files.remove(&f.name);
@@ -698,12 +727,12 @@ impl IpNode {
             FLUSH | LOCK => simple,
             READ => {
                 let (n, from) = (u32at(p, 4) as usize, u64at(p, 8) as usize);
-                if let Some(answer) = s.files.get_mut(&fid).and_then(|o| o.pipe.as_mut()) {
-                    let part: Vec<u8> = answer.drain(..n.min(answer.len())).collect();
+                if let Some((_, queue)) = s.pipes.get_mut(&fid) {
+                    let Some((code, part)) = fetch(queue, n) else { return Some((PIPE_EMPTY, vec![])) };
                     let mut b = vec![];
                     le![b; 2 => 17, 2 => 80, 4 => part.len(), 4 => 0, 4 => 0];
                     b.extend(part);
-                    return Some((OK, b));
+                    return Some((code, b));
                 }
                 let Some(f) = open.filter(|o| !o.folder).and_then(|o| self.linux.files.get(&o.name)) else { return Some((INVALID, vec![])) };
                 let f = crate::blob::unpack(f);
@@ -717,10 +746,11 @@ impl IpNode {
             WRITE => {
                 let (n, from) = (u32at(p, 4) as usize, u64at(p, 8) as usize);
                 let Some(o) = open.filter(|o| !o.folder) else { return Some((INVALID, vec![])) };
-                if o.pipe.is_some() {
+                if let Some((rpc, queue)) = s.pipes.get_mut(&fid) {
                     let data = bytes(u16at(p, 2).into(), n).unwrap_or(&[]);
-                    if let Some(f) = s.files.get_mut(&fid) {
-                        f.pipe = Some(smb3::srvsvc(data, &self.share_list()));
+                    match self.rpc_input(ctx, rpc, key.0, key.2, data) {
+                        Ok(v) => queue.extend(v),
+                        Err(()) => return Some((PIPE_BROKEN, vec![])),
                     }
                     let mut b = vec![];
                     le![b; 2 => 17, 2 => 0, 4 => n, 4 => 0, 4 => 0];
@@ -828,6 +858,22 @@ impl IpNode {
                         le![v; 4 => 0, 4 => n.len(), 8 => size, 8 => size.next_multiple_of(4096)];
                         v.extend(n);
                     }
+                    (1, 8) => le![v; 4 => 0x1f01ff],
+                    (1, 14) => le![v; 8 => 0],
+                    (1, 16 | 17) => le![v; 4 => 0],
+                    (1, 21) => {
+                        let n = wide(o.name.rsplit('/').next().unwrap_or(""));
+                        le![v; 4 => n.len()];
+                        v.extend(n);
+                    }
+                    (1, 28) => le![v; 8 => size, 8 => 0],
+                    (1, 35) => le![v; 4 => if o.folder { 0x10 } else { 0x80 }, 4 => 0],
+                    (1, 48) => {
+                        let prefix = s.trees.get(&h.tree).and_then(|t| t.as_ref()).map_or(String::new(), Share::prefix);
+                        let n = wide(&o.name.strip_prefix(&prefix).unwrap_or("").replace('/', "\\"));
+                        le![v; 4 => n.len()];
+                        v.extend(n);
+                    }
                     (1, 34) => v = [&t[..], &[0; 4]].concat(),
                     (2, 1) => {
                         let n = wide("yy-network");
@@ -840,6 +886,21 @@ impl IpNode {
                         le![v; 4 => 3, 4 => 255, 4 => n.len()];
                         v.extend(n);
                     }
+                    (2, 4) => le![v; 4 => 7, 4 => 0x20],
+                    (2, 8) => v = [&self.guid("volume")[..], &[0; 48]].concat(),
+                    (2, 11) => le![v; 4 => 512, 4 => 4096, 4 => 4096, 4 => 512, 4 => 3, 4 => 0, 4 => 0],
+                    // administrators everything, everybody who logged in may read
+                    (3, _) => {
+                        use crate::ad::{security, sid};
+                        let admins = sid(5, &[32, 544]);
+                        v = security(&admins, &[(0x1f_01ff, admins.clone(), None), (0x1f_01ff, sid(5, &[18]), None), (if o.write { 0x13_01bf } else { 0x12_00a9 }, sid(5, &[11]), None)]);
+                        let room = u32at(p, 4) as usize;
+                        if v.len() > room {
+                            let mut b = vec![];
+                            le![b; 2 => 9, 2 => 0, 4 => 4, 4 => v.len()];
+                            return Some((0xc000_0023, b));
+                        }
+                    }
                     (2, 7) => le![v; 8 => 262144, 8 => 200000, 8 => 200000, 4 => 8, 4 => 512],
                     _ => return Some((NOT_SUPPORTED, vec![])),
                 }
@@ -850,8 +911,27 @@ impl IpNode {
             }
             IOCTL => {
                 let (code, input) = (u32at(p, 4), bytes(u32at(p, 24) as usize, u32at(p, 28) as usize).unwrap_or(&[]));
+                let mut state = OK;
                 let answer = match code {
-                    smb3::PIPE if open.is_some_and(|o| o.pipe.is_some()) => smb3::srvsvc(input, &self.share_list()),
+                    smb3::PIPE if open.is_some_and(|o| o.pipe) => {
+                        let (rpc, queue) = s.pipes.get_mut(&fid)?;
+                        match self.rpc_input(ctx, rpc, key.0, key.2, input) {
+                            Ok(v) => queue.extend(v),
+                            Err(()) => return Some((PIPE_BROKEN, vec![])),
+                        }
+                        let (code, part) = fetch(queue, u32at(p, 44) as usize).unwrap_or((PIPE_EMPTY, vec![]));
+                        state = code;
+                        part
+                    }
+                    // where are the shares of the whole domain?
+                    0x0006_0194 | 0x0006_01b0 if self.is_dc() && !who.name.is_empty() => {
+                        let name = if code == 0x0006_0194 { input.get(2..) } else { input.get(10..10 + usize::from(u16at(input, 8))) };
+                        let name = narrow(name.unwrap_or(&[])).split('\0').next().unwrap_or("").to_string();
+                        match self.dfs(ctx, &name) {
+                            Some(b) => b,
+                            None => return Some((0xc000_0225, vec![])),
+                        }
+                    }
                     // (nobody made us choose an old version)
                     smb3::VALIDATE => {
                         let mut b = vec![];
@@ -868,7 +948,7 @@ impl IpNode {
                 b.extend(p.get(8..24).unwrap_or(&[0; 16]));
                 le![b; 4 => 112, 4 => 0, 4 => 112, 4 => answer.len(), 4 => 0, 4 => 0];
                 b.extend(answer);
-                (OK, b)
+                (state, b)
             }
             SET => {
                 let (class, n, off) = (p.get(3).copied().unwrap_or(0), u32at(p, 4) as usize, usize::from(u16at(p, 8)));
@@ -1410,13 +1490,64 @@ impl IpNode {
 
     fn all_shares(&self) -> Vec<Share> {
         let mut v = self.office.shares.clone();
-        if self.office.directory && !self.office.policies.is_empty() {
+        if self.is_dc() {
             v.push(Share { name: "SYSVOL".into(), path: "sysvol".into(), read_only: true, ..Default::default() });
+            v.push(Share { name: "NETLOGON".into(), path: format!("sysvol/{}/scripts", self.office.domain), read_only: true, ..Default::default() });
         }
         v
     }
 
-    fn share_list(&self) -> Vec<ShareInfo> {
+    /// Windows does not care about upper and lower case in names.
+    fn any_case(&self, name: String) -> String {
+        if name.is_empty() || self.linux.files.contains_key(&name) {
+            return name;
+        }
+        let low = name.to_lowercase();
+        let found = self.linux.files.keys().filter_map(|k| {
+            let l = k.to_lowercase();
+            (l == low || l.starts_with(&format!("{low}/"))).then(|| k.get(..name.len()).map(str::to_string))?
+        }).next();
+        found.unwrap_or(name)
+    }
+
+    /// Who keeps the shares of the domain (MS-DFSC).
+    fn dfs(&self, ctx: &Ctx, name: &str) -> Option<Vec<u8>> {
+        let (dns, net, host) = (self.office.domain.to_lowercase(), self.netbios(), self.dc_name(ctx));
+        let parts: Vec<&str> = name.split('\\').filter(|p| !p.is_empty()).collect();
+        let mine = |d: &str| d.eq_ignore_ascii_case(&dns) || d.eq_ignore_ascii_case(&net);
+        // (texts of every entry, whether it is a list of names)
+        let (entries, names, consumed) = match parts[..] {
+            [] => (vec![vec![format!("\\{net}")], vec![format!("\\{dns}")]], true, 0),
+            [d] if mine(d) => (vec![vec![format!("\\{d}"), format!("\\{host}")]], true, 0),
+            [d, s, ..] if mine(d) && ["sysvol", "netlogon"].contains(&s.to_lowercase().as_str()) => {
+                let p = format!("\\{d}\\{s}");
+                let n = 2 * p.encode_utf16().count();
+                (vec![vec![p.clone(), p, format!("\\{host}\\{s}")]], false, n)
+            }
+            _ => return None,
+        };
+        let mut b = vec![];
+        le![b; 2 => consumed, 2 => entries.len(), 4 => if names { 0 } else { 2 }];
+        let (size, mut texts, start) = (34, vec![], b.len());
+        for (i, e) in entries.iter().enumerate() {
+            let places: Vec<usize> = e.iter().map(|t| {
+                let at = (entries.len() - i) * size + texts.len();
+                texts.extend(wide(&format!("{t}\0")));
+                at
+            }).collect();
+            le![b; 2 => 3, 2 => size, 2 => 0, 2 => if names { 2 } else { 0 }, 4 => 600, 2 => places[0]];
+            if names {
+                le![b; 2 => e.len() - 1, 2 => places.get(1).copied().unwrap_or(0)];
+            } else {
+                le![b; 2 => places[1], 2 => places[2]];
+            }
+            b.resize(start + (i + 1) * size, 0);
+        }
+        b.extend(texts);
+        Some(b)
+    }
+
+    pub(crate) fn share_list(&self) -> Vec<ShareInfo> {
         let shares = self.all_shares().into_iter().map(|x| ShareInfo { name: x.name.clone(), comment: if x.read_only { "読み取り専用".into() } else { String::new() }, kind: 0 });
         shares.chain([ShareInfo { name: "IPC$".into(), comment: "IPC Service".into(), kind: 0x8000_0003 }]).collect()
     }
@@ -1446,8 +1577,8 @@ mod tests {
         let (m, k) = ntlm::authenticate(&c, "User", "Domain", "Password", [0xaa; 8]).unwrap();
         let l = ntlm::Login::decode(&spnego::response(1, Some(&m))).unwrap();
         assert_eq!(l.user, "User");
-        assert_eq!(l.check(&[1, 2, 3, 4, 5, 6, 7, 8], "Password"), Some(k));
-        assert_eq!(l.check(&[1, 2, 3, 4, 5, 6, 7, 8], "password"), None);
+        assert_eq!(l.check(&[1, 2, 3, 4, 5, 6, 7, 8], &ntlm::nt_hash(&ntlm::wide("Password"))), Some(k));
+        assert_eq!(l.check(&[1, 2, 3, 4, 5, 6, 7, 8], &ntlm::nt_hash(&ntlm::wide("password"))), None);
         assert!(fits("*.txt", "A.TXT") && fits("a?c*", "abcd") && !fits("*.txt", "a.doc"));
     }
 }

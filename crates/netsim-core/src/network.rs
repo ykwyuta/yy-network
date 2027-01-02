@@ -947,6 +947,16 @@ impl Network {
         }
     }
 
+    /// Tell the devices whose clock shows the real time what it is.
+    pub fn set_real_time(&mut self, unix_ms: i64) {
+        let ours = (crate::manage::EPOCH * 1000) as i64 + (self.rt.now / crate::MS) as i64;
+        for d in self.devices.values_mut() {
+            if let Some(ip) = d.ip.as_mut().filter(|i| i.manage.real_time) {
+                ip.rt.manage.real = Some(unix_ms - ours);
+            }
+        }
+    }
+
     /// Advance simulation time to `t`, processing every event on the way.
     pub fn advance_to(&mut self, t: SimTime) {
         self.advance(t, None);

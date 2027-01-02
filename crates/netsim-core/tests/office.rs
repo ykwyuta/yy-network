@@ -827,3 +827,27 @@ fn what_devices_keep_is_saved() {
     let now = n.rt.now;
     assert!(n.ip_mut(pc).unwrap().show_dhcp(now).contains("BOUND"));
 }
+
+/// The sample a real PC can join, used here by the PC inside.
+#[test]
+fn the_sample_domain_is_ready_for_a_real_computer() {
+    let mut n = netsim_core::presets::build("domain");
+    n.set_real_time(1_798_900_000_000);
+    run(&mut n, 3000);
+    let pc = n.device_by_name("PC-suzuki").unwrap();
+    for (name, want) in [("_ldap._tcp.dc._msdcs.corp.example", "389 dc1.corp.example"), ("_kerberos._udp.corp.example", "88 dc1.corp.example")] {
+        let s = sh(&mut n, pc, &format!("nslookup -type=srv {name}"));
+        assert!(s.contains(want), "{s}");
+    }
+    let s = sh(&mut n, pc, "logon");
+    assert!(s.contains("dev"), "{s}\n{}", dump(&n));
+    run(&mut n, 2000);
+    assert!(sh(&mut n, pc, "smbclient //fs1.corp.example/public -c ls").contains("welcome.txt"), "{}", dump(&n));
+    assert!(sh(&mut n, pc, "smbclient //dc1.corp.example/sysvol -c ls").contains("corp.example"), "{}", dump(&n));
+    assert!(sh(&mut n, pc, "nsupdate winpc.corp.example 10.9.0.2").contains("10.9.0.2"), "{}", dump(&n));
+    // the settings for the PC outside
+    let gw = n.device_by_name("VPN-GW").unwrap();
+    let netsim_core::tunnel::TunnelKind::WireGuard(w) = &mut n.ip_mut(gw).unwrap().tunnels[0].kind else { panic!() };
+    let c = w.invite(0, "192.0.2.5:51820", &["192.168.10.0/24".parse().unwrap()], Some(("192.168.10.10".parse().unwrap(), "corp.example"))).unwrap();
+    assert!(c.contains("Address = 10.9.0.2/32") && c.contains("DNS = 192.168.10.10, corp.example") && c.contains(&w.public_key()) && !w.peers[0].public_key.is_empty());
+}

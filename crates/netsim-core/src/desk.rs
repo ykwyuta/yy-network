@@ -12,7 +12,7 @@ use crate::resolver::AfterResolve;
 use crate::smb::ntlm;
 use crate::tcp::ConnKey;
 use crate::terminal::CommandSink;
-use crate::{krb5, mail, policy, printing, smb, ssh, SimTime, SEC};
+use crate::{krb5, mail, policy, printing, rpc, smb, ssh, SimTime, SEC};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -21,6 +21,9 @@ use std::net::{IpAddr, Ipv4Addr};
 
 pub const LDAP_PORT: u16 = 389;
 pub const LDAPS_PORT: u16 = 636;
+/// The global catalogue.
+const GC_PORT: u16 = 3268;
+const GCS_PORT: u16 = 3269;
 const WAIT: SimTime = 10 * SEC;
 /// How long an account stays locked.
 const LOCKED: SimTime = 300 * SEC;
@@ -38,9 +41,19 @@ pub struct Account {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Computer {
     pub name: String,
     pub password: String,
+    /// The hash of the password if it is no text (hexadecimal).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub nt: String,
+    /// Who brought it into the domain.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub by: String,
+    /// What it says about itself in the directory.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -81,6 +94,8 @@ pub struct Office {
     pub machine_password: String,
     /// What the domain decides for the people in it.
     pub policies: Vec<policy::Policy>,
+    /// The numbers of accounts in the domain; they never change.
+    pub rids: BTreeMap<String, u32>,
 }
 
 impl Default for Office {
@@ -88,7 +103,7 @@ impl Default for Office {
         Office {
             accounts: vec![], directory: false, domain: String::new(), directory_server: None, lockout: 5, user: String::new(), password: String::new(), smb: false, shares: vec![],
             printer: None, mail: false, mail_domain: String::new(), mail_server: String::new(), ssh: false, secure: false, require_tls: false, imap: false,
-            computers: vec![], machine_password: String::new(), policies: vec![],
+            computers: vec![], machine_password: String::new(), policies: vec![], rids: BTreeMap::new(),
         }
     }
 }
@@ -99,9 +114,10 @@ impl Office {
     }
     pub(crate) fn ports(&self) -> Vec<(u16, &'static str)> {
         let p = self.printer.is_some();
+        let dc = self.directory && !self.domain.is_empty();
         [(self.ssh, ssh::SSH_PORT, "ssh"), (self.mail, mail::SMTP_PORT, "smtp"), (self.mail, mail::SUBMISSION_PORT, "smtp"), (self.mail, mail::POP_PORT, "pop3"),
             (self.mail, mail::IMAP_PORT, "imap"), (self.mail, mail::SMTPS_PORT, "smtps"), (self.mail, mail::POPS_PORT, "pop3s"), (self.mail, mail::IMAPS_PORT, "imaps"),
-            (self.directory, LDAP_PORT, "ldap"), (self.directory, LDAPS_PORT, "ldaps"), (self.directory, krb5::KRB_PORT, "krb5"), (self.smb || (self.directory && !self.policies.is_empty()), smb::SMB_PORT, "smb"), (p, printing::IPP_PORT, "ipp"), (p, printing::RAW_PORT, "jetdirect")]
+            (self.directory, LDAP_PORT, "ldap"), (self.directory, LDAPS_PORT, "ldaps"), (self.directory, krb5::KRB_PORT, "krb5"), (dc, krb5::KPASSWD_PORT, "kpasswd"), (dc, GC_PORT, "ldap"), (dc, GCS_PORT, "ldaps"), (dc, rpc::EPM_PORT, "rpc"), (dc, rpc::RPC_PORT, "rpc"), (self.smb || dc, smb::SMB_PORT, "smb"), (p, printing::IPP_PORT, "ipp"), (p, printing::RAW_PORT, "jetdirect")]
             .into_iter().filter(|x| x.0).map(|x| (x.1, x.2)).collect()
     }
     /// The names our certificate is good for, besides the addresses.
@@ -166,7 +182,10 @@ pub struct DeskRuntime {
     pub applied: Vec<String>,
     /// "S:" → "//fs/sales"
     pub drives: BTreeMap<String, String>,
-    pub(crate) published: Vec<policy::Policy>,
+    pub(crate) published: Option<(String, Vec<policy::Policy>)>,
+    /// Computers that proved their password, and those about to.
+    pub(crate) channels: BTreeMap<String, crate::adrpc::Channel>,
+    pub(crate) challenges: BTreeMap<String, ([u8; 8], [u8; 8])>,
 }
 
 /// One connection of an office service, or the plan to make it.
@@ -192,7 +211,9 @@ pub(crate) enum Secure {
 
 #[derive(Debug)]
 pub(crate) enum Role {
-    LdapServer { user: Option<String>, challenge: Option<[u8; 8]> },
+    LdapServer(Box<crate::ldap::Server>),
+    Rpc(Box<rpc::Rpc>),
+    Kpasswd,
     Ldap(Box<LdapClient>),
     Smtp(Box<mail::SmtpServer>),
     Send(Box<mail::Sending>),
@@ -254,7 +275,9 @@ impl Desk {
     }
     pub(crate) fn label(&self) -> &'static str {
         match self.role {
-            Role::LdapServer { .. } => "ldap",
+            Role::LdapServer(_) => "ldap",
+            Role::Rpc(_) => "rpc",
+            Role::Kpasswd => "kpasswd",
             Role::Ldap(_) => "ldap-client",
             Role::Smtp(_) => "smtp",
             Role::Send(_) => "smtp-client",
@@ -295,7 +318,7 @@ pub(crate) fn dc(domain: &str) -> String {
 
 // --- filters ------------------------------------------------------------------------
 
-fn filter(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn filter(s: &str) -> Option<Vec<u8>> {
     fn one<'a>(s: &'a str) -> Option<(Vec<u8>, &'a str)> {
         let s = s.trim_start().strip_prefix('(')?;
         let many = |mut s: &'a str| {
@@ -331,52 +354,20 @@ fn filter(s: &str) -> Option<Vec<u8>> {
     one(s).filter(|x| x.1.trim().is_empty()).map(|x| x.0)
 }
 
-fn matches(e: &Entry, tag: u8, body: &[u8]) -> bool {
-    let low = |b: &[u8]| String::from_utf8_lossy(b).to_lowercase();
-    let values = |name: &[u8]| -> Vec<String> {
-        e.1.iter().filter(|a| a.0.to_lowercase() == low(name)).flat_map(|a| a.1.iter().map(|v| v.to_lowercase())).collect()
-    };
-    let parts = || ber::all(body).unwrap_or_default();
-    match tag {
-        0xa0 => parts().iter().all(|(t, b)| matches(e, *t, b)),
-        0xa1 => parts().iter().any(|(t, b)| matches(e, *t, b)),
-        0xa2 => !parts().iter().any(|(t, b)| matches(e, *t, b)),
-        0xa3 | 0xa8 => matches!(parts()[..], [(_, a), (_, v)] if values(a).contains(&low(v))),
-        0xa4 => {
-            let p = parts();
-            let [(_, a), (_, list)] = p[..] else { return false };
-            let subs = ber::all(list).unwrap_or_default();
-            values(a).iter().any(|v| {
-                let mut rest = v.as_str();
-                subs.iter().all(|(t, s)| {
-                    let s = low(s);
-                    match t {
-                        0x80 => rest.strip_prefix(s.as_str()).map(|r| rest = r).is_some(),
-                        0x82 => rest.ends_with(&s),
-                        _ => rest.split_once(s.as_str()).map(|r| rest = r.1).is_some(),
-                    }
-                })
-            })
-        }
-        0x87 => !values(body).is_empty(),
-        _ => false,
-    }
-}
+pub(crate) const START_TLS: &[u8] = b"1.3.6.1.4.1.1466.20037";
 
-const START_TLS: &[u8] = b"1.3.6.1.4.1.1466.20037";
-
-fn message(id: i64, op: Vec<u8>) -> Vec<u8> {
+pub(crate) fn message(id: i64, op: Vec<u8>) -> Vec<u8> {
     ber::seq(0x30, &[ber::int(2, id), op])
 }
 
-fn result(tag: u8, code: i64, text: &str, creds: Option<&[u8]>) -> Vec<u8> {
+pub(crate) fn result(tag: u8, code: i64, text: &str, creds: Option<&[u8]>) -> Vec<u8> {
     let mut v = vec![ber::int(10, code), ber::text(""), ber::text(text)];
     v.extend(creds.map(|c| ber::tlv(0x87, c)));
     ber::seq(tag, &v)
 }
 
 /// One message from the front of `rx`.
-fn next_message(rx: &mut Vec<u8>) -> Option<(i64, u8, Vec<u8>)> {
+pub(crate) fn next_message(rx: &mut Vec<u8>) -> Option<(i64, u8, Vec<u8>)> {
     let mut r = Rd(rx);
     let (_, body) = ber::read(&mut r)?;
     let mut b = Rd(body);
@@ -388,11 +379,11 @@ fn next_message(rx: &mut Vec<u8>) -> Option<(i64, u8, Vec<u8>)> {
 }
 
 /// What the directory says about a failed login, the way AD does.
-fn failure(data: &str) -> String {
+pub(crate) fn failure(data: &str) -> String {
     format!("80090308: LdapErr: DSID-0C09044E, comment: AcceptSecurityContext error, data {data}, v4563")
 }
 
-fn explain(text: &str) -> &'static str {
+pub(crate) fn explain(text: &str) -> &'static str {
     if text.contains("SSL\\TLS") {
         return "サーバが暗号化していないログインを受け付けません";
     }
@@ -449,6 +440,15 @@ pub(crate) fn describe_tcp(t: &crate::packet::TcpSegment) -> Option<(String, Vec
         };
         return Some((format!("{name}: TLS {kind} {} bytes", t.payload.len()), vec!["中身は暗号化されています".into()]));
     }
+    if on(LDAP_PORT) && crate::ldap::is_wrapped(&t.payload) {
+        return Some((format!("LDAP 署名・暗号化されたメッセージ {} bytes", t.payload.len()), vec!["中身は Kerberos か NTLM の鍵で守られています".into()]));
+    }
+    if on(rpc::EPM_PORT) || on(rpc::RPC_PORT) {
+        return rpc::describe(&t.payload).map(|s| (s.clone(), vec![s]));
+    }
+    if on(krb5::KPASSWD_PORT) {
+        return Some(("Kerberos パスワードの変更".into(), vec![]));
+    }
     if on(LDAP_PORT) {
         let (_, op, body) = next_message(&mut t.payload.clone())?;
         return describe(op, &body).map(|s| (format!("LDAP {s}"), vec![s]));
@@ -479,7 +479,9 @@ impl IpNode {
             "smtp" | "smtps" => Role::Smtp(Default::default()),
             "pop3" | "pop3s" => Role::Pop(Default::default()),
             "imap" | "imaps" => Role::Imap(Default::default()),
-            "ldap" | "ldaps" => Role::LdapServer { user: None, challenge: None },
+            "ldap" | "ldaps" => Role::LdapServer(Default::default()),
+            "rpc" => Role::Rpc(Default::default()),
+            "kpasswd" => Role::Kpasswd,
             "smb" => Role::Smb(Default::default()),
             "ipp" => Role::Ipp,
             _ => Role::RawPrinter,
@@ -646,7 +648,9 @@ impl IpNode {
 
     fn desk_input(&mut self, ctx: &mut Ctx, key: ConnKey, d: &mut Desk) -> Vec<AppAction> {
         match &d.role {
-            Role::LdapServer { .. } => self.ldap_serve(ctx, key, d),
+            Role::LdapServer(_) => self.ldap_serve(ctx, key, d),
+            Role::Rpc(_) => self.rpc_serve(ctx, key, d),
+            Role::Kpasswd => self.kpasswd_serve(ctx, d),
             Role::Ldap(_) => self.ldap_client(ctx, key, d),
             Role::Smtp(_) => self.smtp_serve(ctx, key, d),
             Role::Send(_) => self.smtp_client(ctx, d),
@@ -742,6 +746,12 @@ impl IpNode {
             self.printer_tick(ctx);
         }
         self.policy_tick();
+        if self.is_dc() {
+            self.number_accounts();
+            self.rt.dns.domain = self.domain_records(ctx);
+        } else {
+            self.rt.dns.domain.clear();
+        }
         if self.office.mail {
             self.mail_tick(ctx);
         }
@@ -756,7 +766,10 @@ impl IpNode {
 
     pub(crate) fn check_account(&mut self, ctx: &mut Ctx, user: &str, good: impl Fn(&Account) -> bool) -> Result<Identity, &'static str> {
         let name = plain_name(user);
-        let Some(a) = self.office.accounts.iter().find(|a| a.name.eq_ignore_ascii_case(&name)).cloned() else { return Err("525") };
+        // (computers of the domain log in too)
+        let computer = || self.office.computers.iter().find(|c| name.strip_suffix('$').is_some_and(|n| n.eq_ignore_ascii_case(&c.name)))
+            .map(|c| Account { name: format!("{}$", c.name), password: c.password.clone(), ..Default::default() });
+        let Some(a) = self.office.accounts.iter().find(|a| a.name.eq_ignore_ascii_case(&name)).cloned().or_else(computer) else { return Err("525") };
         if a.disabled {
             return Err("533");
         }
@@ -798,9 +811,25 @@ impl IpNode {
         if self.office.accounts.is_empty() && !self.office.directory {
             return Ok(Identity { name: a.user.clone(), ..Default::default() });
         }
-        let found = std::cell::Cell::new([0; 16]);
-        let who = self.check_account(ctx, &a.user, |x| a.check(challenge, &x.password).map(|k| found.set(k)).is_some())?;
-        Ok(Identity { key: found.get(), ..who })
+        if a.user.is_empty() && self.is_dc() {
+            // nobody in particular: may only ask a few things
+            return Ok(Identity::default());
+        }
+        let mut found = [0; 16];
+        let who = if self.is_dc() {
+            self.number_accounts();
+            self.check_hash(ctx, &a.user, |nt| a.check(challenge, nt).map(|k| found = k).is_some()).map_err(|e| match e {
+                0xc000_0064 => "525",
+                0xc000_0072 => "533",
+                0xc000_0234 => "775",
+                _ => "52e",
+            })?
+        } else {
+            let right = self.office.accounts.iter().find(|x| x.name.eq_ignore_ascii_case(&plain_name(&a.user))).and_then(|x| a.check(challenge, &ntlm::nt_hash(&ntlm::wide(&x.password))));
+            found = right.unwrap_or_default();
+            self.check_account(ctx, &a.user, |_| right.is_some())?
+        };
+        Ok(Identity { key: found, ..who })
     }
 
     /// An NTLM login that the directory has to check: pass it on.
@@ -901,8 +930,9 @@ impl IpNode {
                     let attrs = all.get(1).and_then(|x| ber::all(x.1)).unwrap_or_default();
                     let attrs = attrs.iter().filter_map(|a| {
                         let p = ber::all(a.1)?;
-                        let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
-                        Some((s(p.first()?.1), ber::all(p.get(1)?.1)?.iter().map(|v| s(v.1)).collect()))
+                        let name = String::from_utf8_lossy(p.first()?.1).into_owned();
+                        let values = ber::all(p.get(1)?.1)?.iter().map(|v| crate::ldap::shown(&name, v.1)).collect();
+                        Some((name, values))
                     }).collect();
                     c.found.push((text(0), attrs));
                 }
@@ -944,161 +974,6 @@ impl IpNode {
                     }
                 }
                 _ => {}
-            }
-        }
-        out
-    }
-
-    // --- directory: server --------------------------------------------------------------
-
-    fn entries(&self) -> Vec<Entry> {
-        let (dom, base) = (&self.office.domain, dc(&self.office.domain));
-        let one = |s: &str| vec![s.to_string()];
-        let many = |s: &[&str]| s.iter().map(ToString::to_string).collect::<Vec<_>>();
-        let group_dn = |g: &str| format!("CN={g},CN=Users,{base}");
-        let mut v: Vec<Entry> = vec![(base.clone(), vec![("objectClass".into(), many(&["top", "domain", "domainDNS"])), ("dc".into(), one(dom.split('.').next().unwrap_or("")))])];
-        let mut groups: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-        for a in &self.office.accounts {
-            let dn = group_dn(&a.name);
-            let mut at = vec![
-                ("objectClass".to_string(), many(&["top", "person", "organizationalPerson", "user"])), ("cn".into(), one(&a.name)), ("uid".into(), one(&a.name)), ("sAMAccountName".into(), one(&a.name)),
-                ("userPrincipalName".into(), one(&format!("{}@{dom}", a.name))), ("displayName".into(), one(&a.full_name)), ("mail".into(), one(&format!("{}@{dom}", a.name))),
-                ("userAccountControl".into(), one(if a.disabled { "514" } else { "512" })), ("memberOf".into(), a.groups.iter().map(|g| group_dn(g)).collect()),
-            ];
-            at.retain(|x| x.1.iter().any(|v| !v.is_empty()));
-            a.groups.iter().for_each(|g| groups.entry(g).or_default().push(dn.clone()));
-            v.push((dn, at));
-        }
-        for c in &self.office.computers {
-            v.push((self.computer_dn(&c.name), vec![("objectClass".into(), many(&["top", "person", "organizationalPerson", "user", "computer"])), ("cn".into(), one(&c.name)), ("sAMAccountName".into(), one(&format!("{}$", c.name))),
-                ("dNSHostName".into(), one(&format!("{}.{dom}", c.name.to_lowercase()))), ("servicePrincipalName".into(), ["host", "cifs"].map(|s| format!("{s}/{}.{dom}", c.name.to_lowercase())).into())]));
-        }
-        for (g, members) in groups {
-            v.push((group_dn(g), vec![("objectClass".into(), many(&["top", "group"])), ("cn".into(), one(g)), ("sAMAccountName".into(), one(g)), ("member".into(), members)]));
-        }
-        v
-    }
-
-    fn ldap_serve(&mut self, ctx: &mut Ctx, key: ConnKey, d: &mut Desk) -> Vec<AppAction> {
-        let mut out = vec![];
-        while let Some((id, op, body)) = next_message(&mut d.rx) {
-            let encrypted = d.encrypted();
-            let Role::LdapServer { user, challenge } = &mut d.role else { break };
-            let all = ber::all(&body).unwrap_or_default();
-            let mut send = |op: Vec<u8>| out.push(AppAction::Write(message(id, op)));
-            match op {
-                0x60 => {
-                    let name = all.get(1).map_or(String::new(), |x| String::from_utf8_lossy(x.1).into_owned());
-                    let verdict = match all.get(2) {
-                        Some((0x80, [])) if name.is_empty() => {
-                            *user = None;
-                            send(result(0x61, 0, "", None));
-                            continue;
-                        }
-                        Some((0x80, _)) if self.office.require_tls && !encrypted => {
-                            ctx.log(Layer::App, format!("ディレクトリ: {name} ({}) のログインを拒否: 暗号化されていない", key.2));
-                            send(result(0x61, 8, "00002028: LdapErr: The server requires binds to turn on integrity checking if SSL\\TLS are not already active on the connection", None));
-                            continue;
-                        }
-                        Some((0x80, pw)) => {
-                            let pw = String::from_utf8_lossy(pw).into_owned();
-                            self.check_account(ctx, &name, |a| a.password == pw && !pw.is_empty())
-                        }
-                        Some((0xa3, sasl)) => {
-                            let token = ber::all(sasl).and_then(|p| p.get(1).map(|x| x.1.to_vec())).unwrap_or_default();
-                            match (ntlm::find(&token), challenge.take()) {
-                                (Some((1, _)), _) => {
-                                    let c: [u8; 8] = std::array::from_fn(|_| self.rand() as u8);
-                                    *challenge = Some(c);
-                                    send(result(0x61, 14, "", Some(&ntlm::challenge(&c, &ctx.dev_name, &self.office.domain))));
-                                    continue;
-                                }
-                                (Some((3, t)), Some(c)) => self.verify_ntlm(ctx, &c, t),
-                                _ => {
-                                    send(result(0x61, 7, "authMethodNotSupported", None));
-                                    continue;
-                                }
-                            }
-                        }
-                        _ => Err("52e"),
-                    };
-                    match verdict {
-                        Ok(who) => {
-                            ctx.log(Layer::App, format!("ディレクトリ: {} ({}) を確認: 正しい", who.name, key.2));
-                            *user = Some(who.name);
-                            // (a real member server gets the key through its Netlogon channel)
-                            send(result(0x61, 0, "", (who.key != [0; 16]).then_some(&who.key[..])));
-                        }
-                        Err(e) => {
-                            ctx.log(Layer::App, format!("ディレクトリ: {name} ({}) を拒否: {}", key.2, explain(&failure(e))));
-                            *user = None;
-                            send(result(0x61, 49, &failure(e), None));
-                        }
-                    }
-                }
-                0x63 => {
-                    let [(_, base), (_, scope), _, _, _, _, (ftag, f), attrs @ ..] = &all[..] else { continue };
-                    let base = String::from_utf8_lossy(base).to_lowercase();
-                    let scope = ber::number(scope);
-                    let root = base.is_empty() && scope == 0;
-                    if user.is_none() && !root {
-                        send(result(0x65, 1, "000004DC: LdapErr: In order to perform this operation a successful bind must be completed on the connection.", None));
-                        continue;
-                    }
-                    let want: Vec<String> = attrs.first().and_then(|a| ber::all(a.1)).unwrap_or_default().iter().map(|a| String::from_utf8_lossy(a.1).to_lowercase()).collect();
-                    let list = if root {
-                        let d = &self.office.domain;
-                        vec![(String::new(), vec![("defaultNamingContext".to_string(), vec![dc(d)]), ("namingContexts".into(), vec![dc(d)]), ("dnsHostName".into(), vec![format!("{}.{d}", ctx.dev_name)]), ("supportedLDAPVersion".into(), vec!["3".into()]), ("supportedExtension".into(), vec![String::from_utf8_lossy(START_TLS).into()]), ("supportedSASLMechanisms".into(), vec!["GSS-SPNEGO".into()])])]
-                    } else {
-                        self.entries().into_iter().filter(|e| {
-                            let dn = e.0.to_lowercase();
-                            let parent = dn.split_once(',').map_or("", |x| x.1);
-                            (match scope {
-                                0 => dn == base,
-                                1 => parent == base,
-                                _ => dn == base || dn.ends_with(&format!(",{base}")) || base.is_empty(),
-                            }) && matches(e, *ftag, f)
-                        }).collect()
-                    };
-                    for (dn, at) in list {
-                        let at: Vec<Vec<u8>> = at.iter().filter(|a| want.is_empty() || want.iter().any(|w| w == "*" || *w == a.0.to_lowercase()))
-                            .map(|(a, v)| ber::seq(0x30, &[ber::text(a), ber::seq(0x31, &v.iter().map(|x| ber::text(x)).collect::<Vec<_>>())])).collect();
-                        send(ber::seq(0x64, &[ber::text(&dn), ber::seq(0x30, &at)]));
-                    }
-                    send(result(0x65, 0, "", None));
-                }
-                0x42 => out.push(AppAction::Close),
-                0x77 if all.first().is_some_and(|x| x.1 == START_TLS) && !encrypted => {
-                    send(result(0x78, 0, "", None));
-                    return [out, vec![AppAction::StartTls]].concat();
-                }
-                0x77 => send(result(0x78, 2, "unsupported extended operation", None)),
-                0x50 => {}
-                // (the directory is changed in its settings)
-                0x66 => send(result(0x67, 53, "", None)),
-                0x68 => {
-                    let attrs: BTreeMap<String, Vec<u8>> = all.get(1).and_then(|a| ber::all(a.1)).unwrap_or_default().iter().filter_map(|a| {
-                        let p = ber::all(a.1)?;
-                        Some((String::from_utf8_lossy(p.first()?.1).to_lowercase(), ber::all(p.get(1)?.1)?.last()?.1.to_vec()))
-                    }).collect();
-                    let name = attrs.get("samaccountname").map_or(String::new(), |b| String::from_utf8_lossy(b).trim_end_matches('$').to_uppercase());
-                    let password = attrs.get("unicodepwd").map_or(String::new(), |b| ntlm::narrow(b).trim_matches('"').to_string());
-                    let computer = attrs.get("objectclass").is_some_and(|c| c.eq_ignore_ascii_case(b"computer"));
-                    let (code, text) = match user {
-                        None => (1, "a successful bind must be completed"),
-                        Some(_) if !computer || name.is_empty() || password.is_empty() => (53, "only computers can be added here"),
-                        Some(_) if !encrypted => (53, "passwords can be set only on an encrypted connection"),
-                        Some(u) => {
-                            ctx.notice(5, "AUTH", format!("{name} がドメインに参加 ({u} による)"));
-                            self.office.computers.retain(|c| c.name != name);
-                            self.office.computers.push(Computer { name, password });
-                            (0, "")
-                        }
-                    };
-                    send(result(0x69, code, text, None));
-                }
-                0x4a => send(result(0x6b, 53, "", None)),
-                _ => out.push(AppAction::Close),
             }
         }
         out
@@ -1199,25 +1074,5 @@ impl LdapClient {
             ber::text(&dc(domain)), ber::int(10, 2), ber::int(10, 0), ber::int(2, 0), ber::int(2, 0), ber::tlv(1, &[0]), filter(f).unwrap_or(ber::tlv(0x87, b"objectClass")), ber::tlv(0x30, &[]),
         ]);
         message(5, op)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn filters_find_entries() {
-        let e: Entry = ("CN=sato".into(), vec![("cn".into(), vec!["sato".into()]), ("objectClass".into(), vec!["top".into(), "user".into()])]);
-        let hit = |s: &str| {
-            let f = filter(s).unwrap();
-            let (t, b) = ber::read(&mut Rd(&f)).map(|(t, b)| (t, b.to_vec())).unwrap();
-            matches(&e, t, &b)
-        };
-        assert!(hit("(cn=SATO)") && hit("(cn=*)") && hit("(cn=s*o)") && hit("(&(objectClass=user)(!(cn=x)))") && hit("(|(cn=x)(cn=*at*))"));
-        assert!(!hit("(mail=*)") && !hit("(cn=a*)") && !hit("(&(objectClass=user)(cn=x))"));
-        assert!(filter("(cn=a").is_none());
-        assert_eq!(plain_name("CORP\\sato"), "sato");
-        assert_eq!(plain_name("CN=sato,CN=Users,DC=corp"), "sato");
     }
 }

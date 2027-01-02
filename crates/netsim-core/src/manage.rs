@@ -39,6 +39,8 @@ const KEEP: usize = 500;
 pub struct Manage {
     /// How wrong the clock is when the device starts.
     pub clock_error_ms: i64,
+    /// Show the time of the real world instead.
+    pub real_time: bool,
     pub ntp_server: bool,
     /// Where to get the time.
     pub ntp_from: Option<Ipv4Addr>,
@@ -114,6 +116,8 @@ struct Query {
 pub struct ManageRuntime {
     /// What NTP has corrected so far, in ms.
     adjust: i64,
+    /// How far the real time is ahead of ours, in ms.
+    pub(crate) real: Option<i64>,
     /// Our stratum, once the time is right.
     pub stratum: Option<u8>,
     pub offset_ms: i64,
@@ -417,6 +421,9 @@ impl Device {
 impl IpNode {
     /// What the clock of this device shows: milliseconds since 1970.
     pub fn clock(&self, now: SimTime) -> i64 {
+        if let Some(r) = self.rt.manage.real.filter(|_| self.manage.real_time) {
+            return (EPOCH * 1000) as i64 + (now / MS) as i64 + r;
+        }
         (EPOCH * 1000) as i64 + (now / MS) as i64 + self.manage.clock_error_ms + self.rt.manage.adjust
     }
 
@@ -508,7 +515,7 @@ impl IpNode {
 
     pub(crate) fn manage_input(&mut self, ctx: &mut Ctx, p: &Ipv4Packet, u: &UdpDatagram) -> bool {
         match (u.dst_port, u.src_port) {
-            (NTP, _) if u.payload.len() == 48 && u.payload[0] & 7 == 3 && self.manage.ntp_server => {
+            (NTP, _) if matches!(u.payload.len(), 48 | 68) && u.payload[0] & 7 == 3 && self.manage.ntp_server => {
                 let time = self.ntp_time(ctx.now).to_be_bytes();
                 let mut b = vec![0x24, self.rt.manage.stratum.unwrap_or(if self.ntp_source().is_some() { 16 } else { 1 }), 6, 0xec];
                 b.extend([0; 8]);
@@ -517,11 +524,25 @@ impl IpNode {
                 b.extend(&u.payload[40..48]);
                 b.extend(time);
                 b.extend(time);
+                // (computers of the domain want it signed)
+                if u.payload.len() == 68 && self.is_dc() {
+                    b = self.signed_time(&ctx.dev_name, &b, &u.payload[48..]).unwrap_or(b);
+                }
                 self.send_ip(ctx, udp(p.dst, p.src, NTP, u.src_port, b));
             }
             (NTP, NTP) if u.payload.len() == 48 && u.payload[0] & 7 == 4 => self.ntp_answer(ctx, p.src, &u.payload),
             (crate::krb5::KRB_PORT, _) if self.office.directory => {
-                if let Some(b) = self.kdc(ctx, p.src.into(), &u.payload) {
+                if let Some(b) = self.kdc_udp(ctx, p.src.into(), &u.payload) {
+                    self.send_ip(ctx, udp(p.dst, p.src, u.dst_port, u.src_port, b));
+                }
+            }
+            (crate::krb5::KPASSWD_PORT, _) if self.is_dc() => {
+                if let Some(b) = self.kpasswd(ctx, &u.payload) {
+                    self.send_ip(ctx, udp(p.dst, p.src, u.dst_port, u.src_port, b));
+                }
+            }
+            (crate::desk::LDAP_PORT, _) if self.is_dc() => {
+                if let Some(b) = self.cldap(ctx, p.dst, p.src, &u.payload) {
                     self.send_ip(ctx, udp(p.dst, p.src, u.dst_port, u.src_port, b));
                 }
             }
@@ -916,7 +937,7 @@ impl IpNode {
             if let (true, Some(a)) = (self.manage.mdns && norm(&m.question) == norm(&name), self.ifaces[ifx].addr) {
                 let mut r = DnsMessage::answer_to(&m);
                 r.authoritative = true;
-                r.answers.push(Rr { name: norm(&name), ttl: 120, data: RData::A(a.addr) });
+                r.answers.push(Rr::new(&name, 120, RData::A(a.addr)));
                 self.mdns_send(ctx, r);
             }
             return;

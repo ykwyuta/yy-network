@@ -42,11 +42,12 @@ pub enum RecordType {
     Ptr,
     Mx,
     Txt,
+    Srv,
 }
 
 impl RecordType {
-    pub const ALL: [RecordType; 7] =
-        [RecordType::A, RecordType::Aaaa, RecordType::Ns, RecordType::Cname, RecordType::Ptr, RecordType::Mx, RecordType::Txt];
+    pub const ALL: [RecordType; 8] =
+        [RecordType::A, RecordType::Aaaa, RecordType::Ns, RecordType::Cname, RecordType::Ptr, RecordType::Mx, RecordType::Txt, RecordType::Srv];
     pub fn name(&self) -> &'static str {
         match self {
             RecordType::A => "A",
@@ -56,6 +57,7 @@ impl RecordType {
             RecordType::Ptr => "PTR",
             RecordType::Mx => "MX",
             RecordType::Txt => "TXT",
+            RecordType::Srv => "SRV",
         }
     }
     pub fn hint(&self) -> &'static str {
@@ -67,6 +69,7 @@ impl RecordType {
             RecordType::Ptr => "例 web.example.com",
             RecordType::Mx => "例 10 mail.example.com",
             RecordType::Txt => "例 v=spf1 mx -all",
+            RecordType::Srv => "例 0 100 389 dc1.example.com",
         }
     }
 }
@@ -113,6 +116,14 @@ impl DnsRecord {
                 }
             }
             RecordType::Txt => RData::Txt(v.to_string()),
+            RecordType::Srv => {
+                let p: Vec<&str> = v.split_whitespace().collect();
+                let n = |i: usize| p.get(i).and_then(|x| x.parse::<u16>().ok());
+                match (n(0), n(1), n(2), p.get(3)) {
+                    (Some(a), Some(b), Some(c), Some(h)) => RData::Srv(a, b, c, norm(h)),
+                    _ => return Err(format!("SRVレコードの値 {v} が「優先度 重み ポート ホスト名」ではない")),
+                }
+            }
         };
         Ok(Rr::new(&self.name, self.ttl, data))
     }
@@ -264,6 +275,8 @@ pub struct DnsRuntime {
     recursions: HashMap<u16, Recursion>,
     /// Registered by DHCP servers.
     pub dynamic: Vec<DnsRecord>,
+    /// Those of a domain controller.
+    pub(crate) domain: Vec<DnsRecord>,
 }
 
 /// Answer computed from a server's own zone data.
@@ -654,6 +667,7 @@ impl IpNode {
                     RData::A(a) => writeln!(s, "名前: {n}\nアドレス: {a}"),
                     RData::Aaaa(a) => writeln!(s, "名前: {n}\nアドレス: {a} (IPv6)"),
                     RData::Cname(t) => writeln!(s, "{n}\tcanonical name = {t}"),
+                    RData::Srv(a, b, c, t) => writeln!(s, "{n}\tservice = {a} {b} {c} {t}"),
                     RData::Mx(p, t) => writeln!(s, "{n}\tmail exchanger = {p} {t}"),
                     RData::Ns(t) => writeln!(s, "{n}\tnameserver = {t}"),
                     RData::Ptr(t) => writeln!(s, "{n}\tname = {t}"),
@@ -1023,8 +1037,8 @@ impl IpNode {
         }).collect()
     }
 
-    fn zone_rrs(&self) -> Vec<Rr> {
-        self.dns_records.iter().chain(&self.rt.dns.dynamic).filter_map(|r| r.to_rr().ok()).collect()
+    pub(crate) fn zone_rrs(&self) -> Vec<Rr> {
+        self.dns_records.iter().chain(&self.rt.dns.dynamic).chain(&self.rt.dns.domain).filter_map(|r| r.to_rr().ok()).collect()
     }
 
     /// Zone apexes this server is authoritative for ("" = root).
@@ -1049,6 +1063,7 @@ impl IpNode {
             .iter()
             .find(|r| r.name == zone && r.rtype() == TYPE_NS)
             .and_then(|r| r.data.target().map(|t| t.to_string()))
+            .or_else(|| self.rt.dns.domain.iter().find(|r| norm(&r.name) == format!("_ldap._tcp.{zone}")).and_then(|r| r.value.rsplit(' ').next().map(str::to_string)))
             .unwrap_or_else(|| if zone.is_empty() { "ns.root".into() } else { format!("ns.{zone}") });
         let rname = if zone.is_empty() { "hostmaster".to_string() } else { format!("hostmaster.{zone}") };
         Rr::new(zone, NEGATIVE_TTL, RData::Soa { mname, rname, serial: 1, refresh: 3600, minimum: NEGATIVE_TTL })
@@ -1092,6 +1107,10 @@ impl IpNode {
                 answers.extend(hits);
                 break;
             }
+            if qtype == TYPE_SOA && cur == zone {
+                answers.push(self.soa_for(&zone, &rrs));
+                break;
+            }
             if let Some(c) = at.iter().find(|r| r.rtype() == TYPE_CNAME).filter(|_| qtype != TYPE_CNAME) {
                 answers.push((*c).clone());
                 cur = norm(c.data.target().unwrap_or_default());
@@ -1109,7 +1128,7 @@ impl IpNode {
             break;
         }
         let mut additional = Vec::new();
-        if qtype == TYPE_MX || qtype == TYPE_NS {
+        if matches!(qtype, TYPE_MX | TYPE_NS | TYPE_SRV) {
             let targets = answers.iter().filter_map(|r| r.data.target().map(|t| t.to_string())).collect();
             additional = glue(targets);
         }

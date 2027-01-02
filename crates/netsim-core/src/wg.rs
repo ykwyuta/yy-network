@@ -49,6 +49,26 @@ impl Default for WireGuard {
 }
 
 impl WireGuard {
+    /// A new key for the peer `i`, and the settings file for it. `reach`: where
+    /// it finds us, `dns`: server and domain.
+    pub fn invite(&mut self, i: usize, reach: &str, networks: &[Ipv4Cidr], dns: Option<(Ipv4Addr, &str)>) -> Option<String> {
+        let (key, me) = (random_key(), self.public_key());
+        let p = self.peers.get_mut(i)?;
+        p.public_key = to_base64(&public_key(&key));
+        let address = p.allowed.first()?;
+        let mut s = format!("[Interface]\nPrivateKey = {}\nAddress = {address}\nMTU = 1420\n", to_base64(&key));
+        if let Some((server, domain)) = dns {
+            let _ = writeln!(s, "DNS = {server}, {domain}");
+        }
+        let _ = writeln!(s, "\n[Peer]\nPublicKey = {me}");
+        if !p.preshared_key.is_empty() {
+            let _ = writeln!(s, "PresharedKey = {}", p.preshared_key);
+        }
+        let nets: Vec<String> = networks.iter().map(ToString::to_string).collect();
+        let _ = writeln!(s, "AllowedIPs = {}\nEndpoint = {reach}\nPersistentKeepalive = 25", nets.join(", "));
+        Some(s)
+    }
+
     pub fn public_key(&self) -> String {
         from_base64(&self.private_key).map_or(String::new(), |k| to_base64(&public_key(&k)))
     }

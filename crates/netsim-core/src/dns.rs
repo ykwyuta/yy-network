@@ -14,6 +14,7 @@ pub const TYPE_CNAME: u16 = 5;
 pub const TYPE_SOA: u16 = 6;
 pub const TYPE_PTR: u16 = 12;
 pub const TYPE_MX: u16 = 15;
+pub const TYPE_SRV: u16 = 33;
 pub const TYPE_TXT: u16 = 16;
 pub const TYPE_AAAA: u16 = 28;
 pub const TYPE_OPT: u16 = 41;
@@ -42,6 +43,7 @@ pub fn type_name(t: u16) -> String {
         TYPE_SOA => "SOA".into(),
         TYPE_PTR => "PTR".into(),
         TYPE_MX => "MX".into(),
+        TYPE_SRV => "SRV".into(),
         TYPE_TXT => "TXT".into(),
         TYPE_AAAA => "AAAA".into(),
         TYPE_OPT => "OPT".into(),
@@ -63,6 +65,7 @@ pub fn type_from_name(s: &str) -> Option<u16> {
         "SOA" => TYPE_SOA,
         "PTR" => TYPE_PTR,
         "MX" => TYPE_MX,
+        "SRV" => TYPE_SRV,
         "TXT" => TYPE_TXT,
         "AAAA" => TYPE_AAAA,
         "DS" => TYPE_DS,
@@ -100,6 +103,8 @@ pub enum RData {
     Cname(String),
     Ptr(String),
     Mx(u16, String),
+    /// Priority, weight, port, host.
+    Srv(u16, u16, u16, String),
     Txt(String),
     Soa { mname: String, rname: String, serial: u32, refresh: u32, minimum: u32 },
     Dnskey { flags: u16, alg: u8, key: Vec<u8> },
@@ -211,6 +216,7 @@ impl RData {
             RData::Cname(_) => TYPE_CNAME,
             RData::Ptr(_) => TYPE_PTR,
             RData::Mx(..) => TYPE_MX,
+            RData::Srv(..) => TYPE_SRV,
             RData::Txt(_) => TYPE_TXT,
             RData::Soa { .. } => TYPE_SOA,
             RData::Dnskey { .. } => TYPE_DNSKEY,
@@ -224,7 +230,7 @@ impl RData {
     /// Target host name for NS / CNAME / PTR / MX.
     pub fn target(&self) -> Option<&str> {
         match self {
-            RData::Ns(n) | RData::Cname(n) | RData::Ptr(n) | RData::Mx(_, n) => Some(n),
+            RData::Ns(n) | RData::Cname(n) | RData::Ptr(n) | RData::Mx(_, n) | RData::Srv(_, _, _, n) => Some(n),
             _ => None,
         }
     }
@@ -235,6 +241,7 @@ impl RData {
             RData::Aaaa(a) => a.to_string(),
             RData::Ns(n) | RData::Cname(n) | RData::Ptr(n) => n.clone(),
             RData::Mx(p, n) => format!("{p} {n}"),
+            RData::Srv(p, w, port, n) => format!("{p} {w} {port} {n}"),
             RData::Txt(t) => format!("\"{t}\""),
             RData::Soa { mname, rname, serial, refresh, minimum } => {
                 format!("{mname} {rname} serial {serial} (refresh {refresh}s, negative TTL {minimum})")
@@ -278,11 +285,13 @@ pub struct Rr {
     pub name: String,
     pub ttl: u32,
     pub data: RData,
+    /// 1, or ANY (255) and NONE (254) in updates.
+    pub class: u16,
 }
 
 impl Rr {
     pub fn new(name: &str, ttl: u32, data: RData) -> Self {
-        Rr { name: norm(name), ttl, data }
+        Rr { name: norm(name), ttl, data, class: 1 }
     }
     pub fn rtype(&self) -> u16 {
         self.data.rtype()
@@ -617,6 +626,7 @@ impl DnsMessage {
                     Some(u32::from_be_bytes([*data.get(o)?, *data.get(o + 1)?, *data.get(o + 2)?, *data.get(o + 3)?]))
                 };
                 let rd = match t {
+                    _ if len == 0 => RData::Other(t, vec![]),
                     TYPE_DNSKEY if len >= 4 => RData::Dnskey { flags: u16at(0)?, alg: data[3], key: data[4..].to_vec() },
                     TYPE_DS if len >= 4 => RData::Ds { tag: u16at(0)?, alg: data[2], dtype: data[3], digest: data[4..].to_vec() },
                     TYPE_RRSIG if len >= 18 => {
@@ -646,6 +656,7 @@ impl DnsMessage {
                     TYPE_NS => RData::Ns(decode_name(b, s)?.0),
                     TYPE_CNAME => RData::Cname(decode_name(b, s)?.0),
                     TYPE_PTR => RData::Ptr(decode_name(b, s)?.0),
+                    TYPE_SRV if len >= 7 => RData::Srv(u16at(0)?, u16at(2)?, u16at(4)?, decode_name(b, s + 6)?.0),
                     TYPE_MX if len >= 3 => RData::Mx(u16::from_be_bytes([data[0], data[1]]), decode_name(b, s + 2)?.0),
                     TYPE_TXT => {
                         let mut t = Vec::new();
@@ -667,7 +678,8 @@ impl DnsMessage {
                     }
                     _ => RData::Other(t, data.to_vec()),
                 };
-                secs[k].push(Rr { name, ttl, data: rd });
+                let class = u16::from_be_bytes([b[j + 2], b[j + 3]]);
+                secs[k].push(Rr { name, ttl, data: rd, class: if class >= 254 && class <= 255 { class } else { 1 } });
                 i = s + len;
             }
         }
@@ -709,6 +721,10 @@ fn put_rdata(b: &mut Vec<u8>, d: &RData, mut comp: Option<&mut HashMap<String, u
         RData::Mx(p, n) => {
             b.extend_from_slice(&p.to_be_bytes());
             put_name(b, n, comp);
+        }
+        RData::Srv(p, w, port, n) => {
+            b.extend([p, w, port].iter().flat_map(|x| x.to_be_bytes()));
+            put_name(b, n, None);
         }
         RData::Txt(t) => {
             for chunk in t.as_bytes().chunks(255) {

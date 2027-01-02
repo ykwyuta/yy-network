@@ -9,7 +9,7 @@ use crate::dns::{in_zone, norm, DnsMessage, RData, Rr, OPCODE_UPDATE, TYPE_SOA};
 use crate::ipnode::{DhcpPool, IpNode};
 use crate::network::Layer;
 use crate::packet::*;
-use crate::resolver::DnsRecord;
+use crate::resolver::{DnsRecord, RecordType};
 use crate::{SimTime, SEC};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -361,7 +361,7 @@ impl IpNode {
         let Some(server) = pool.dns.or(self.dns_server) else { return };
         let mut q = DnsMessage::query((self.rand() & 0xffff) as u16, &zone, TYPE_SOA);
         (q.opcode, q.recursion_desired) = (OPCODE_UPDATE, false);
-        q.authority.push(Rr { name: name.clone(), ttl: 300, data: RData::A(ip) });
+        q.authority.push(Rr::new(&name, 300, RData::A(ip)));
         let port = self.ephemeral_port();
         ctx.log(Layer::App, format!("動的DNS: {name} = {ip} を {server} に登録"));
         self.send_outer(ctx, Ipv4Packet::new(NONE, server, IpPayload::Udp(UdpDatagram { src_port: port, dst_port: 53, payload: q.encode() })));
@@ -370,7 +370,7 @@ impl IpNode {
 
     fn set_dynamic(&mut self, ctx: &mut Ctx, name: &str, ip: Ipv4Addr) {
         ctx.log(Layer::App, format!("DNSサーバ: {name} = {ip} を動的に登録"));
-        self.rt.dns.dynamic.retain(|r| norm(&r.name) != norm(name));
+        self.rt.dns.dynamic.retain(|r| norm(&r.name) != norm(name) || r.rtype != RecordType::A);
         self.rt.dns.dynamic.push(DnsRecord::a(name, ip));
         self.rt.dns.cache.clear();
     }
@@ -385,10 +385,51 @@ impl IpNode {
             ctx.log(Layer::App, format!("DNSサーバ: {from} からの動的更新は許可していない → REFUSED"));
             return 5;
         }
+        // what has to be true before: names and types that exist, or do not
+        let (all, found) = (self.zone_rrs(), |all: &[Rr], r: &Rr| {
+            all.iter().any(|x| x.name == r.name && (r.rtype() == 255 || x.rtype() == r.rtype() && (r.class != 1 || x.data == r.data)))
+        });
+        for r in &q.answers {
+            let (has, any) = (found(&all, r), r.rtype() == 255);
+            match r.class {
+                254 if has => return if any { 6 } else { 7 }, // YXDOMAIN, YXRRSET
+                255 | 1 if !has => return if any { 3 } else { 8 }, // NXDOMAIN, NXRRSET
+                _ => {}
+            }
+        }
+        if q.authority.iter().any(|r| !in_zone(&r.name, &zone)) {
+            return 10; // NOTZONE
+        }
         for r in &q.authority {
-            match r.data {
-                RData::A(ip) if in_zone(&r.name, &zone) && !self.dns_records.iter().any(|x| norm(&x.name) == norm(&r.name)) => self.set_dynamic(ctx, &r.name, ip),
-                _ => return 5,
+            let t = r.rtype();
+            // (what was written by hand stays)
+            if self.dns_records.iter().chain(&self.rt.dns.domain).any(|x| norm(&x.name) == r.name && x.to_rr().is_ok_and(|x| x.rtype() == t || t == 255)) {
+                if r.class == 1 && !found(&all, r) {
+                    return 5;
+                }
+                continue;
+            }
+            if r.class != 1 {
+                self.rt.dns.dynamic.retain(|x| norm(&x.name) != r.name || x.to_rr().is_ok_and(|x| t != 255 && x.rtype() != t || r.class == 254 && x.data != r.data));
+                self.rt.dns.cache.clear();
+                continue;
+            }
+            match &r.data {
+                RData::A(ip) => self.set_dynamic(ctx, &r.name, *ip),
+                d => {
+                    let kind = match d {
+                        RData::Aaaa(_) => RecordType::Aaaa,
+                        RData::Ptr(_) => RecordType::Ptr,
+                        RData::Cname(_) => RecordType::Cname,
+                        RData::Srv(..) => RecordType::Srv,
+                        _ => return 5,
+                    };
+                    ctx.log(Layer::App, format!("DNSサーバ: {} = {} を動的に登録", r.name, d.text()));
+                    let new = DnsRecord::new(&r.name, kind, &d.text());
+                    self.rt.dns.dynamic.retain(|x| *x != new);
+                    self.rt.dns.dynamic.push(new);
+                    self.rt.dns.cache.clear();
+                }
             }
         }
         0

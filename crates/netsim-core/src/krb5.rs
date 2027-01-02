@@ -17,9 +17,12 @@ use std::fmt::Write as _;
 use std::net::IpAddr;
 
 pub const KRB_PORT: u16 = 88;
+pub const KPASSWD_PORT: u16 = 464;
 /// Seconds clocks may differ.
 const SKEW: i64 = 300;
 const LIFE: i64 = 10 * 3600;
+/// How long a ticket can be renewed.
+const WEEK: i64 = 7 * 86400;
 /// Names of the groups, in a ticket (a real domain has its PAC there).
 const GROUPS: i64 = 9001;
 const AES256: i64 = 18;
@@ -97,10 +100,27 @@ fn xor(a: &mut [u8], b: &[u8]) {
     a.iter_mut().zip(b).for_each(|(a, b)| *a ^= b);
 }
 
+/// AES-CBC with ciphertext stealing, for whole messages.
+pub(crate) fn cts(k: &[u8], n: u32, data: &mut [u8], encrypt: bool) {
+    let aes = Aes::new(&usage(k, n, 0xaa));
+    let b = if encrypt { cts_encrypt(&aes, data) } else { cts_decrypt(&aes, data) };
+    data.copy_from_slice(&b);
+}
+
+/// `kind`: 0x99 for a checksum alone, 0x55 for one beside encrypted data.
+pub(crate) fn checksum(k: &[u8], n: u32, kind: u8, data: &[u8]) -> Vec<u8> {
+    mac(&usage(k, n, kind), data)
+}
+
 pub(crate) fn encrypt(k: &[u8], n: u32, random: &[u8], data: &[u8]) -> Vec<u8> {
     let plain = [&random[..16], data].concat();
-    let aes = Aes::new(&usage(k, n, 0xaa));
-    let (mut b, len) = (plain.clone(), plain.len());
+    let mut b = cts_encrypt(&Aes::new(&usage(k, n, 0xaa)), &plain);
+    b.extend(mac(&usage(k, n, 0x55), &plain));
+    b
+}
+
+fn cts_encrypt(aes: &Aes, plain: &[u8]) -> Vec<u8> {
+    let (mut b, len) = (plain.to_vec(), plain.len());
     b.resize(len.next_multiple_of(16), 0);
     let mut last = [0u8; 16];
     for c in b.chunks_mut(16) {
@@ -115,7 +135,6 @@ pub(crate) fn encrypt(k: &[u8], n: u32, random: &[u8], data: &[u8]) -> Vec<u8> {
         a[m - 32..].swap_with_slice(z);
     }
     b.truncate(len);
-    b.extend(mac(&usage(k, n, 0x55), &plain));
     b
 }
 
@@ -124,7 +143,11 @@ pub(crate) fn decrypt(k: &[u8], n: u32, b: &[u8]) -> Option<Vec<u8>> {
     if c.len() < 16 {
         return None;
     }
-    let aes = Aes::new(&usage(k, n, 0xaa));
+    let c = cts_decrypt(&Aes::new(&usage(k, n, 0xaa)), c);
+    (mac(&usage(k, n, 0x55), &c) == tag).then(|| c[16..].to_vec())
+}
+
+fn cts_decrypt(aes: &Aes, c: &[u8]) -> Vec<u8> {
     let len = c.len();
     let mut c = c.to_vec();
     if len > 16 {
@@ -142,13 +165,13 @@ pub(crate) fn decrypt(k: &[u8], n: u32, b: &[u8]) -> Option<Vec<u8>> {
     }
     let mut prev = [0u8; 16];
     for x in c.chunks_mut(16) {
-        let now: [u8; 16] = (&*x).try_into().ok()?;
+        let now: [u8; 16] = (&*x).try_into().unwrap();
         aes.block(x, false);
         xor(x, &prev);
         prev = now;
     }
     c.truncate(len);
-    (mac(&usage(k, n, 0x55), &c) == tag).then(|| c[16..].to_vec())
+    c
 }
 
 pub(crate) fn password_key(password: &str, salt: &str, etype: i64) -> Vec<u8> {
@@ -200,7 +223,7 @@ fn a_key(k: &[u8]) -> Vec<u8> {
 }
 
 /// The numbered fields of a message.
-struct Fields(BTreeMap<u8, (u8, Vec<u8>)>);
+pub(crate) struct Fields(BTreeMap<u8, (u8, Vec<u8>)>);
 
 impl Fields {
     fn read(b: &[u8]) -> Option<Fields> {
@@ -300,12 +323,39 @@ fn reason(code: i64) -> String {
         6 => "そのユーザーはいません (KDC_ERR_C_PRINCIPAL_UNKNOWN)".into(),
         7 => "そのサーバはドメインに参加していません (KDC_ERR_S_PRINCIPAL_UNKNOWN)".into(),
         18 => "アカウントは無効かロックされています (KDC_ERR_CLIENT_REVOKED)".into(),
+        13 => "その頼みは受けられません (KDC_ERR_BADOPTION)".into(),
         24 => "パスワードが違います (KDC_ERR_PREAUTH_FAILED)".into(),
         31 => "チケットを確かめられません (KRB_AP_ERR_BAD_INTEGRITY)".into(),
         32 => "チケットの期限が切れました (KRB_AP_ERR_TKT_EXPIRED)".into(),
         37 => "時計が 5 分以上ずれています (KRB_AP_ERR_SKEW)。NTP で合わせてください".into(),
         c => format!("エラー {c}"),
     }
+}
+
+/// The request in a security token; true: without the usual wrapper.
+pub(crate) fn ap_req(token: &[u8]) -> Option<(&[u8], bool)> {
+    if token.first() == Some(&0x6e) { Some((token, true)) } else { find(token).map(|x| (x.0, false)) }
+}
+
+/// The checksum Windows uses for some of its additions (RFC 4757).
+fn hmac_md5_sum(key: &[u8], usage: u32, data: &[u8]) -> Vec<u8> {
+    use ::hmac::{Hmac, Mac};
+    use md5::{Digest, Md5};
+    let h = |k: &[u8], d: &[u8]| {
+        let mut m = <Hmac<Md5> as Mac>::new_from_slice(k).unwrap();
+        m.update(d);
+        m.finalize().into_bytes().to_vec()
+    };
+    h(&h(key, b"signaturekey\0"), &Md5::digest([&usage.to_le_bytes(), data].concat()))
+}
+
+pub(crate) struct Accepted {
+    pub who: Identity,
+    pub reply: Vec<u8>,
+    pub guard: crate::gss::Guard,
+    /// The client sends a third message.
+    pub dce: bool,
+    pub seal: bool,
 }
 
 /// What a valid AP-REQ proves.
@@ -318,6 +368,9 @@ struct Proof {
     when: (Vec<u8>, Vec<u8>),
     authenticator: Fields,
     until: i64,
+    auth_time: i64,
+    renew: Option<i64>,
+    flags: u32,
 }
 
 fn prove(key: &[u8], usage: u32, now: i64, b: &[u8]) -> Result<Proof, i64> {
@@ -342,6 +395,8 @@ fn prove(key: &[u8], usage: u32, now: i64, b: &[u8]) -> Result<Proof, i64> {
         }
         let groups = t.get(10).and_then(ber::all).unwrap_or_default().iter().find_map(|(_, g)| {
             let g = Fields::inner(g)?;
+            // (wrapped, so that others may overlook it)
+            let g = if g.num(0)? == 1 { Fields::inner(ber::all(ber::all(g.get(1)?)?.first()?.1)?.first()?.1)? } else { g };
             (g.num(0)? == GROUPS).then(|| g.text(1))?
         });
         Some(Ok(Proof {
@@ -352,6 +407,9 @@ fn prove(key: &[u8], usage: u32, now: i64, b: &[u8]) -> Result<Proof, i64> {
             when: (a.whole(5)?, a.whole(4)?),
             authenticator: a,
             until,
+            auth_time: t.time(5)?,
+            renew: t.time(8),
+            flags: u32::from_be_bytes(t.get(0)?.get(1..5)?.try_into().ok()?),
         }))
     };
     run().unwrap_or(Err(40))
@@ -385,7 +443,7 @@ impl IpNode {
         self.office.domain.to_uppercase()
     }
 
-    fn unix(&self, ctx: &Ctx) -> i64 {
+    pub(crate) fn unix(&self, ctx: &Ctx) -> i64 {
         self.clock(ctx.now).div_euclid(1000)
     }
 
@@ -407,7 +465,7 @@ impl IpNode {
         (!self.office.machine_password.is_empty()).then(|| self.computer_key(&Self::computer_name(dev), &self.office.machine_password))
     }
 
-    fn secret_key(&self, what: &str) -> Vec<u8> {
+    pub(crate) fn secret_key(&self, what: &str) -> Vec<u8> {
         let mac = self.ifaces.first().map_or([0; 6], |i| i.mac.0);
         crate::crypt::sha256(&[b"krbtgt", what.as_bytes(), &mac]).to_vec()
     }
@@ -423,10 +481,16 @@ impl IpNode {
             0x6c => false,
             _ => return None,
         };
+        self.number_accounts();
         let m = Fields::message(b, if first { 10 } else { 12 })?;
         let body = m.sub(4)?;
-        let (realm, now) = (self.realm(), self.unix(ctx));
-        let service = body.name(3).unwrap_or_default();
+        let (realm, now, dev) = (self.realm(), self.unix(ctx), ctx.dev_name.clone());
+        let options = body.get(0).and_then(|f| f.get(1..5)).map_or(0, |f| u32::from_be_bytes(f.try_into().unwrap()));
+        let mut service = body.name(3).unwrap_or_default();
+        // (the short name of the domain means the same)
+        if service.to_lowercase().starts_with("krbtgt/") && service[7..].eq_ignore_ascii_case(&self.netbios()) {
+            service = format!("krbtgt/{realm}");
+        }
         let pa: BTreeMap<i64, Vec<u8>> = m.get(3).and_then(ber::all).unwrap_or_default().iter().filter_map(|x| {
             let f = Fields::inner(x.1)?;
             Some((f.num(1)?, f.get(2)?.to_vec()))
@@ -435,17 +499,18 @@ impl IpNode {
         let Some(kind) = etypes.into_iter().find(|e| matches!(*e, AES128 | AES256)) else {
             return Some(error(now, 14, &realm, &service, "no common encryption type", None));
         };
+        let (asked, mut peer) = (service.clone(), None);
         let no = |ctx: &mut Ctx, code: i64, who: &str| {
             ctx.log(Layer::App, format!("Kerberos: {who} ({from}) を拒否: {}", reason(code)));
-            Some(error(now, code, &realm, &service, "refused", None))
+            Some(error(now, code, &realm, &asked, "refused", None))
         };
-        let (client, groups, reply_key, reply_usage, until);
+        // Forwardable, forwarded, renewable, pre-authenticated
+        let mut marks = options & 0x4000_0000 | 0x0020_0000;
+        let (mut client, reply_key, reply_usage, until, renew, auth_time, mut salt);
         if first {
             let who = body.name(1)?;
-            let Some(a) = self.office.accounts.iter().find(|a| a.name.eq_ignore_ascii_case(&plain_name(&who))).cloned() else {
-                return no(ctx, 6, &who);
-            };
-            let salt = format!("{realm}{}", a.name);
+            let Some(a) = self.principal(&dev, &who) else { return no(ctx, 6, &who) };
+            salt = self.salt_of(&a);
             let Some(pa) = pa.get(&2) else {
                 // say how to make the key from the password
                 let info = seq(&[seq(&[at(0, num(kind)), at(1, string(&salt))])]);
@@ -454,6 +519,9 @@ impl IpNode {
             };
             let e = Fields::read(pa)?;
             let kind = e.num(0)?;
+            if !matches!(kind, AES128 | AES256) {
+                return no(ctx, 14, &who);
+            }
             let stamp = decrypt(&password_key(&a.password, &salt, kind), 1, e.get(2)?);
             let verdict = self.check_account(ctx, &a.name, |_| stamp.is_some());
             if let Err(e) = verdict {
@@ -462,55 +530,171 @@ impl IpNode {
             if (Fields::read(&stamp?)?.time(0)? - now).abs() > SKEW {
                 return no(ctx, 37, &who);
             }
-            ctx.log(Layer::App, format!("Kerberos: {who} ({from}) に最初のチケット (TGT) を発行"));
-            (client, groups, reply_key, reply_usage, until) = (a.name.clone(), a.groups, password_key(&a.password, &salt, kind), 3, now + LIFE);
+            ctx.log(Layer::App, format!("Kerberos: {} ({from}) に最初のチケット (TGT) を発行", a.name));
+            marks |= 0x0040_0000;
+            (reply_key, reply_usage, until, auth_time) = (password_key(&a.password, &salt, kind), 3, now + LIFE, now);
+            renew = (options & 0x0080_0000 != 0).then_some(now + WEEK);
+            client = a;
         } else {
             let p = match prove(&self.secret_key("tgt"), 7, now, pa.get(&1)?) {
                 Ok(p) => p,
                 Err(e) => return no(ctx, e, &service),
             };
             // (the request cannot be changed on the way)
-            let sum = p.authenticator.sub(3)?;
-            if mac(&usage(&p.session, 6, 0x99), &m.whole(4)?) != sum.get(1)? {
-                return no(ctx, 31, &p.client);
+            if let Some(sum) = p.authenticator.sub(3) {
+                let whole = m.whole(4)?;
+                let good = match sum.num(0)? {
+                    7 => <md5::Md5 as md5::Digest>::digest(&whole).to_vec(),
+                    _ => mac(&usage(&p.session, 6, 0x99), &whole),
+                };
+                if good != sum.get(1)? {
+                    return no(ctx, 31, &p.client);
+                }
             }
-            ctx.log(Layer::App, format!("Kerberos: {} ({from}) に {service} のチケットを発行", p.client));
-            (client, groups, until) = (p.client, p.groups, p.until);
+            if options & 8 != 0 {
+                // for a service without a key: encrypted with the key of its own ticket
+                let t = Fields::message(body.get(11)?, 1)?;
+                let Some(t) = t.open(3, &self.secret_key("tgt"), 2) else { return no(ctx, 31, &service) };
+                let t = Fields::message(&t, 3)?;
+                if !t.name(3)?.eq_ignore_ascii_case(service.split(['@', '/']).next_back()?) || t.time(7)? < now {
+                    return no(ctx, 13, &service);
+                }
+                (peer, service) = (t.key(1), t.name(3)?);
+            }
+            let Some(a) = self.principal(&dev, &p.client) else { return no(ctx, 6, &p.client) };
+            client = a;
+            if let Some(f) = pa.get(&129) {
+                // a computer wants to know the groups of somebody (S4U2self)
+                let f = Fields::read(f)?;
+                let (user, auth) = (f.name(0)?, f.text(3)?);
+                let text = [&1u32.to_le_bytes()[..], user.replace('/', "").as_bytes(), f.text(1)?.as_bytes(), auth.as_bytes()].concat();
+                let who = self.principal(&dev, &user);
+                let mine = peer.is_some() && service == client.name || client.kind == crate::ad::Kind::Computer && self.computer_of(&service).is_some_and(|c| format!("{c}$").eq_ignore_ascii_case(&client.name));
+                if f.sub(2)?.get(1)? != hmac_md5_sum(&p.session, 17, &text) || !mine {
+                    return no(ctx, 13, &client.name);
+                }
+                let Some(who) = who else { return no(ctx, 6, &user) };
+                client = who;
+            }
+            marks |= options & p.flags & 0x2000_0000;
+            if service.starts_with("krbtgt/") {
+                marks |= p.flags & 0x0040_0000;
+            }
+            renew = p.renew;
+            until = match renew {
+                Some(r) if options & 2 != 0 => (now + LIFE).min(r),
+                _ => p.until,
+            };
+            ctx.log(Layer::App, format!("Kerberos: {} ({from}) に {service} のチケットを発行", client.name));
+            (auth_time, salt) = (p.auth_time, String::new());
             (reply_key, reply_usage) = p.sub.map_or((p.session, 8), |k| (k, 9));
         }
-        let key = if service.starts_with("krbtgt/") { Some(self.secret_key("tgt")) } else { self.key_of(ctx, &service) };
-        let Some(key) = key else { return no(ctx, 7, &format!("{client} → {service}")) };
+        if renew.is_some() {
+            marks |= 0x0080_0000;
+        }
+        let tgt = service.to_lowercase().starts_with("krbtgt/");
+        let key = if peer.is_some() { peer } else if tgt { Some(self.secret_key("tgt")) } else { self.key_of(ctx, &service) };
+        let Some(key) = key else { return no(ctx, 7, &format!("{} → {service}", client.name)) };
         let (session, r1, r2) = (self.fresh_key(), self.fresh_key(), self.fresh_key());
         let session = &session[..if kind == AES128 { 16 } else { 32 }];
-        // initial, pre-authenticated
-        let mark = flags(if first { 0x0060_0000 } else { 0x0020_0000 });
-        let extra = seq(&[seq(&[at(0, num(GROUPS)), at(1, octets(groups.join("\n").as_bytes()))])]);
-        let inside = app(3, &[
-            at(0, mark.clone()), at(1, a_key(session)), at(2, string(&realm)), at(3, name(&client)), at(4, seq(&[at(0, num(1)), at(1, octets(&[]))])),
-            at(5, time(now)), at(6, time(now)), at(7, time(until)), at(10, extra),
-        ]);
+        let mark = flags(marks);
+        // what we know about the client: for Windows, and the names of the groups
+        let inside = |pac: &[u8]| {
+            let data = |kind: i64, b: &[u8]| seq(&[seq(&[at(0, num(kind)), at(1, octets(b))])]);
+            let extra = seq(&[seq(&[at(0, num(1)), at(1, octets(&data(128, pac)))]), seq(&[at(0, num(1)), at(1, octets(&data(GROUPS, client.groups.join("\n").as_bytes())))])]);
+            let mut v = vec![at(0, mark.clone()), at(1, a_key(session)), at(2, string(&realm)), at(3, name(&client.name)), at(4, seq(&[at(0, num(1)), at(1, octets(&[]))])),
+                at(5, time(auth_time)), at(6, time(now)), at(7, time(until))];
+            v.extend(renew.map(|r| at(8, time(r))));
+            v.push(at(10, extra));
+            app(3, &v)
+        };
+        let blank = inside(&[0]);
+        let inside = inside(&self.pac(&dev, &client, auth_time, &key, (!tgt).then_some(&blank)));
         let ticket = app(1, &[at(0, num(5)), at(1, string(&realm)), at(2, name(&service)), at(3, sealed(&key, 2, &r1, &inside))]);
-        let part = app(if first { 25 } else { 26 }, &[
-            at(0, a_key(session)), at(1, seq(&[seq(&[at(0, num(0)), at(1, time(now))])])), at(2, num(body.num(7)?)), at(4, mark), at(5, time(now)), at(6, time(now)), at(7, time(until)),
-            at(9, string(&realm)), at(10, name(&service)),
-        ]);
+        let mut part = vec![at(0, a_key(session)), at(1, seq(&[seq(&[at(0, num(0)), at(1, time(now))])])), at(2, num(body.num(7)?)), at(4, mark.clone()), at(5, time(auth_time)), at(6, time(now)), at(7, time(until))];
+        part.extend(renew.map(|r| at(8, time(r))));
+        // (and which encryption the service knows)
+        part.extend([at(9, string(&realm)), at(10, name(&service)), at(12, seq(&[seq(&[at(1, num(165)), at(2, octets(&0x18u32.to_le_bytes()))])]))]);
+        let part = app(if first { 25 } else { 26 }, &part);
         let mut v = vec![at(0, num(5)), at(1, num(if first { 11 } else { 13 }))];
         if first {
-            let info = seq(&[seq(&[at(0, num(etype(&reply_key))), at(1, string(&format!("{realm}{client}")))])]);
+            let info = seq(&[seq(&[at(0, num(etype(&reply_key))), at(1, string(&std::mem::take(&mut salt)))])]);
             v.push(at(2, seq(&[seq(&[at(1, num(19)), at(2, octets(&info))])])));
         }
-        v.extend([at(3, string(&realm)), at(4, name(&client)), at(5, ticket), at(6, sealed(&reply_key, reply_usage, &r2, &part))]);
+        v.extend([at(3, string(&realm)), at(4, name(&client.name)), at(5, ticket), at(6, sealed(&reply_key, reply_usage, &r2, &part))]);
         Some(app(if first { 11 } else { 13 }, &v))
+    }
+
+    /// The same over UDP, where long answers do not fit.
+    pub(crate) fn kdc_udp(&mut self, ctx: &mut Ctx, from: IpAddr, b: &[u8]) -> Option<Vec<u8>> {
+        let r = self.kdc(ctx, from, b)?;
+        if r.len() > 1400 {
+            return Some(error(self.unix(ctx), 52, &self.realm(), &format!("krbtgt/{}", self.realm()), "use TCP", None));
+        }
+        Some(r)
+    }
+
+    /// What goes into the key besides the password.
+    fn salt_of(&self, p: &crate::ad::Principal) -> String {
+        match p.name.strip_suffix('$') {
+            Some(c) => format!("{}host{}.{}", self.realm(), c.to_lowercase(), self.office.domain.to_lowercase()),
+            None => format!("{}{}", self.realm(), p.name),
+        }
+    }
+
+    /// "cifs/fs.corp.example", "FS$", "host/fs": the computer behind it.
+    fn computer_of(&self, service: &str) -> Option<String> {
+        if let Some(c) = service.strip_suffix('$') {
+            return Some(c.into());
+        }
+        let host = service.split('/').nth(1)?.split(':').next()?;
+        Some(host.split('.').next()?.into())
     }
 
     /// The key of a service of the domain: that of the computer it runs on.
     fn key_of(&self, ctx: &Ctx, service: &str) -> Option<Vec<u8>> {
-        let host = service.split('/').nth(1)?.split('.').next()?;
-        if host.eq_ignore_ascii_case(&Self::computer_name(&ctx.dev_name)) || service.split('/').nth(1)?.eq_ignore_ascii_case(&self.office.domain) {
+        let me = Self::computer_name(&ctx.dev_name);
+        let host = self.computer_of(service)?;
+        if host.eq_ignore_ascii_case(&me) || service.split('/').skip(1).any(|p| p.eq_ignore_ascii_case(&self.office.domain)) || service.eq_ignore_ascii_case("kadmin/changepw") {
             return Some(self.secret_key("self"));
         }
-        let c = self.office.computers.iter().find(|c| c.name.eq_ignore_ascii_case(host))?;
+        let c = self.office.computers.iter().find(|c| c.name.eq_ignore_ascii_case(&host))?;
         Some(self.computer_key(&c.name, &c.password))
+    }
+
+    /// Changing passwords (RFC 3244).
+    pub(crate) fn kpasswd(&mut self, ctx: &mut Ctx, b: &[u8]) -> Option<Vec<u8>> {
+        let (version, n) = (u16::from_be_bytes(b.get(2..4)?.try_into().ok()?), usize::from(u16::from_be_bytes(b.get(4..6)?.try_into().ok()?)));
+        let p = prove(&self.secret_key("self"), 11, self.unix(ctx), b.get(6..6 + n)?).ok()?;
+        let key = p.sub.clone().unwrap_or(p.session.clone());
+        let private = Fields::message(b.get(6 + n..)?, 21)?;
+        let part = Fields::message(&private.open(3, &key, 13)?, 28)?;
+        let data = part.get(0)?;
+        let (password, who) = if version == 1 {
+            (String::from_utf8_lossy(data).into_owned(), p.client.clone())
+        } else {
+            let f = Fields::read(data)?;
+            (f.text(0)?, f.name(1).unwrap_or(p.client.clone()))
+        };
+        let target = self.principal(&ctx.dev_name, &who);
+        let (code, text) = match &target {
+            None => (1u16, "no such account"),
+            Some(t) if !t.name.eq_ignore_ascii_case(&p.client) && !self.may_change(&p.client, &t.name) => (5, "access denied"),
+            Some(_) if password.is_empty() => (4, "the password is empty"),
+            Some(t) => {
+                self.change_password(ctx, &t.name, &crate::smb::ntlm::wide(&password));
+                (0, "")
+            }
+        };
+        let (r1, r2) = (self.fresh_key(), self.fresh_key());
+        let ap = app(15, &[at(0, num(5)), at(1, num(15)), at(2, sealed(&p.session, 12, &r1, &app(27, &[at(0, p.when.0), at(1, p.when.1)])))]);
+        let me = seq(&[at(0, num(2)), at(1, octets(&self.ifaces.iter().find_map(|i| i.addr).map_or([0; 4], |a| a.addr.octets())))]);
+        let mut v = vec![at(0, octets(&[&code.to_be_bytes(), text.as_bytes()].concat()))];
+        v.extend(p.authenticator.num(7).map(|n| at(3, num(n))));
+        v.push(at(4, me));
+        let private = app(21, &[at(0, num(5)), at(1, num(21)), at(3, sealed(&key, 13, &r2, &app(28, &v)))]);
+        let total = (6 + ap.len() + private.len()) as u16;
+        Some([&total.to_be_bytes()[..], &1u16.to_be_bytes(), &(ap.len() as u16).to_be_bytes(), &ap, &private].concat())
     }
 
     pub(crate) fn kdc_serve(&mut self, ctx: &mut Ctx, from: IpAddr, d: &mut Desk) -> Vec<AppAction> {
@@ -526,15 +710,36 @@ impl IpNode {
 
     /// Somebody shows a ticket: who it is, and the answer.
     pub(crate) fn kerberos_login(&mut self, ctx: &mut Ctx, token: &[u8]) -> Result<(Identity, Vec<u8>), String> {
-        let (m, _) = find(token).ok_or("わからないトークン")?;
+        self.kerberos_accept(ctx, token).map(|a| (a.who, a.reply))
+    }
+
+    /// The same, with what protects the messages that follow.
+    pub(crate) fn kerberos_accept(&mut self, ctx: &mut Ctx, token: &[u8]) -> Result<Accepted, String> {
+        let (m, bare) = ap_req(token).ok_or("わからないトークン")?;
         let key = self.service_key(&ctx.dev_name).ok_or("ドメインに参加していない")?;
         let p = prove(&key, 11, self.unix(ctx), m).map_err(reason)?;
-        let part = app(27, &[at(0, p.when.0), at(1, p.when.1)]);
-        let random = self.fresh_key();
-        let answer = app(15, &[at(0, num(5)), at(1, num(15)), at(2, sealed(&p.session, 12, &random, &part))]);
-        let k = p.sub.unwrap_or(p.session);
-        let id = Identity { name: p.client, groups: p.groups, key: k[..16].try_into().map_err(|_| "鍵")?, ..Default::default() };
-        Ok((id, gss(2, &answer)))
+        // delegate 1, mutual 2, sign 0x20, seal 0x10, for remote procedure calls 0x1000
+        let wants = p.authenticator.sub(3).filter(|s| s.num(0) == Some(0x8003)).and_then(|s| s.get(1).map(|c| crate::smb::u32at(c, 20))).unwrap_or(2);
+        let (dce, integrity) = (bare && wants & 0x1000 != 0, wants & 0x30 != 0);
+        let theirs = p.authenticator.num(7).unwrap_or(0) as u32;
+        let (mine, random, fresh) = (self.rand() >> 2, self.fresh_key(), self.fresh_key());
+        let mut part = vec![at(0, p.when.0), at(1, p.when.1)];
+        let mut k = p.sub.unwrap_or(p.session.clone());
+        let choose = integrity && wants & 2 != 0;
+        if choose {
+            k = fresh[..k.len()].to_vec();
+            part.push(at(2, a_key(&k)));
+        }
+        part.push(at(3, num(mine.into())));
+        let answer = app(15, &[at(0, num(5)), at(1, num(15)), at(2, sealed(&p.session, 12, &random, &app(27, &part)))]);
+        let reply = match bare {
+            _ if wants & 2 == 0 => vec![],
+            true => answer,
+            false => gss(2, &answer),
+        };
+        let seq = if wants & 2 == 0 { theirs } else { mine };
+        let who = Identity { name: p.client, groups: p.groups, key: k[..16].try_into().map_err(|_| "鍵")?, ..Default::default() };
+        Ok(Accepted { who, reply, dce, seal: wants & 0x10 != 0, guard: crate::gss::Guard::Krb { key: k, seq: [seq.into(), theirs.into()], subkey: choose } })
     }
 
     /// Prove with a ticket who we are. Also the key of the session.
@@ -734,11 +939,11 @@ impl IpNode {
     }
 }
 
-fn framed(b: &[u8]) -> Vec<u8> {
+pub(crate) fn framed(b: &[u8]) -> Vec<u8> {
     [&(b.len() as u32).to_be_bytes(), b].concat()
 }
 
-fn next(rx: &mut Vec<u8>) -> Option<Vec<u8>> {
+pub(crate) fn next(rx: &mut Vec<u8>) -> Option<Vec<u8>> {
     let n = u32::from_be_bytes(rx.get(..4)?.try_into().unwrap()) as usize;
     (rx.len() >= n + 4).then(|| rx.drain(..n + 4).skip(4).collect())
 }

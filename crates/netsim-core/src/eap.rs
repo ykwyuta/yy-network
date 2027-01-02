@@ -129,6 +129,11 @@ fn des(key7: &[u8], data: &[u8]) -> [u8; 8] {
     block.into()
 }
 
+/// A hash of a password encrypted with another one (MS-SAMR 2.2.11.1.1).
+pub(crate) fn des_hash(data: &[u8; 16], key: &[u8; 16]) -> [u8; 16] {
+    [des(&key[..7], &data[..8]), des(&key[7..14], &data[8..])].concat().try_into().unwrap()
+}
+
 fn nt_hash(password: &str) -> [u8; 16] {
     Md4::digest(password.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>()).into()
 }

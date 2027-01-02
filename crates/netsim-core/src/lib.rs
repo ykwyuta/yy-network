@@ -23,6 +23,12 @@
 //! simulated NAT router.
 
 pub mod acl;
+pub(crate) mod ad;
+pub(crate) mod adrpc;
+pub(crate) mod gss;
+pub(crate) mod ldap;
+pub(crate) mod ndr;
+pub mod rpc;
 pub mod addr;
 pub mod apps;
 pub mod bridge;

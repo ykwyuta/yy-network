@@ -230,6 +230,64 @@ pub(crate) fn vpn() -> Network {
     n
 }
 
+/// A domain that a real Windows PC can join: it comes in with WireGuard
+/// through the one port of the internet device.
+pub(crate) fn domain() -> Network {
+    const DC: &str = "192.168.10.10";
+    let mut n = Network::new();
+    let net = n.dev(Internet, "インターネット", 480.0, 60.0);
+    n.addr(net, 0, "203.0.113.1/24");
+    n.ip_mut(net).unwrap().bridge = vec![crate::bridge::BridgeMapping { protocol: crate::nat::NatProto::Udp, bind_all: true, listen_port: 51820, target_ip: ip("203.0.113.2"), target_port: 51820, enabled: true }];
+    let gw = n.dev(VpnGateway, "VPN-GW", 480.0, 180.0);
+    n.addr(gw, 0, "203.0.113.2/24");
+    n.addr(gw, 2, "192.168.10.1/24");
+    n.link(gw, 0, net, 0);
+    let node = n.ip_mut(gw).unwrap();
+    node.set_default_gateway(Some(ip("203.0.113.1")));
+    // (real keys: this one is open to the network the tool runs in)
+    let w = WireGuard { peers: vec![WgPeer { name: "実機のPC".into(), allowed: vec![cidr("10.9.0.2/32")], ..Default::default() }], ..Default::default() };
+    let name = node.add_tunnel(TunnelKind::WireGuard(Box::new(w)), ip("0.0.0.0"));
+    let i = node.iface_by_name(&name).unwrap();
+    node.ifaces[i].addr = Some(cidr("10.9.0.1/24"));
+    let sw = n.dev(Switch, "SW1", 480.0, 300.0);
+    n.link(sw, 0, gw, 2);
+    let mut all = vec![];
+    for (k, (t, name, a)) in [(DirectoryServer, "DC1", DC), (FileServer, "FS1", "192.168.10.20"), (Pc, "PC-suzuki", "192.168.10.101")].into_iter().enumerate() {
+        let d = host(&mut n, t, name, (300.0 + 180.0 * k as f32, 430.0), &format!("{a}/24"), "192.168.10.1");
+        n.link(d, 0, sw, 1 + k);
+        let node = n.ip_mut(d).unwrap();
+        node.dns_server = Some(ip(DC));
+        node.manage.real_time = true;
+        node.office.domain = "corp.example".into();
+        if k > 0 {
+            node.office.directory_server = Some(ip(DC));
+        }
+        all.push(d);
+    }
+    let dc = n.ip_mut(all[0]).unwrap();
+    let person = |name: &str, full: &str, groups: &[&str]| Account { name: name.into(), password: format!("Pw-{name}-1"), full_name: full.into(), groups: groups.iter().map(|g| (*g).into()).collect(), ..Default::default() };
+    dc.office.accounts = vec![person("administrator", "管理者", &["Domain Admins"]), person("sato", "佐藤 花子", &["sales"]), person("suzuki", "鈴木 一郎", &["dev"])];
+    dc.office.computers = vec![crate::desk::Computer { name: "FS1".into(), password: "fs1-machine-password".into(), ..Default::default() }];
+    dc.office.policies = vec![
+        Policy { name: "Welcome".into(), message: "このPCは仮想ネットワークのドメインで管理されています".into(), ..Default::default() },
+        Policy { name: "Sales drives".into(), groups: vec!["sales".into()], drives: vec!["S: //fs1.corp.example/sales".into()], ..Default::default() },
+    ];
+    dc.manage.ntp_server = true;
+    dc.dns_zones.push("corp.example".into());
+    dc.dns_updates = true;
+    dc.dns_records.push(DnsRecord::a("fs1.corp.example", ip("192.168.10.20")));
+    let f = n.ip_mut(all[1]).unwrap();
+    f.office.smb = true;
+    f.office.machine_password = "fs1-machine-password".into();
+    f.office.shares = vec![Share { name: "sales".into(), path: "sales".into(), allowed: vec!["sales".into()], ..Default::default() }, Share { name: "public".into(), path: "public".into(), ..Default::default() }];
+    f.linux.files.insert("sales/plan.txt".into(), "4月: 新しいお客様を10社訪問する\r\n".into());
+    f.linux.files.insert("public/welcome.txt".into(), "このファイルは仮想ネットワークの中のサーバにあります\r\n".into());
+    let o = &mut n.ip_mut(all[2]).unwrap().office;
+    (o.user, o.password) = ("suzuki".into(), "Pw-suzuki-1".into());
+    rapid(&mut n);
+    n
+}
+
 /// One L2 network in two places, over a routed network.
 pub(crate) fn vxlan() -> Network {
     let mut n = Network::new();
@@ -439,7 +497,7 @@ pub(crate) fn company() -> Network {
         name: name.into(), password: format!("pw-{name}"), full_name: full.into(), groups: vec![group.into()], vlan, disabled: false,
     };
     o.office.accounts = vec![person("tanaka", "田中", "営業部", Some(10)), person("suzuki", "鈴木", "開発部", Some(20)), person("admin", "管理者", "管理者", None)];
-    o.office.computers = vec![crate::desk::Computer { name: "FILES".into(), password: "files-machine-password".into() }];
+    o.office.computers = vec![crate::desk::Computer { name: "FILES".into(), password: "files-machine-password".into(), ..Default::default() }];
     o.office.policies = vec![
         Policy { name: "営業部".into(), groups: vec!["営業部".into()], drives: vec!["S: //files.corp.example/sales".into()], ..Default::default() },
         Policy { name: "全員".into(), message: "社内のファイルは共有フォルダに保存してください".into(), secure: true, ..Default::default() },

@@ -24,6 +24,8 @@ pub(crate) struct Crypto {
     hello: [u8; 64],
     login: [u8; 64],
     signing: Option<Key16>,
+    /// For secrets inside remote procedure calls.
+    pub app: Key16,
     out: Key16,
     inn: Key16,
     nonce: u64,
@@ -50,7 +52,7 @@ impl Default for Crypto {
 
 impl Crypto {
     pub fn new(server: bool) -> Crypto {
-        Crypto { dialect: 0x210, cipher: 0, server, hello: [0; 64], login: [0; 64], signing: None, out: [0; 16], inn: [0; 16], nonce: 0, on: false }
+        Crypto { dialect: 0x210, cipher: 0, server, hello: [0; 64], login: [0; 64], signing: None, app: [0; 16], out: [0; 16], inn: [0; 16], nonce: 0, on: false }
     }
     pub fn said_hello(&mut self, b: &[u8]) {
         chain(&mut self.hello, b);
@@ -79,6 +81,11 @@ impl Crypto {
             _ => (kdf(key, b"SMB2AESCCM\0", b"ServerOut\0"), kdf(key, b"SMB2AESCCM\0", b"ServerIn \0")),
         };
         (self.out, self.inn) = if self.server { (mine, yours) } else { (yours, mine) };
+        self.app = match self.dialect {
+            0x311 => kdf(key, b"SMBAppKey\0", &self.login),
+            0x300.. => kdf(key, b"SMB2APP\0", b"SmbRpc\0"),
+            _ => *key,
+        };
         self.signing = Some(match self.dialect {
             0x311 => kdf(key, b"SMBSigningKey\0", &self.login),
             0x300.. => kdf(key, b"SMB2AESCMAC\0", b"SmbSign\0"),
@@ -213,59 +220,6 @@ pub(crate) struct ShareInfo {
     pub kind: u32,
 }
 
-/// The answer of the pipe `srvsvc`.
-pub(crate) fn srvsvc(b: &[u8], shares: &[ShareInfo]) -> Vec<u8> {
-    let call = u32at(b, 12);
-    match b.get(2) {
-        Some(11 | 14) => {
-            let n = b.get(24).copied().unwrap_or(0);
-            let mut r = [&4280u16.to_le_bytes()[..], &4280u16.to_le_bytes(), &0x5959u32.to_le_bytes(), &13u16.to_le_bytes(), b"\\PIPE\\srvsvc\0"].concat();
-            r.resize((r.len() + 16).next_multiple_of(4) - 16, 0);
-            r.extend([n, 0, 0, 0]);
-            let mut at = 28;
-            for _ in 0..n {
-                let m = usize::from(b.get(at + 2).copied().unwrap_or(0));
-                let good = b.get(at + 4..at + 24) == Some(&SRVSVC) && (0..m).any(|i| b.get(at + 24 + 20 * i..at + 44 + 20 * i) == Some(&NDR));
-                if good {
-                    r.extend([0; 4]);
-                    r.extend(NDR);
-                } else {
-                    r.extend([2, 0, 2, 0]); // refused: transfer syntaxes not supported
-                    r.extend([0; 20]);
-                }
-                at += 24 + 20 * m;
-            }
-            rpc(if b[2] == 11 { 12 } else { 15 }, call, &r)
-        }
-        Some(0) if u16at(b, 22) == SHARE_ENUM => {
-            let n = shares.len() as u32;
-            let mut s = vec![];
-            for v in [1, 1, 0x2_0000, n, 0x2_0004, n] {
-                s.extend(u32::to_le_bytes(v));
-            }
-            for (i, x) in shares.iter().enumerate() {
-                for v in [0x3_0000 + 8 * i as u32, x.kind, 0x3_0004 + 8 * i as u32] {
-                    s.extend(v.to_le_bytes());
-                }
-            }
-            shares.iter().for_each(|x| {
-                string(&mut s, &x.name);
-                string(&mut s, &x.comment);
-            });
-            for v in [n, 0, 0] {
-                s.extend(u32::to_le_bytes(v));
-            }
-            let mut r = (s.len() as u32).to_le_bytes().to_vec();
-            r.extend(&b[20..22]);
-            r.extend([0, 0]);
-            r.extend(s);
-            rpc(2, call, &r)
-        }
-        // no such operation
-        _ => rpc(3, call, &[&32u32.to_le_bytes()[..], &[0; 4], &0x1c01_0002u32.to_le_bytes(), &[0; 4]].concat()),
-    }
-}
-
 pub(crate) fn bind() -> Vec<u8> {
     rpc(11, 1, &[&4280u16.to_le_bytes()[..], &4280u16.to_le_bytes(), &[0; 4], &[1, 0, 0, 0], &[0, 0, 1, 0], &SRVSVC, &NDR].concat())
 }
@@ -330,14 +284,5 @@ mod tests {
             m[80] = 1;
             assert!(!s.genuine(&m));
         }
-    }
-
-    #[test]
-    fn shares_by_rpc() {
-        let list = [ShareInfo { name: "docs".into(), comment: "共有".into(), kind: 0 }, ShareInfo { name: "IPC$".into(), comment: String::new(), kind: 0x8000_0003 }];
-        assert_eq!(srvsvc(&bind(), &list)[2], 12);
-        let got = read_shares(&srvsvc(&ask_shares("fs"), &list)).unwrap();
-        assert_eq!(got.len(), 2);
-        assert_eq!((got[0].name.as_str(), got[0].comment.as_str(), got[1].kind), ("docs", "共有", 0x8000_0003));
     }
 }
