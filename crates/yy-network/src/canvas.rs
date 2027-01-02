@@ -1,3 +1,4 @@
+use crate::labels::{Block, Labels};
 use crate::app::{Selection, Tool, YyApp};
 use crate::lock;
 use crate::util;
@@ -133,6 +134,7 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     let clicked_world = |p: Pos2| view.s2w(p);
     let shared = app.shared.clone();
     let mut s = lock(&shared);
+    let running = s.running;
     let net = &mut s.net;
     let now = net.rt.now;
     // A lifted finger sends the release and "pointer gone" together, which
@@ -388,7 +390,9 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
 
     // ---------------- drawing ----------------
     let visible = rect.expand(80.0);
-    draw_wireless(&painter, net, app.selected, &path_links, &to_screen, zoom, ts);
+    let bands = draw_wireless(&painter, net, app.selected, &path_links, &to_screen, zoom);
+    // text is placed when everything else is known: (places, text, colour, important)
+    let mut cable_texts: Vec<(Vec<Pos2>, String, Color32, bool)> = vec![];
     for l in net.links.values() {
         let (Some(da), Some(db)) = (net.devices.get(&l.a.0), net.devices.get(&l.b.0)) else { continue };
         let a = to_screen(da.pos);
@@ -413,21 +417,25 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         } else {
             painter.extend(Shape::dashed_line(&[a, b], Stroke::new(width, color), 8.0, 6.0));
         }
+        let chosen = selected || hovered_link == Some(l.id);
+        // along the cable, on either side, up to its middle
+        let beside = |end: Pos2, dir: egui::Vec2, side: f32| -> Vec<Pos2> {
+            let n = vec2(-dir.y, dir.x);
+            let half = a.distance(b) / 2.0;
+            (0..8).map(|k| R * zoom + 18.0 + 15.0 * k as f32).take_while(|t| *t < half)
+                .flat_map(|t| [side, -side].map(|s| end + dir * t + n * vec2(16.0, 9.0).dot(n.abs()) * s)).collect()
+        };
         // port labels
         if app.show_labels && zoom > 0.6 / ts {
             let dir = (b - a).normalized();
-            let n = vec2(-dir.y, dir.x) * 9.0;
-            let pa = a + dir * (R * zoom + 18.0) + n;
-            let pb = b - dir * (R * zoom + 18.0) + n;
-            let f = FontId::proportional(10.0 * ts);
             let pc = Color32::from_gray(90);
-            painter.text(pa, Align2::CENTER_CENTER, &da.ports[l.a.1].name, f.clone(), pc);
-            painter.text(pb, Align2::CENTER_CENTER, &db.ports[l.b.1].name, f, pc);
+            cable_texts.push((beside(a, dir, 1.0), da.ports[l.a.1].name.clone(), pc, chosen));
+            cable_texts.push((beside(b, -dir, -1.0), db.ports[l.b.1].name.clone(), pc, chosen));
         }
         // port state dots (STP state on switches)
         let dir = (b - a).normalized();
         let n = vec2(-dir.y, dir.x) * 10.0;
-        for (pt, out, dev, port) in [(a + dir * R * zoom, dir, da, l.a.1), (b - dir * R * zoom, -dir, db, l.b.1)] {
+        for (pt, out, dev, port, end, side) in [(a + dir * R * zoom, dir, da, l.a.1, a, -1.0), (b - dir * R * zoom, -dir, db, l.b.1, b, 1.0)] {
             let up = dev.ports[port].enabled && l.up;
             let mut col = if up { Color32::from_rgb(40, 180, 80) } else { Color32::from_rgb(220, 60, 60) };
             let mut role = "";
@@ -451,7 +459,7 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             }
             painter.circle_filled(pt, 3.5, col);
             if !role.is_empty() && zoom > 0.6 / ts {
-                painter.text(pt + out * 30.0 - n * 1.1, Align2::CENTER_CENTER, role, FontId::proportional(10.0 * ts), col);
+                cable_texts.push((beside(end, out, side), role.into(), col, chosen));
             }
         }
     }
@@ -475,62 +483,6 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         let sel = app.selected == Selection::Device(d.id) || app.connect_from == Some(d.id);
         let hov = hovered_dev == Some(d.id);
         draw_device(&painter, c, R * zoom, d.dtype, sel, hov);
-        let badge = |txt: &str, col: Color32, k: f32| {
-            let at = c + vec2(R * zoom * 0.9, -R * zoom * 0.95 + k * 15.0 * ts);
-            let gal = painter.layout_no_wrap(txt.to_string(), FontId::proportional(9.5 * ts), Color32::WHITE);
-            let rect = egui::Rect::from_min_size(at, gal.size()).expand2(vec2(3.0, 1.0));
-            painter.rect_filled(rect, 3.0, col);
-            painter.galley(at, gal, Color32::WHITE);
-        };
-        let stp_root = d.switch.as_ref().and_then(|s| s.stp_instance(app.stp_vlan).filter(|i| s.stp.enabled && i.is_root() && i.has_peers()));
-        if stp_root.is_some() {
-            badge("ROOT", Color32::from_rgb(150, 110, 70), 0.0);
-        }
-        if let Some(ip) = d.ip.as_ref().filter(|i| i.ospf.enabled) {
-            let full = ip.rt.ospf.neighbors.values().filter(|n| n.state == NbrState::Full).count();
-            badge(&format!("OSPF {full}"), util::proto_color(netsim_core::packet::ProtoClass::Ospf), 0.0);
-        }
-        if d.ip.as_ref().map(|i| i.services.dns).unwrap_or(false) {
-            badge("DNS", util::proto_color(netsim_core::packet::ProtoClass::Dns), 1.0);
-        }
-        if d.ip.as_ref().is_some_and(|i| !i.netfilter.is_empty() || !i.linux.v6.is_empty()) {
-            badge("iptables", util::layer_color(netsim_core::Layer::Acl), 2.0);
-        }
-        for (k, (text, color)) in equipment_badges(d).into_iter().enumerate() {
-            badge(&text, color, k as f32);
-        }
-        painter.text(
-            c + vec2(0.0, R * zoom + 4.0),
-            Align2::CENTER_TOP,
-            &d.name,
-            FontId::proportional(13.0 * ts * zoom.clamp(0.7, 1.3)),
-            Color32::from_gray(30),
-        );
-        if app.show_labels && zoom > 0.6 / ts {
-            if let Some(ip) = &d.ip {
-                let mut y = R * zoom + 20.0 * ts * zoom.clamp(0.7, 1.3);
-                let mut shown = 0;
-                for i in &ip.ifaces {
-                    if shown >= 3 {
-                        break;
-                    }
-                    let txt = match (i.addr, i.dhcp_client) {
-                        (Some(a), _) => a.to_string(),
-                        (None, true) if i.enabled => "DHCP…".into(),
-                        _ => continue,
-                    };
-                    painter.text(
-                        c + vec2(0.0, y),
-                        Align2::CENTER_TOP,
-                        txt,
-                        FontId::monospace(10.5 * ts),
-                        Color32::from_rgb(40, 90, 160),
-                    );
-                    y += 13.0 * ts;
-                    shown += 1;
-                }
-            }
-        }
     }
 
     // packets on top
@@ -540,15 +492,6 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         let r = if sel { 8.5 } else { 6.5 };
         painter.circle_filled(*p, r, col);
         painter.circle_stroke(*p, r, Stroke::new(if sel { 2.5 } else { 1.2 }, if sel { Color32::BLACK } else { Color32::WHITE }));
-        if zoom > 0.8 && (packets.len() <= 128 || sel || hovered_packet == Some(*id)) {
-            painter.text(
-                *p + vec2(0.0, -r - 2.0),
-                Align2::CENTER_BOTTOM,
-                util::proto_label(*class),
-                FontId::proportional(9.5 * ts),
-                col.gamma_multiply(0.9),
-            );
-        }
     }
 
     // tooltip
@@ -562,8 +505,16 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         }
     } else if let Some(d) = hovered_dev {
         let dev = &net.devices[&d];
-        let txt = format!("{} ({})  ポート {}", dev.name, dev.dtype.label(), dev.ports.len());
+        let mut txt = format!("{} ({})  ポート {}", dev.name, dev.dtype.label(), dev.ports.len());
+        for i in dev.ip.iter().flat_map(|ip| &ip.ifaces) {
+            if let Some(a) = i.addr {
+                txt += &format!("\n{}  {a}", i.name);
+            }
+        }
         resp.clone().on_hover_text_at_pointer(txt);
+    } else if let Some(l) = hovered_link.and_then(|l| net.links.get(&l)) {
+        let end = |(d, p): (DeviceId, usize)| net.devices.get(&d).map_or(String::new(), |d| format!("{} {}", d.name, d.ports[p].name));
+        resp.clone().on_hover_text_at_pointer(format!("{} ⇄ {}", end(l.a), end(l.b)));
     }
 
     // dropped frames recently: small red X at the receiving end
@@ -577,7 +528,11 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         .filter_map(|t| net.devices.get(&t.to.0).map(|d| to_screen(d.pos)))
         .collect();
     for p in recent {
-        painter.text(p + vec2(R * zoom, -R * zoom), Align2::CENTER_CENTER, "✖", FontId::proportional(14.0), Color32::RED);
+        let arm = 7.0;
+        for d in [vec2(arm, arm), vec2(arm, -arm)] {
+            painter.line_segment([p - d, p + d], Stroke::new(6.0, Color32::WHITE));
+            painter.line_segment([p - d, p + d], Stroke::new(3.0, Color32::RED));
+        }
     }
 
     // hint overlay
@@ -592,9 +547,10 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         Tool::Wall => Some(format!("ドラッグで壁を描く ({cancel})")),
         Tool::Select => None,
     };
+    let mut labels = Labels::new(&painter, rect);
     if let Some(h) = hint {
         let r = painter.text(rect.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, &h, FontId::proportional(14.0), Color32::from_rgb(30, 80, 160));
-        let _ = r;
+        labels.block(r);
     }
     if net.devices.is_empty() {
         painter.text(
@@ -605,9 +561,57 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             Color32::from_gray(120),
         );
     }
-    if !s.running {
-        painter.text(rect.right_top() + vec2(-12.0, 10.0), Align2::RIGHT_TOP, "⏸ 一時停止中", FontId::proportional(15.0), Color32::from_rgb(200, 80, 40));
+    if !running {
+        let r = painter.text(rect.right_top() + vec2(-12.0, 10.0), Align2::RIGHT_TOP, "⏸ 一時停止中", FontId::proportional(15.0), Color32::from_rgb(200, 80, 40));
+        labels.block(r);
     }
+
+    // ---------------- text ----------------
+    let r = R * zoom;
+    let mut shown: Vec<&Device> = net.devices.values().filter(|d| rect.expand(r).contains(to_screen(d.pos))).collect();
+    for d in &shown {
+        labels.block(Rect::from_center_size(to_screen(d.pos), egui::Vec2::splat(2.0 * r)));
+    }
+    // what somebody is looking at comes first
+    let important = |d: &Device| app.selected == Selection::Device(d.id) || hovered_dev == Some(d.id);
+    shown.sort_by_key(|d| !important(d));
+    let scale = ts * zoom.clamp(0.7, 1.3);
+    let blocks = shown.iter().map(|d| {
+        let mut lines = vec![labels.line(&d.name, FontId::proportional(13.0 * scale), Color32::from_gray(30), None)];
+        if app.show_labels && zoom > 0.6 / ts {
+            let addresses = d.ip.iter().flat_map(|ip| &ip.ifaces).filter_map(|i| match (i.addr, i.dhcp_client) {
+                (Some(a), _) => Some(a.to_string()),
+                (None, true) if i.enabled => Some("DHCP…".into()),
+                _ => None,
+            });
+            lines.extend(addresses.take(3).map(|a| labels.line(a, FontId::monospace(10.5 * ts), Color32::from_rgb(40, 90, 160), None)));
+        }
+        Block { centre: to_screen(d.pos), lines }
+    }).collect();
+    labels.names(r, blocks);
+    for d in &shown {
+        let lines = device_badges(d, app.stp_vlan).into_iter()
+            .map(|(text, color)| labels.line(text, FontId::proportional(9.5 * ts), Color32::WHITE, Some(color))).collect();
+        labels.badges(to_screen(d.pos), r, lines);
+    }
+    cable_texts.sort_by_key(|t| !t.3);
+    for (places, text, color, _) in cable_texts {
+        let line = labels.line(text, FontId::proportional(10.0 * ts), color, None);
+        labels.at(places, line);
+    }
+    for (places, text, color) in bands {
+        let line = labels.line(text, FontId::proportional(10.0 * ts), color, None);
+        labels.at(places, line);
+    }
+    for (id, p, class) in &packets {
+        let sel = app.selected_trace == Some(*id);
+        if zoom > 0.8 && (packets.len() <= 128 || sel || hovered_packet == Some(*id)) {
+            let line = labels.line(util::proto_label(*class), FontId::proportional(9.5 * ts), util::proto_color(*class).gamma_multiply(0.9), None);
+            let d = if sel { 18.0 } else { 16.0 } * ts;
+            labels.at([vec2(0.0, -d), vec2(0.0, d), vec2(2.0 * d, 0.0), vec2(-2.0 * d, 0.0)].map(|v| *p + v), line);
+        }
+    }
+    labels.paint();
     if app.tool == Tool::Wall {
         egui::Area::new(egui::Id::unique("wall-material")).fixed_pos(rect.left_top() + vec2(10.0, 32.0)).constrain_to(rect).show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
@@ -737,9 +741,11 @@ fn signal_color(dbm: f32) -> Color32 {
     }
 }
 
-/// Reach of the access points, and who is connected where.
-fn draw_wireless(p: &egui::Painter, net: &netsim_core::Network, selected: Selection, path: &HashSet<u32>, to_screen: &impl Fn([f32; 2]) -> Pos2, zoom: f32, ts: f32) {
+/// Reach of the access points, and who is connected where. Returns the names
+/// of the bands: (places, text, colour).
+fn draw_wireless(p: &egui::Painter, net: &netsim_core::Network, selected: Selection, path: &HashSet<u32>, to_screen: &impl Fn([f32; 2]) -> Pos2, zoom: f32) -> Vec<(Vec<Pos2>, &'static str, Color32)> {
     use netsim_core::wifi;
+    let mut names = vec![];
     let chosen = match selected {
         Selection::Device(id) => net.devices.get(&id),
         _ => None,
@@ -773,9 +779,10 @@ fn draw_wireless(p: &egui::Painter, net: &netsim_core::Network, selected: Select
                 fan.add_triangle(0, k + 1, (k + 1) % RAYS + 1);
             }
             p.add(Shape::mesh(fan));
-            let low = edge.iter().copied().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or(c);
+            // on the line: the lowest point first, then all around
+            let low = edge.iter().enumerate().max_by(|a, b| a.1.y.total_cmp(&b.1.y)).map_or(0, |x| x.0);
+            names.push(((0..RAYS as usize).step_by(10).map(|k| edge[(low + k) % edge.len()]).collect(), r.band.name(), blue));
             p.add(Shape::closed_line(edge, Stroke::new(1.2, blue.gamma_multiply(0.6))));
-            p.text(low, Align2::CENTER_BOTTOM, r.band.name(), FontId::proportional(10.0 * ts), blue);
         }
     }
     for d in net.devices.values() {
@@ -787,6 +794,29 @@ fn draw_wireless(p: &egui::Painter, net: &netsim_core::Network, selected: Select
         let line = [to_screen(ap.pos), to_screen(d.pos)];
         p.extend(Shape::dashed_line(&line, stroke, 3.0, 5.0));
     }
+    names
+}
+
+/// What a device does besides the usual: (text, colour).
+fn device_badges(d: &Device, stp_vlan: u16) -> Vec<(String, Color32)> {
+    use netsim_core::packet::ProtoClass;
+    let mut v = vec![];
+    if d.switch.as_ref().and_then(|s| s.stp_instance(stp_vlan).filter(|i| s.stp.enabled && i.is_root() && i.has_peers())).is_some() {
+        v.push(("ROOT".into(), Color32::from_rgb(150, 110, 70)));
+    }
+    v.extend(equipment_badges(d));
+    let Some(ip) = &d.ip else { return v };
+    if ip.ospf.enabled {
+        let full = ip.rt.ospf.neighbors.values().filter(|n| n.state == NbrState::Full).count();
+        v.push((format!("OSPF {full}"), util::proto_color(ProtoClass::Ospf)));
+    }
+    if ip.services.dns {
+        v.push(("DNS".into(), util::proto_color(ProtoClass::Dns)));
+    }
+    if !ip.netfilter.is_empty() || !ip.linux.v6.is_empty() {
+        v.push(("iptables".into(), util::layer_color(netsim_core::Layer::Acl)));
+    }
+    v
 }
 
 /// What the special equipment is doing: (text, colour), three at most.
@@ -1042,6 +1072,56 @@ mod tests {
         assert_eq!(lock(&shared).net.devices[&id].pos, [185.0, 180.0]);
         assert_eq!(app.selected, Selection::Device(id));
         assert_eq!(app.pan, egui::Vec2::ZERO);
+    }
+
+    /// No text in the picture may cover another one, in any sample, at any size.
+    #[test]
+    fn labels_never_overlap() {
+        fn texts(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match s {
+                Shape::Text(t) => out.push((t.galley.text().into(), Rect::from_min_size(t.pos, t.galley.size()))),
+                Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let check = |name: &str| {
+            let mut net = netsim_core::presets::build(name);
+            net.start_dhcp_clients();
+            net.advance_to(20 * netsim_core::SEC);
+            let ids: Vec<_> = net.devices.keys().copied().collect();
+            let shared = Arc::new(Mutex::new(Shared { net, running: false, speed: 1.0, skip_idle: true, bridge_on: false }));
+            for (size, touch) in [(vec2(830.0, 560.0), false), (vec2(412.0, 780.0), true)] {
+                for selected in [None, ids.first(), ids.last()] {
+                    let ctx = egui::Context::default();
+                    let mut app = YyApp::with_context(&ctx, shared.clone());
+                    (app.fit_request, app.touch_style, app.compact, app.portrait, app.auto_rotate) = (true, touch, touch, touch, touch);
+                    app.selected = selected.map_or(Selection::None, |d| Selection::Device(*d));
+                    let mut found = vec![];
+                    for _ in 0..2 {
+                        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+                        let mut out = ctx.run_ui(input, |ui| {
+                            egui::CentralPanel::no_frame().show(ui, |ui| show(&mut app, ui));
+                        });
+                        found.clear();
+                        out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+                        out.textures_delta.clear();
+                    }
+                    for (k, (a, ra)) in found.iter().enumerate() {
+                        for (b, rb) in &found[k + 1..] {
+                            assert!(!ra.shrink(0.5).intersects(rb.shrink(0.5)), "{name} {size:?}: {a} / {b}");
+                        }
+                    }
+                    for d in lock(&shared).net.devices.values() {
+                        assert!(found.iter().any(|f| f.0 == d.name), "{name} {size:?}: {} has no name", d.name);
+                    }
+                }
+            }
+        };
+        std::thread::scope(|t| {
+            for part in netsim_core::presets::PRESETS.chunks(netsim_core::presets::PRESETS.len().div_ceil(4)) {
+                t.spawn(move || part.iter().for_each(|p| check(p.0)));
+            }
+        });
     }
 
     #[test]

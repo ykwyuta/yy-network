@@ -9,6 +9,7 @@ pub mod files;
 mod inspector;
 mod iptables;
 mod lab;
+mod labels;
 mod route_view;
 mod terminal;
 mod trace_view;
