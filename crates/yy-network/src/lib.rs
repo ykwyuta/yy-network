@@ -4,6 +4,7 @@
 
 pub mod app;
 mod canvas;
+mod equipment;
 pub mod files;
 mod inspector;
 mod iptables;

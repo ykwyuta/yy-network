@@ -479,6 +479,9 @@ impl IpNode {
     }
 
     pub(crate) fn queue6(&mut self, ctx: &mut Ctx, hit: RouteHit6, p: Ipv6Packet) {
+        if self.tunnel_of(hit.iface).is_some() {
+            return self.emit(ctx, hit.iface, MacAddr::ZERO, EtherPayload::Ipv6(p));
+        }
         let key = (hit.iface, hit.next_hop);
         if let Some(&(mac, updated)) = self.rt.ipv6.neighbors.get(&key) {
             if ctx.now.saturating_sub(updated) < NEIGHBOR_LIFETIME {

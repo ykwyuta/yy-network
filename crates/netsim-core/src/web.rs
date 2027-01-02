@@ -18,7 +18,7 @@ const HEADER_LIMIT: usize = 16 * 1024;
 const OUTPUT_LIMIT: usize = 16 * 1024;
 const TIMEOUT: SimTime = 30 * SEC;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct WebRequest {
     pub host: String,
     pub port: u16,
@@ -26,9 +26,37 @@ pub struct WebRequest {
     pub https: bool,
     pub head: bool,
     pub include_headers: bool,
+    /// Sent with POST.
+    pub body: Option<Vec<u8>>,
+    /// Extra header lines.
+    pub headers: Vec<String>,
+    /// Ask this proxy (host, port) instead of the server.
+    pub proxy: Option<(String, u16)>,
+    /// "name:password" for the proxy.
+    pub proxy_user: Option<String>,
+}
+
+/// "host:port" of a proxy, with or without "http://".
+pub fn parse_proxy(s: &str) -> Option<(String, u16)> {
+    let s = s.trim().trim_start_matches("http://").trim_end_matches('/');
+    let (host, port) = s.rsplit_once(':').map_or(Some((s, crate::proxy::PROXY_PORT)), |(h, p)| Some((h, p.parse().ok()?)))?;
+    (!host.is_empty()).then(|| (host.to_string(), port))
 }
 
 impl WebRequest {
+    /// The machine to connect to: the proxy or the server itself.
+    pub(crate) fn connect_to(&self) -> (String, u16) {
+        self.proxy.clone().unwrap_or_else(|| (self.host.clone(), self.port))
+    }
+
+    fn proxy_auth(&self) -> String {
+        self.proxy_user.as_ref().map(|u| format!("Proxy-Authorization: Basic {}\r\n", crate::proxy::base64(u.as_bytes()))).unwrap_or_default()
+    }
+
+    fn connect_request(&self) -> Vec<u8> {
+        format!("CONNECT {0}:{1} HTTP/1.1\r\nHost: {0}:{1}\r\n{2}\r\n", self.host, self.port, self.proxy_auth()).into_bytes()
+    }
+
     pub fn parse(value: &str) -> Result<Self, String> {
         if value.bytes().any(|b| b.is_ascii_control()) {
             return Err("URL に制御文字が含まれています".into());
@@ -58,8 +86,7 @@ impl WebRequest {
             path,
             https,
             port: url.port().unwrap_or(default_port),
-            head: false,
-            include_headers: false,
+            ..Default::default()
         })
     }
 
@@ -68,7 +95,7 @@ impl WebRequest {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let method = if self.head { "HEAD" } else { "GET" };
+        let method = self.method();
         let mut authority = match self.host.parse::<IpAddr>() {
             Ok(IpAddr::V6(a)) => format!("[{a}]"),
             _ => self.host.clone(),
@@ -76,7 +103,36 @@ impl WebRequest {
         if self.port != if self.https { HTTPS_PORT } else { HTTP_PORT } {
             authority.push_str(&format!(":{}", self.port));
         }
-        format!("{method} {} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: yy-network\r\nConnection: close\r\n\r\n", self.path).into_bytes()
+        let plain_proxy = self.proxy.is_some() && !self.https;
+        let target = if plain_proxy { format!("http://{authority}{}", self.path) } else { self.path.clone() };
+        let mut h = format!("{method} {target} HTTP/1.1\r\nHost: {authority}\r\n");
+        let given = |n: &str| self.headers.iter().any(|h| h.to_ascii_lowercase().starts_with(n));
+        if !given("user-agent:") {
+            h.push_str("User-Agent: yy-network\r\n");
+        }
+        for x in &self.headers {
+            h.push_str(&format!("{x}\r\n"));
+        }
+        if plain_proxy {
+            h.push_str(&self.proxy_auth());
+        }
+        if let Some(b) = &self.body {
+            h.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        h.push_str("Connection: close\r\n\r\n");
+        let mut h = h.into_bytes();
+        h.extend_from_slice(self.body.as_deref().unwrap_or_default());
+        h
+    }
+
+    fn method(&self) -> &'static str {
+        if self.head {
+            "HEAD"
+        } else if self.body.is_some() {
+            "POST"
+        } else {
+            "GET"
+        }
     }
 }
 
@@ -109,6 +165,8 @@ pub struct WebConnection {
     tls_ready: bool,
     tls_peer_closed: bool,
     finished: bool,
+    /// Bytes of the proxy's answer to CONNECT, until it is complete.
+    connecting: Option<Vec<u8>>,
 }
 
 impl WebConnection {
@@ -155,7 +213,8 @@ impl WebConnection {
         } else {
             None
         };
-        Ok(Self::new(
+        let connecting = (request.https && request.proxy.is_some()).then(Vec::new);
+        let mut web = Self::new(
             Role::Client {
                 request,
                 output,
@@ -164,7 +223,9 @@ impl WebConnection {
             },
             tls,
             ctx.now,
-        ))
+        );
+        web.connecting = connecting;
+        Ok(web)
     }
 
     fn new(role: Role, mut tls: Option<Connection>, now: SimTime) -> Self {
@@ -179,6 +240,7 @@ impl WebConnection {
             tls_ready: false,
             tls_peer_closed: false,
             finished: false,
+            connecting: None,
         }
     }
 
@@ -197,6 +259,10 @@ impl WebConnection {
 
     pub(crate) fn open(&mut self, ctx: &mut Ctx, key: ConnKey) -> Result<Vec<AppAction>, String> {
         self.last_progress = ctx.now;
+        if let (Role::Client { request, .. }, true) = (&self.role, self.connecting.is_some()) {
+            let log = AppAction::Log(format!("プロキシ {} に CONNECT {}:{} を依頼", key.2, request.host, request.port));
+            return Ok(vec![log, AppAction::Write(request.connect_request())]);
+        }
         if let Some(tls) = &mut self.tls {
             return tls_output(tls);
         }
@@ -207,7 +273,7 @@ impl WebConnection {
         let Role::Client { request, .. } = &self.role else {
             return vec![];
         };
-        let method = if request.head { "HEAD" } else { "GET" };
+        let method = request.method();
         vec![
             AppAction::Log(format!(
                 "{} {method} {} を {}:{} へ送信 (Host {})",
@@ -232,6 +298,21 @@ impl WebConnection {
             return Ok(vec![]);
         }
         self.last_progress = ctx.now;
+        if let Some(rx) = &mut self.connecting {
+            rx.extend_from_slice(data);
+            let Some(end) = rx.windows(4).position(|w| w == b"\r\n\r\n") else { return Ok(vec![]) };
+            let rest = rx.split_off(end + 4);
+            let status = status_line(rx).unwrap_or("応答なし").to_string();
+            self.connecting = None;
+            if status.split_whitespace().nth(1) != Some("200") {
+                return Err(format!("プロキシが CONNECT を拒否: {status}"));
+            }
+            let mut out = tls_output(self.tls.as_mut().expect("TLS connection"))?;
+            if !rest.is_empty() {
+                out.extend(self.data(ctx, key, &rest, message)?);
+            }
+            return Ok(out);
+        }
         let mut actions = Vec::new();
         if self.tls.is_some() {
             let mut plaintext = Vec::new();
@@ -297,6 +378,20 @@ impl WebConnection {
                     &data[..data.len().min(HEADER_LIMIT.saturating_sub(header.len()))],
                 );
                 let line = apps::http_request_complete(header);
+                let end = header.windows(4).position(|w| w == b"\r\n\r\n").map_or(header.len(), |p| p + 4);
+                let (head, body) = header.split_at(end);
+                let wanted = content_length(head).unwrap_or(0);
+                if line.is_some() && body.len() < wanted.min(HEADER_LIMIT - head.len().min(HEADER_LIMIT)) {
+                    return vec![]; // the rest of a POST
+                }
+                let text = String::from_utf8_lossy(head);
+                let mut extra: Vec<(&str, String)> = text.lines().filter_map(|l| l.split_once(':'))
+                    .filter(|h| ["x-forwarded-for", "via"].contains(&h.0.to_ascii_lowercase().as_str()))
+                    .map(|h| (if h.0.len() == 3 { "Via (経由したプロキシ)" } else { "X-Forwarded-For (元のクライアント)" }, h.1.trim().to_string()))
+                    .collect();
+                if !body.is_empty() {
+                    extra.push(("受け取った本文", String::from_utf8_lossy(body).into_owned()));
+                }
                 let (description, response) = if let Some(line) = line {
                     let response = apps::http_response(
                         &ctx.dev_name,
@@ -305,6 +400,7 @@ impl WebConnection {
                         &line,
                         message,
                         &fmt_time(ctx.now),
+                        &extra,
                     );
                     (line, response)
                 } else if header.len() >= HEADER_LIMIT {

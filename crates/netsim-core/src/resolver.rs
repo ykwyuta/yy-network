@@ -123,10 +123,13 @@ impl DnsRecord {
 pub enum AfterResolve {
     Ping { count: u16, size: usize, df: bool, family: Option<bool>, notify: Option<CommandSink> },
     Trace { notify: Option<CommandSink> },
-    Ftp { port: u16, path: String, active: bool, notify: Option<CommandSink> },
+    Ftp { port: u16, job: crate::ftp::FtpJob, notify: Option<CommandSink> },
     Http { port: u16, path: String },
     Web { request: WebRequest, notify: Option<CommandSink> },
     Connect { port: u16, notify: Option<CommandSink> },
+    Tftp { file: String, upload: Option<Vec<u8>>, notify: Option<CommandSink> },
+    /// A proxy looks up where its client wants to go.
+    Proxy { front: crate::tcp::ConnKey },
     Lookup { notify: Option<CommandSink>, qtype: u16 },
 }
 
@@ -134,8 +137,8 @@ impl AfterResolve {
     fn notify(&self) -> Option<CommandSink> {
         match self {
             AfterResolve::Ping { notify, .. } | AfterResolve::Trace { notify } | AfterResolve::Lookup { notify, .. } => *notify,
-            AfterResolve::Web { notify, .. } | AfterResolve::Connect { notify, .. } | AfterResolve::Ftp { notify, .. } => *notify,
-            AfterResolve::Http { .. } => None,
+            AfterResolve::Web { notify, .. } | AfterResolve::Connect { notify, .. } | AfterResolve::Ftp { notify, .. } | AfterResolve::Tftp { notify, .. } => *notify,
+            AfterResolve::Http { .. } | AfterResolve::Proxy { .. } => None,
         }
     }
     fn qtype(&self) -> u16 {
@@ -574,15 +577,27 @@ impl IpNode {
             AfterResolve::Trace { notify } => self.start_ping(ctx, ip, 30, 32, false, true, notify),
             AfterResolve::Http { port, path } => {
                 let host = name.map(str::to_string).unwrap_or_else(|| ip.to_string());
-                self.open_web(ctx, ip, WebRequest { host, port, path, https: false, head: false, include_headers: false }, None);
+                self.open_web(ctx, ip, WebRequest { host, port, path, ..Default::default() }, None);
                 String::new()
             }
             AfterResolve::Web { request, notify } => {
                 self.open_web(ctx, ip, request, notify);
                 String::new()
             }
-            AfterResolve::Ftp { port, path, active, notify } => {
-                self.open_ftp(ctx, ip, port, path, active, notify);
+            AfterResolve::Tftp { file, upload, notify } => {
+                let IpAddr::V4(ip) = ip else {
+                    self.finish_cli_later(notify);
+                    return "tftp: IPv4 の宛先を指定してください\n".into();
+                };
+                self.tftp_start(ctx, ip, file, upload, notify);
+                String::new()
+            }
+            AfterResolve::Ftp { port, job, notify } => {
+                self.open_ftp(ctx, ip, port, job, notify);
+                String::new()
+            }
+            AfterResolve::Proxy { front } => {
+                self.rt.proxy.resolved.push((front, Ok(ip)));
                 String::new()
             }
             AfterResolve::Connect { port, notify } => {
@@ -640,6 +655,9 @@ impl IpNode {
         }) {
             Some(ip) => self.execute(ctx, ip, Some(name), then),
             None => {
+                if let AfterResolve::Proxy { front } = then {
+                    self.rt.proxy.resolved.push((front, Err(format!("{name} にアドレスがありません"))));
+                }
                 let notify = then.notify();
                 self.finish_cli_later(notify);
                 format!("{name} にアドレスレコードがありません\n")
@@ -766,6 +784,9 @@ impl IpNode {
 
     fn resolve_failed(&mut self, ctx: &mut Ctx, r: Resolve, why: &str) {
         let line = format!("{} を解決できません ({why})", r.name);
+        if let AfterResolve::Proxy { front } = r.then {
+            self.rt.proxy.resolved.push((front, Err(line.clone())));
+        }
         let notify = r.then.notify();
         self.ping_line(ctx, notify, line);
         self.finish_cli_later(notify);

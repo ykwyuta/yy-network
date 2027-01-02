@@ -9,6 +9,7 @@ use super::{Hook, Host, NfRuntime, Pkt, PktType};
 use crate::acl::{flow_key, FlowKey};
 use crate::addr::MacAddr;
 use crate::ipnode::IpNode;
+use crate::lb::{Lb4, LbRuntime};
 use crate::ipv6::{Icmp6, Ipv6Packet, Ipv6Payload};
 use crate::nat::{self, NatSide, NatTable};
 use crate::packet::*;
@@ -75,6 +76,7 @@ pub(super) struct Lab<'a> {
     rt: NfRuntime,
     nat: NatTable,
     flows: HashMap<FlowKey, SimTime>,
+    lb: LbRuntime,
     env: NfEnv,
     /// Unknown destinations lead to the real network.
     pub(super) outside: bool,
@@ -96,7 +98,7 @@ impl<'a> Lab<'a> {
             host.linux.v6.reset_runtime();
             host.linux.sets.reset_runtime();
         }
-        Lab { node, host, rt, nat, flows, env, outside: node.bridge_egress }
+        Lab { node, host, rt, nat, flows, lb: node.rt.lb.snapshot(live), env, outside: node.bridge_egress }
     }
 
     fn hook(&mut self, h: Hook, skb: &mut Skb) -> Verdict {
@@ -175,6 +177,21 @@ impl<'a> Lab<'a> {
                 return End::Stopped(Verdict::Drop);
             }
         }
+        if let Pkt::V4(p) = &mut skb.p {
+            let source = |d| node.lookup(d).and_then(|h| node.ifaces[h.iface].addr).map(|a| a.addr);
+            match self.lb.packet(&node.lb, p, self.env.now, |a| node.is_my_ip(a), source) {
+                None => {}
+                Some(Lb4::Rewritten(t)) => Self::note(skb, t),
+                Some(Lb4::Refused(t)) => return Self::drop(skb, t),
+                Some(Lb4::Direct(to, t)) => {
+                    Self::note(skb, t);
+                    return match node.lookup(to) {
+                        Some(h) => End::Sent(h.iface, to.into()),
+                        None => Self::drop(skb, format!("{to} への経路がない → 破棄")),
+                    };
+                }
+            }
+        }
         let dst = skb.p.dst();
         let v = self.hook(Hook::Prerouting, skb);
         if v != Verdict::Accept {
@@ -190,6 +207,11 @@ impl<'a> Lab<'a> {
         }
         if let Some(i) = ifx.filter(|i| node.ifaces[*i].nat == NatSide::Outside) {
             self.napt(skb, i, true);
+        }
+        if let (Pkt::V4(p), None) = (&skb.p, &skb.sec_in) {
+            if let Some(name) = node.ipsec_missing(p) {
+                return Self::drop(skb, format!("IPsec {name} で守るはずの通信が平文で届いた → 破棄"));
+            }
         }
         let to = skb.p.dst();
         let taken = self.taken(skb);
@@ -219,11 +241,12 @@ impl<'a> Lab<'a> {
         Self::note(skb, format!("ルーティング: {to} は {oif} から {next} へ転送 → FORWARD へ"));
         *skb.p.ttl_mut() -= 1;
         skb.oif = Some(oif);
+        skb.sec_out = self.protect(skb);
         let v = self.hook(Hook::Forward, skb);
         if v != Verdict::Accept {
             return End::Stopped(v);
         }
-        if node.ifaces[out].nat == NatSide::Outside && ifx.is_none_or(|i| node.ifaces[i].nat != NatSide::Outside) {
+        if node.ifaces[out].nat == NatSide::Outside && ifx.is_none_or(|i| node.ifaces[i].nat != NatSide::Outside) && skb.sec_out.is_none() {
             self.napt(skb, out, false);
         }
         if !self.acl(skb, out, false) {
@@ -235,6 +258,13 @@ impl<'a> Lab<'a> {
             return End::Stopped(v);
         }
         End::Sent(out, next)
+    }
+
+    fn protect(&self, skb: &Skb) -> Option<crate::ipsec::SecInfo> {
+        match &skb.p {
+            Pkt::V4(p) => self.node.ipsec_out(p),
+            _ => None,
+        }
     }
 
     fn remember_flow(&mut self, skb: &Skb) {
@@ -273,6 +303,7 @@ impl<'a> Lab<'a> {
         let name = |o: &Option<(usize, IpAddr)>| o.map_or("lo".to_string(), |(i, _)| node.ifaces[i].name.clone());
         Self::note(skb, format!("ルーティング: 自分が送信、出力は {} → OUTPUT へ", name(&out)));
         skb.oif = Some(name(&out));
+        skb.sec_out = self.protect(skb);
         let mark = skb.mark;
         let v = self.hook(Hook::Output, skb);
         if v != Verdict::Accept {

@@ -5,6 +5,7 @@ use super::engine::{Engine, EnvIface, NfEnv, Skb, Verdict};
 use super::route::Policy;
 use super::shell::{self, Host, ROUTE_LOCALNET, RP_FILTER};
 use super::{parse, Hook, Pkt, PktType, RejectWith};
+use crate::addr::Ipv4Cidr;
 use crate::device::Ctx;
 use crate::ipnode::{IpNode, RouteHit};
 use crate::ipv6::{Icmp6, Ipv6Packet, Ipv6Payload, RouteHit6};
@@ -51,11 +52,13 @@ impl IpNode {
     }
 
     pub fn nf_env(&self, now: SimTime) -> NfEnv {
+        let extra = self.extra_ips().map(|(i, ip)| EnvIface { name: self.ifaces[i].name.clone(), v4: Some(Ipv4Cidr::new(ip, 32)), v6: None, mtu: self.ifaces[i].mtu });
+        let lo = self.loopback_ips.iter().map(|ip| EnvIface { name: "lo".into(), v4: Some(Ipv4Cidr::new(*ip, 32)), v6: None, mtu: 65535 });
         let ifaces = self.ifaces.iter().filter(|i| i.enabled);
         let sockets = self.netfilter.uses_sockets() || self.linux.v6.uses_sockets();
         NfEnv {
             now,
-            ifaces: ifaces.map(|i| EnvIface { name: i.name.clone(), v4: i.addr, v6: i.addr6, mtu: i.mtu }).collect(),
+            ifaces: ifaces.map(|i| EnvIface { name: i.name.clone(), v4: i.addr, v6: i.addr6, mtu: i.mtu }).chain(extra).chain(lo).collect(),
             ct: CtConfig { sysctl: self.linux.sysctl.clone(), policies: self.linux.timeouts.clone() },
             socket: None,
             listen: if sockets { self.listen_ports() } else { vec![] },
@@ -71,6 +74,7 @@ impl IpNode {
 
     pub(crate) fn has_address(&self, ip: IpAddr) -> bool {
         ip.is_loopback()
+            || matches!(ip, IpAddr::V4(ip) if self.is_my_ip(ip))
             || self.ifaces.iter().any(|i| {
                 i.enabled && (i.addr.is_some_and(|a| a.addr == ip) || i.addr6.is_some_and(|a| a.addr == ip))
             })
@@ -91,6 +95,7 @@ impl IpNode {
             skb.mac = Some(from);
             skb.physin = self.rt.nf.physin.clone();
             skb.pkttype = pkttype;
+            skb.sec_in = self.rt.ipsec.inbound.clone();
             skb.rpf = self.nf_rpf(ifx, skb.p.src());
         }
         skb

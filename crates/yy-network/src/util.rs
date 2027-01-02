@@ -80,6 +80,9 @@ pub fn proto_color(c: ProtoClass) -> Color32 {
         ProtoClass::Dns => Color32::from_rgb(40, 190, 200),
         ProtoClass::Stp => Color32::from_rgb(150, 110, 70),
         ProtoClass::Ospf => Color32::from_rgb(230, 90, 160),
+        ProtoClass::Redundancy => Color32::from_rgb(120, 140, 60),
+        ProtoClass::Tunnel => Color32::from_rgb(90, 80, 170),
+        ProtoClass::Wireless => Color32::from_rgb(30, 150, 210),
         ProtoClass::Other => Color32::GRAY,
     }
 }
@@ -94,6 +97,9 @@ pub fn proto_label(c: ProtoClass) -> &'static str {
         ProtoClass::Dns => "DNS",
         ProtoClass::Stp => "STP",
         ProtoClass::Ospf => "OSPF",
+        ProtoClass::Redundancy => "冗長化",
+        ProtoClass::Tunnel => "VPN",
+        ProtoClass::Wireless => "無線",
         ProtoClass::Other => "他",
     }
 }

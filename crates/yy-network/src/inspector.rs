@@ -6,7 +6,7 @@ use netsim_core::acl::{Acl, AclAction, AclProto, AclRule};
 use netsim_core::addr::Ipv4Cidr;
 use netsim_core::ipv6::{Ipv6Cidr, StaticRoute6};
 use netsim_core::bridge::{BoundPrivateEndpoint, BridgeMapping, PrivateEndpoint};
-use netsim_core::device::{DeviceId, DeviceType};
+use netsim_core::device::{DeviceId, DeviceType, PortKind};
 use netsim_core::ipnode::{DhcpPool, IpNode, L3Iface, StaticRoute};
 use netsim_core::nat::{NatProto, NatSide, PortForward};
 use netsim_core::network::{LinkId, Network};
@@ -263,6 +263,7 @@ fn config(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, p
             })
             .collect()
     };
+    let wg = crate::equipment::wg_choices(net);
     let d = net.devices.get_mut(&id).unwrap();
     let dtype = d.dtype;
     let edits = &mut app.edits;
@@ -282,11 +283,11 @@ fn config(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, p
                 ui.label("VLANモード");
             }
             ui.end_row();
-            for (i, p) in d.ports.iter_mut().enumerate() {
+            for (i, p) in d.ports.iter_mut().enumerate().filter(|(_, p)| p.kind != PortKind::Virtual) {
                 ui.label(&p.name).on_hover_text(format!("MAC {}", p.mac));
                 ui.label(RichText::new(&peers[i]).small());
                 ui.checkbox(&mut p.enabled, "");
-                if let Some(sw) = &mut d.switch {
+                if let Some(sw) = d.switch.as_mut().filter(|_| p.kind == PortKind::Cable) {
                     let mode = &mut sw.modes[i];
                     ui.horizontal(|ui| {
                         let is_trunk = matches!(mode, PortMode::Trunk { .. });
@@ -320,11 +321,12 @@ fn config(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, p
                 ui.end_row();
             }
         });
-        if !matches!(dtype, DeviceType::Pc | DeviceType::Server) && ui.button("＋ ポート追加").clicked() {
+        if !matches!(dtype, DeviceType::Pc | DeviceType::Server | DeviceType::Laptop | DeviceType::Smartphone) && ui.button("＋ ポート追加").clicked() {
             d.add_port();
         }
     });
 
+    crate::equipment::device_config(&mut app.edits, ui, d);
     if let Some(sw) = &mut d.switch {
         let stp_vlan = app.stp_vlan;
         egui::CollapsingHeader::new(RichText::new(format!("スパニングツリー ({})", sw.stp.name())).strong()).default_open(false).show(ui, |ui| {
@@ -405,6 +407,7 @@ fn config(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, p
     let base_mac = netsim_core::MacAddr::generate(id, 0);
     if let Some(ip) = &mut d.ip {
         ip_config(app, ui, ip, id, dtype, &port_names, &port_macs, base_mac, pending);
+        crate::equipment::ip_config(&mut app.edits, ui, ip, id, dtype, &wg);
     }
     ui.add_space(8.0);
     if ui.button(RichText::new("🗑 この機器を削除").color(Color32::from_rgb(200, 50, 50))).clicked() {
@@ -447,7 +450,7 @@ fn ip_config(
     pending: &mut Vec<Pending>,
 ) {
     let edits = &mut app.edits;
-    let is_router = matches!(dtype, DeviceType::Router | DeviceType::Firewall | DeviceType::L3Switch | DeviceType::Internet);
+    let is_router = matches!(dtype, DeviceType::Router | DeviceType::Firewall | DeviceType::L3Switch | DeviceType::VpnGateway | DeviceType::Internet);
     let acl_names: Vec<String> = ip.acls.iter().map(|a| a.name.clone()).collect();
 
     if dtype == DeviceType::PrivateEndpoint {
@@ -510,6 +513,7 @@ fn ip_config(
     egui::CollapsingHeader::new(RichText::new("IPインターフェース (L3)").strong()).default_open(true).show(ui, |ui| {
         let mut remove = None;
         let n = ip.ifaces.len();
+        let tunnels: Vec<String> = ip.tunnels.iter().map(|t| t.iface.clone()).collect();
         for i in 0..n {
             let ifc = &mut ip.ifaces[i];
             ui.group(|ui| {
@@ -518,12 +522,12 @@ fn ip_config(
                         (Some(p), None) => port_names.get(p).cloned().unwrap_or_default(),
                         (Some(p), Some(v)) => format!("{} tag {v}", port_names.get(p).cloned().unwrap_or_default()),
                         (None, Some(v)) => format!("SVI (VLAN {v})"),
-                        _ => String::new(),
+                        _ => "トンネル".into(),
                     };
                     ui.label(RichText::new(&ifc.name).strong());
                     ui.label(RichText::new(where_).small().weak());
                     ui.checkbox(&mut ifc.enabled, "有効");
-                    if (ifc.vlan.is_some() || n > 1) && ui.small_button("✖").on_hover_text("インターフェースを削除").clicked() {
+                    if (ifc.vlan.is_some() || n > 1) && !tunnels.contains(&ifc.name) && ui.small_button("✖").on_hover_text("インターフェースを削除").clicked() {
                         remove = Some(i);
                     }
                 });
@@ -534,7 +538,9 @@ fn ip_config(
                     ui.add_enabled_ui(enabled, |ui| {
                         edits.field::<Ipv4Cidr>(ui, &format!("addr{id}-{i}"), cur, 140.0, "例 192.168.1.1/24", |v| ifc.addr = v);
                     });
-                    if !is_router || dtype == DeviceType::Internet {
+                    if ifc.vlan.is_none() && ifc.port.is_none() {
+                        // (a tunnel)
+                    } else if !is_router || matches!(dtype, DeviceType::Internet | DeviceType::VpnGateway) {
                         let mut dh = ifc.dhcp_client;
                         if ui.checkbox(&mut dh, "DHCP").changed() {
                             ifc.dhcp_client = dh;
@@ -598,7 +604,7 @@ fn ip_config(
                     }
                 });
             }
-            DeviceType::L3Switch => {
+            DeviceType::L3Switch | DeviceType::VpnGateway | DeviceType::AccessPoint | DeviceType::WirelessController => {
                 ui.horizontal(|ui| {
                     ui.label("SVI追加: VLAN");
                     ui.add(egui::TextEdit::singleline(&mut app.new_subif_vlan).desired_width(40.0));
@@ -617,7 +623,7 @@ fn ip_config(
 
     let edits = &mut app.edits;
     egui::CollapsingHeader::new(RichText::new("ルーティング").strong()).default_open(true).show(ui, |ui| {
-        if is_router {
+        if is_router || dtype == DeviceType::LoadBalancer || ip.forwarding {
             ui.checkbox(&mut ip.forwarding, "IP転送 (ルーティング) を有効にする");
         }
         ui.horizontal(|ui| {
@@ -1108,6 +1114,9 @@ fn mono(ui: &mut egui::Ui, title: &str, text: String) {
 fn state(ui: &mut egui::Ui, net: &mut Network, id: DeviceId, pending: &mut Vec<Pending>) {
     let now = net.rt.now;
     let d = &net.devices[&id];
+    for (title, text) in crate::equipment::tables(d, now) {
+        mono(ui, title, text);
+    }
     if let Some(sw) = &d.switch {
         let mut t = String::from("VLAN  MACアドレス          ポート   経過(秒)\n");
         for (vlan, mac, port, seen) in sw.table() {
@@ -1140,7 +1149,7 @@ fn state(ui: &mut egui::Ui, net: &mut Network, id: DeviceId, pending: &mut Vec<P
             v.push_str(&format!("VLAN {vl:<5} {}\n", ports.join(", ")));
         }
         mono(ui, "VLAN", v);
-        let names: Vec<String> = d.ports.iter().map(|p| p.name.clone()).collect();
+        let names = d.port_names();
         mono(ui, "スパニングツリー", sw.show_stp(&names));
         if ui.button("MACテーブル消去").clicked() {
             pending.push(Pending::ClearMac(id));

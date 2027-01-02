@@ -23,7 +23,7 @@ pub type FragKey = (Ipv4Addr, Ipv4Addr, u16, u8);
 
 #[derive(Clone, Debug)]
 pub struct FragBuf {
-    pieces: BTreeMap<usize, usize>,
+    pieces: BTreeMap<usize, Vec<u8>>,
     total: Option<usize>,
     whole: Option<IpPayload>,
     since: SimTime,
@@ -32,10 +32,11 @@ pub struct FragBuf {
 impl IpNode {
     pub(crate) fn needs_reassembly(&self, ifx: usize, p: &Ipv4Packet) -> bool {
         p.is_fragment()
-            && (self.ifaces.iter().any(|i| i.addr.map(|a| a.addr) == Some(p.dst))
+            && (self.is_my_ip(p.dst)
                 || self.ifaces[ifx].addr.map(|a| a.broadcast()) == Some(p.dst)
                 || self.ifaces.iter().any(|i| i.nat != NatSide::None)
                 || self.nf_defrag()
+                || !self.lb.is_empty()
                 || self.stateful_firewall)
     }
 
@@ -50,7 +51,7 @@ impl IpNode {
             whole: None,
             since: now,
         });
-        e.pieces.insert(f.offset as usize, f.data.len());
+        e.pieces.insert(f.offset as usize, f.data.clone());
         if !f.more {
             e.total = Some(f.offset as usize + f.data.len());
         }
@@ -58,14 +59,19 @@ impl IpNode {
             e.whole = Some((**w).clone());
         }
         // contiguous coverage from 0?
-        let mut covered = 0;
-        for (&off, &len) in &e.pieces {
-            if off > covered {
+        let mut bytes = vec![];
+        for (&off, data) in &e.pieces {
+            if off > bytes.len() {
                 break;
             }
-            covered = covered.max(off + len);
+            bytes.extend_from_slice(data.get(bytes.len() - off..).unwrap_or_default());
         }
-        let done = e.total.is_some_and(|t| covered >= t) && e.whole.is_some();
+        let complete = e.total.is_some_and(|t| bytes.len() >= t);
+        if complete && e.whole.is_none() {
+            // the fragments came out of a tunnel as bytes
+            e.whole = crate::decode::ip_payload(f.proto, &bytes);
+        }
+        let done = complete && e.whole.is_some();
         if !done {
             ctx.log(
                 Layer::L3,
@@ -124,7 +130,7 @@ impl IpNode {
 
     /// MTU check on output. Returns the packets to send (empty: dropped).
     pub(crate) fn fit_mtu(&mut self, ctx: &mut Ctx, ifx: usize, p: Ipv4Packet, forwarded: bool) -> Vec<Ipv4Packet> {
-        let mtu = self.ifaces[ifx].mtu as usize;
+        let mtu = self.ipsec_mtu(&p, self.ifaces[ifx].mtu as usize);
         let len = p.total_len();
         if len <= mtu {
             return vec![p];

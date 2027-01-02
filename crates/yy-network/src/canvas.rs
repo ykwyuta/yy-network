@@ -190,6 +190,9 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             continue;
         }
         let (Some(a), Some(b)) = (net.devices.get(&t.from.0), net.devices.get(&t.to.0)) else { continue };
+        if a.id == b.id {
+            continue; // a beacon, for everybody
+        }
         let span = (t.t_end.saturating_sub(t.t_start)).max(1) as f32;
         let frac = (now.saturating_sub(t.t_start) as f32 / span).clamp(0.0, 1.0);
         let pa = to_screen(a.pos);
@@ -360,6 +363,7 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
 
     // ---------------- drawing ----------------
     let visible = rect.expand(80.0);
+    draw_wireless(&painter, net, app.selected, &path_links, &to_screen, zoom, ts);
     for l in net.links.values() {
         let (Some(da), Some(db)) = (net.devices.get(&l.a.0), net.devices.get(&l.b.0)) else { continue };
         let a = to_screen(da.pos);
@@ -462,6 +466,9 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         }
         if d.ip.as_ref().is_some_and(|i| !i.netfilter.is_empty() || !i.linux.v6.is_empty()) {
             badge("iptables", util::layer_color(netsim_core::Layer::Acl), 2.0);
+        }
+        for (k, (text, color)) in equipment_badges(d).into_iter().enumerate() {
+            badge(&text, color, k as f32);
         }
         painter.text(
             c + vec2(0.0, R * zoom + 4.0),
@@ -643,7 +650,114 @@ pub fn device_color(t: DeviceType) -> Color32 {
         DeviceType::Hub => Color32::from_rgb(140, 140, 140),
         DeviceType::Internet => Color32::from_rgb(120, 170, 220),
         DeviceType::PrivateEndpoint => Color32::from_rgb(30, 125, 135),
+        DeviceType::LoadBalancer => Color32::from_rgb(200, 120, 30),
+        DeviceType::Proxy => Color32::from_rgb(120, 110, 60),
+        DeviceType::Waf => Color32::from_rgb(180, 60, 110),
+        DeviceType::Ips => Color32::from_rgb(160, 50, 50),
+        DeviceType::FileServer => Color32::from_rgb(60, 120, 140),
+        DeviceType::VpnGateway => Color32::from_rgb(90, 80, 170),
+        DeviceType::AccessPoint => Color32::from_rgb(30, 150, 210),
+        DeviceType::WirelessController => Color32::from_rgb(20, 110, 170),
+        DeviceType::Laptop | DeviceType::Smartphone => Color32::from_rgb(90, 140, 210),
     }
+}
+
+/// Radio waves going up from a point.
+fn waves(p: &egui::Painter, from: Pos2, r: f32, stroke: Stroke) {
+    p.circle_filled(from, stroke.width * 1.2, stroke.color);
+    for k in [0.35, 0.65, 0.95] {
+        let arc = (0..=8).map(|i| {
+            let a = (-135.0 + 90.0 * i as f32 / 8.0).to_radians();
+            from + vec2(a.cos(), a.sin()) * r * k
+        });
+        p.add(Shape::line(arc.collect(), stroke));
+    }
+}
+
+fn signal_color(dbm: f32) -> Color32 {
+    match dbm {
+        s if s > -60.0 => Color32::from_rgb(40, 160, 80),
+        s if s > -72.0 => Color32::from_rgb(220, 150, 20),
+        _ => Color32::from_rgb(210, 70, 60),
+    }
+}
+
+/// Reach of the access points, and who is connected where.
+fn draw_wireless(p: &egui::Painter, net: &netsim_core::Network, selected: Selection, path: &HashSet<u32>, to_screen: &impl Fn([f32; 2]) -> Pos2, zoom: f32, ts: f32) {
+    use netsim_core::wifi;
+    let chosen = match selected {
+        Selection::Device(id) => net.devices.get(&id),
+        _ => None,
+    };
+    // the reach is of interest while placing access points and stations
+    let all = chosen.is_some_and(|d| d.sta.is_some() || d.wlc.is_some());
+    for d in net.devices.values() {
+        let Some(ap) = &d.ap else { continue };
+        if !all && chosen.map(|c| c.id) != Some(d.id) {
+            continue;
+        }
+        for r in ap.radios.iter().filter(|r| r.enabled) {
+            let blue = if r.band == wifi::Band::Ghz2 { Color32::from_rgb(30, 150, 210) } else { Color32::from_rgb(120, 90, 200) };
+            let radius = wifi::range(f32::from(r.power_dbm), r.band, wifi::JOIN) * zoom;
+            let c = to_screen(d.pos);
+            p.circle(c, radius, blue.gamma_multiply(0.06), Stroke::new(1.2, blue.gamma_multiply(0.6)));
+            p.text(c + vec2(0.0, radius), Align2::CENTER_BOTTOM, r.band.name(), FontId::proportional(10.0 * ts), blue);
+        }
+    }
+    for d in net.devices.values() {
+        let Some(s) = d.sta.as_ref().filter(|_| d.wifi_connected()) else { continue };
+        let ap = net.devices.values().find(|a| a.ap.as_ref().is_some_and(|x| x.owns(a.id, s.rt.bssid)));
+        let (Some(ap), Some(seen)) = (ap, s.rt.seen.get(&s.rt.bssid)) else { continue };
+        let on = path.contains(&netsim_core::network::AIR);
+        let stroke = Stroke::new(if on { 2.5 } else { 1.6 }, signal_color(seen.signal));
+        let line = [to_screen(ap.pos), to_screen(d.pos)];
+        p.extend(Shape::dashed_line(&line, stroke, 3.0, 5.0));
+    }
+}
+
+/// What the special equipment is doing: (text, colour), three at most.
+fn equipment_badges(d: &Device) -> Vec<(String, Color32)> {
+    use netsim_core::packet::ProtoClass;
+    use netsim_core::tunnel::TunnelKind;
+    let mut v = vec![];
+    if let Some(s) = d.sta.as_ref().filter(|s| s.enabled) {
+        match s.rt.seen.get(&s.rt.bssid).filter(|_| d.wifi_connected()) {
+            Some(x) => v.push((format!("{:.0}dBm", x.signal), signal_color(x.signal))),
+            None => v.push(("圏外".into(), Color32::GRAY)),
+        }
+    }
+    if let Some(a) = &d.ap {
+        v.push((format!("端末 {}", a.rt.clients.values().filter(|c| c.up()).count()), util::proto_color(ProtoClass::Wireless)));
+    }
+    if let Some(w) = &d.wlc {
+        v.push((format!("AP {}", w.rt.aps.len()), util::proto_color(ProtoClass::Wireless)));
+    }
+    let Some(ip) = &d.ip else { return v };
+    if ip.vrrp.iter().any(|g| g.rt.state == netsim_core::vrrp::VrrpState::Master) {
+        v.push(("VRRP主".into(), util::proto_color(ProtoClass::Redundancy)));
+    }
+    if !ip.lb.is_empty() {
+        let (mut up, mut all) = (0, 0);
+        for m in ip.rt.lb.members.iter().flatten() {
+            all += 1;
+            up += usize::from(m.up != Some(false));
+        }
+        let color = if up == all { Color32::from_rgb(40, 150, 80) } else { Color32::from_rgb(210, 70, 60) };
+        v.push((format!("稼働 {up}/{all}"), color));
+    }
+    if !ip.ipsec.is_empty() {
+        let up = (0..ip.ipsec.len()).filter(|c| ip.ipsec_up(*c)).count();
+        v.push((format!("IPsec {up}/{}", ip.ipsec.len()), util::proto_color(ProtoClass::Tunnel)));
+    }
+    if ip.tunnels.iter().any(|t| matches!(t.kind, TunnelKind::WireGuard(_))) {
+        v.push(("WireGuard".into(), util::proto_color(ProtoClass::Tunnel)));
+    }
+    let hits = ip.rt.security.blocked + ip.rt.security.detected;
+    if hits > 0 {
+        v.push((format!("検知 {hits}"), Color32::from_rgb(200, 40, 40)));
+    }
+    v.truncate(3);
+    v
 }
 
 fn draw_device(p: &egui::Painter, c: Pos2, r: f32, t: DeviceType, selected: bool, hovered: bool) {
@@ -672,6 +786,74 @@ fn draw_device(p: &egui::Painter, c: Pos2, r: f32, t: DeviceType, selected: bool
                 }
             }
             p.text(c + vec2(0.0, 0.05 * r), Align2::CENTER_CENTER, "WAN", FontId::proportional(0.45 * r), white);
+        }
+        DeviceType::LoadBalancer | DeviceType::Proxy | DeviceType::Waf | DeviceType::Ips | DeviceType::VpnGateway | DeviceType::WirelessController => {
+            let rect = Rect::from_center_size(c, vec2(1.9 * r, 1.4 * r));
+            p.rect_filled(rect, 5.0, col);
+            p.rect_stroke(rect, 5.0, outline, StrokeKind::Outside);
+            p.text(c + vec2(0.0, 0.4 * r), Align2::CENTER_CENTER, t.prefix(), FontId::proportional(0.4 * r), white);
+            let o = c + vec2(0.0, -0.22 * r);
+            let w = 0.5 * r;
+            match t {
+                // one in, several out
+                DeviceType::LoadBalancer => {
+                    for y in [-0.3, 0.0, 0.3] {
+                        p.arrow(o - vec2(w, 0.0), vec2(2.0 * w, y * r), thin);
+                    }
+                }
+                // in, and a new connection out
+                DeviceType::Proxy => {
+                    p.arrow(o - vec2(1.3 * w, 0.0), vec2(w, 0.0), thin);
+                    p.circle_stroke(o, 0.12 * r, thin);
+                    p.arrow(o + vec2(0.3 * w, 0.0), vec2(w, 0.0), thin);
+                }
+                DeviceType::Waf => {
+                    let s = [(-0.4, -0.3), (0.4, -0.3), (0.4, 0.05), (0.0, 0.35), (-0.4, 0.05)];
+                    p.add(Shape::closed_line(s.iter().map(|(x, y)| o + vec2(*x, *y * 0.85) * r).collect(), thin));
+                }
+                // a magnifying glass on the wire
+                DeviceType::Ips => {
+                    p.line_segment([o - vec2(1.4 * w, 0.0), o + vec2(1.4 * w, 0.0)], thin);
+                    p.circle(o, 0.24 * r, col, thin);
+                    p.line_segment([o + vec2(0.17, 0.17) * r, o + vec2(0.34, 0.34) * r], thin);
+                }
+                // a padlock
+                DeviceType::VpnGateway => {
+                    p.circle_stroke(o - vec2(0.0, 0.1 * r), 0.17 * r, thin);
+                    p.rect_filled(Rect::from_center_size(o + vec2(0.0, 0.12 * r), vec2(0.5, 0.34) * r), 2.0, white);
+                }
+                _ => waves(p, o + vec2(0.0, 0.25 * r), r * 0.6, thin),
+            }
+        }
+        DeviceType::AccessPoint => {
+            let rect = Rect::from_center_size(c + vec2(0.0, 0.35 * r), vec2(1.9 * r, 0.7 * r));
+            p.rect_filled(rect, 0.3 * r, col);
+            p.rect_stroke(rect, 0.3 * r, outline, StrokeKind::Outside);
+            p.text(rect.center(), Align2::CENTER_CENTER, "AP", FontId::proportional(0.45 * r), white);
+            waves(p, c + vec2(0.0, -0.1 * r), r, Stroke::new(thin.width * 1.3, col));
+        }
+        DeviceType::FileServer => {
+            let rect = Rect::from_center_size(c + vec2(0.0, 0.1 * r), vec2(1.8 * r, 1.3 * r));
+            let tab = Rect::from_min_size(rect.min - vec2(0.0, 0.25 * r), vec2(0.8 * r, 0.4 * r));
+            p.rect_filled(tab, 3.0, col);
+            p.rect_filled(rect, 4.0, col);
+            p.rect_stroke(rect, 4.0, outline, StrokeKind::Outside);
+            p.text(rect.center(), Align2::CENTER_CENTER, "FTP", FontId::proportional(0.5 * r), white);
+        }
+        DeviceType::Laptop => {
+            let screen = Rect::from_center_size(c + vec2(0.0, -0.2 * r), vec2(1.5 * r, 1.1 * r));
+            p.rect_filled(screen, 3.0, col);
+            p.rect_stroke(screen, 3.0, outline, StrokeKind::Outside);
+            p.rect_filled(screen.shrink(0.14 * r), 2.0, Color32::from_rgb(200, 225, 250));
+            let s = [(-0.75, 0.4), (0.75, 0.4), (1.0, 0.7), (-1.0, 0.7)];
+            p.add(Shape::convex_polygon(s.iter().map(|(x, y)| c + vec2(*x, *y) * r).collect(), col, Stroke::NONE));
+        }
+        DeviceType::Smartphone => {
+            let body = Rect::from_center_size(c, vec2(1.0 * r, 1.8 * r));
+            p.rect_filled(body, 0.18 * r, col);
+            p.rect_stroke(body, 0.18 * r, outline, StrokeKind::Outside);
+            p.rect_filled(Rect::from_center_size(c - vec2(0.0, 0.06 * r), vec2(0.78 * r, 1.35 * r)), 2.0, Color32::from_rgb(200, 225, 250));
+            p.circle_filled(c + vec2(0.0, 0.76 * r), 0.07 * r, white);
         }
         DeviceType::PrivateEndpoint => {
             let rect = Rect::from_center_size(c, vec2(1.8 * r, 1.4 * r));

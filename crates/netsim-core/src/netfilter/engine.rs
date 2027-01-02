@@ -143,6 +143,9 @@ pub struct Skb {
     pub local: bool,
     /// Reverse path check: strict, loose.
     pub rpf: (bool, bool),
+    /// IPsec: how it came, and how it will leave.
+    pub sec_in: Option<crate::ipsec::SecInfo>,
+    pub sec_out: Option<crate::ipsec::SecInfo>,
     pub ct: Option<(u64, Dir)>,
     pub(super) info: Option<CtInfo>,
     pub(super) trace: bool,
@@ -204,6 +207,8 @@ impl Skb {
             pkttype: PktType::Unicast,
             local: false,
             rpf: (true, true),
+            sec_in: None,
+            sec_out: None,
             ct: None,
             info: None,
             trace: false,

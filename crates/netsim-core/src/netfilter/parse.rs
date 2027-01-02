@@ -103,6 +103,10 @@ const SERVICES: [(&str, u16); 29] = [
     ("postgresql", 5432), ("http-alt", 8080), ("echo", 7), ("syslog", 514), ("isakmp", 500), ("router", 520),
 ];
 
+pub(crate) fn service_name(port: u16) -> Option<&'static str> {
+    SERVICES.iter().find(|s| s.1 == port).map(|s| s.0)
+}
+
 pub(super) fn port(s: &str) -> Result<u16> {
     match SERVICES.iter().find(|x| x.0 == s) {
         Some(x) => Ok(x.1),

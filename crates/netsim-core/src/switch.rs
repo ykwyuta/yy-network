@@ -561,9 +561,8 @@ impl Switch {
         }
 
         let mut to_cpu = None;
-        let svi = svis.iter().find(|(v, _)| *v == vlan);
-        if let Some((_, svi_mac)) = svi {
-            if frame.dst == *svi_mac {
+        if svis.iter().any(|(v, _)| *v == vlan) {
+            if svis.contains(&(vlan, frame.dst)) {
                 let mut f = frame;
                 f.vlan = None;
                 return Some((vlan, f));

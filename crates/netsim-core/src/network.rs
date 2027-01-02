@@ -2,10 +2,11 @@
 //! trace and event log.
 
 use crate::bridge::{BoundPrivateEndpoint, BridgeIn, BridgeOut, BridgeRuntime, UdpTarget};
-use crate::device::{Ctx, Device, DeviceId, DeviceType};
+use crate::device::{Ctx, Device, DeviceId, DeviceType, PortKind};
 use crate::resolver::AfterResolve;
 use crate::ipnode::IpNode;
-use crate::packet::EthernetFrame;
+use crate::packet::{EtherPayload, EthernetFrame};
+use crate::wifi::{self, Air, WifiKind};
 use crate::{SimTime, MS};
 use crate::nat::NatProto;
 use crate::observability::{CommandTrace, ExternalFlow, ExternalKey, ExternalMonitor};
@@ -126,9 +127,23 @@ struct Arrival {
     lost: bool,
 }
 
+/// A wireless transmission that keeps its channel busy.
+struct Sending {
+    channel: u16,
+    pos: [f32; 2],
+    power: f32,
+    end: SimTime,
+}
+
+/// The "link" of frames that travel through the air.
+pub const AIR: LinkId = LinkId::MAX;
+
 #[derive(Default)]
 pub struct NetRuntime {
     tls: std::sync::Arc<crate::tls::LabTls>,
+    psk: crate::wifi::PskCache,
+    /// Transmissions in the air.
+    air: Vec<Sending>,
     pub now: SimTime,
     queue: BinaryHeap<Reverse<(SimTime, u64)>>,
     events: HashMap<u64, Arrival>,
@@ -213,7 +228,7 @@ impl Network {
         }
         for (d, p) in [a, b] {
             let dev = self.devices.get(&d).ok_or("機器が存在しません")?;
-            let port = dev.ports.get(p).ok_or("ポートが存在しません")?;
+            let port = dev.ports.get(p).filter(|p| p.kind.cabled()).ok_or("ポートが存在しません")?;
             if port.link.is_some() {
                 return Err(format!("{} の {} は既に接続済みです", dev.name, port.name));
             }
@@ -238,10 +253,13 @@ impl Network {
 
     fn free_port(&mut self, d: DeviceId) -> Result<usize, String> {
         let dev = self.devices.get_mut(&d).ok_or("機器が存在しません")?;
-        if let Some(i) = dev.ports.iter().position(|p| p.link.is_none()) {
+        if let Some(i) = dev.ports.iter().position(|p| p.link.is_none() && p.kind.cabled()) {
             return Ok(i);
         }
-        if matches!(dev.dtype, DeviceType::Pc | DeviceType::Server) {
+        if dev.dtype == DeviceType::Smartphone {
+            return Err(format!("{} は無線でつなぐ機器です (電波の届く場所にアクセスポイントを置いてください)", dev.name));
+        }
+        if matches!(dev.dtype, DeviceType::Pc | DeviceType::Server | DeviceType::Laptop) {
             return Err(format!("{} に空きポートがありません", dev.name));
         }
         Ok(dev.add_port())
@@ -319,15 +337,30 @@ impl Network {
         let mut bridge = std::mem::take(&mut self.rt.bridge);
         bridge.close_connections();
         let rev = self.rt.revision;
-        let tls = self.rt.tls.clone();
-        self.rt = NetRuntime { bridge, tls, revision: rev + 1, ..Default::default() };
+        let (tls, psk) = (self.rt.tls.clone(), self.rt.psk.clone());
+        self.rt = NetRuntime { bridge, tls, psk, revision: rev + 1, ..Default::default() };
         for d in self.devices.values_mut() {
+            for l in &mut d.lags {
+                l.rt.clear();
+            }
             if let Some(sw) = &mut d.switch {
                 sw.mac_table.clear();
                 sw.stp_rt = Default::default();
             }
+            if let Some(a) = &mut d.ap {
+                a.rt = Default::default();
+            }
+            if let Some(s) = &mut d.sta {
+                s.rt = Default::default();
+            }
+            if let Some(w) = &mut d.wlc {
+                w.rt = Default::default();
+            }
             if let Some(ip) = &mut d.ip {
                 ip.rt = Default::default();
+                for g in &mut ip.vrrp {
+                    g.rt = Default::default();
+                }
                 ip.netfilter.reset_runtime();
                 ip.linux.v6.reset_runtime();
                 ip.linux.sets.reset_runtime();
@@ -488,6 +521,63 @@ impl Network {
         self.rt.frames_sent += 1;
     }
 
+    /// Send over the air: everybody in reach who listens gets it. Senders
+    /// that hear each other on overlapping channels take turns.
+    fn transmit_air(&mut self, dev: DeviceId, a: Air, cause: Option<u64>) {
+        let now = self.rt.now;
+        let pos = self.devices[&dev].pos;
+        let EtherPayload::Wifi(w) = &a.frame.payload else { return };
+        let beacon = matches!(w.kind, WifiKind::Beacon { .. }) && a.frame.dst.is_multicast();
+        let band = wifi::Band::of(a.channel);
+        let heard: Vec<(DeviceId, usize, f32)> = self.devices.values().filter(|d| d.id != dev).filter_map(|d| {
+            let port = d.hears(&a.frame, a.channel)?;
+            Some((d.id, port, wifi::signal(a.power, band, pos, d.pos))).filter(|x| x.2 >= wifi::SENSITIVITY)
+        }).collect();
+        if self.rt.events.len() >= MAX_QUEUE {
+            self.rt.frames_dropped += 1;
+            return;
+        }
+        let Some(worst) = heard.iter().map(|h| h.2).reduce(f32::min) else {
+            if !beacon && !a.frame.dst.is_multicast() {
+                self.rt.frames_dropped += 1;
+                self.push_log(Some(dev), Layer::Phy, format!("無線: {} まで電波が届かない → 消失", a.frame.dst), cause);
+            }
+            return;
+        };
+        let rate = if matches!(w.kind, WifiKind::Data { group: false, .. }) { wifi::rate(band, worst) } else { 6.0 };
+        let time = 50 + (w.wire_len() as f64 * 8.0 / rate) as SimTime;
+        self.rt.air.retain(|s| s.end > now);
+        let busy = self.rt.air.iter().filter(|s| wifi::overlap(s.channel, a.channel) && wifi::signal(s.power, band, s.pos, pos) >= wifi::SENSITIVITY);
+        let start = busy.map(|s| s.end).max().unwrap_or(now);
+        if start - now > 200 * MS {
+            self.rt.frames_dropped += 1;
+            self.push_log(Some(dev), Layer::Phy, format!("無線: チャネル {} が混雑 → 送信をあきらめた", a.channel), cause);
+            return;
+        }
+        let t_end = start + time;
+        self.rt.air.push(Sending { channel: a.channel, pos, power: a.power, end: t_end });
+        let mut shared = None;
+        for (id, port, signal) in heard {
+            let mut frame = a.frame.clone();
+            if let EtherPayload::Wifi(w) = &mut frame.payload {
+                w.signal = signal;
+            }
+            let trace_id = shared.unwrap_or_else(|| {
+                let to = if beacon { (dev, a.port) } else { (id, port) };
+                self.record_trace(TraceRecord { id: 0, link: AIR, from: (dev, a.port), to, t_start: start, t_end, frame: frame.clone(), status: TraceStatus::InFlight, cause })
+            });
+            if beacon {
+                shared = Some(trace_id);
+            }
+            self.rt.in_flight.insert(trace_id);
+            self.rt.seq += 1;
+            let seq = self.rt.seq;
+            self.rt.events.insert(seq, Arrival { trace_id, to: (id, port), frame, lost: false });
+            self.rt.queue.push(Reverse((t_end, seq)));
+            self.rt.frames_sent += 1;
+        }
+    }
+
     fn record_trace(&mut self, mut trace: TraceRecord) -> u64 {
         let id = self.rt.next_trace;
         self.rt.next_trace += 1;
@@ -523,6 +613,7 @@ impl Network {
         let mut ctx = Ctx::new(self.rt.now);
         ctx.trace_cause = cause;
         ctx.tls = self.rt.tls.clone();
+        ctx.psk = self.rt.psk.clone();
         if self.rt.bridge.enabled {
             ctx.private_endpoints = self.rt.private_endpoints.get(&id).cloned();
             ctx.internet_egress = dev.dtype == DeviceType::Internet
@@ -533,13 +624,28 @@ impl Network {
             }
         }
         ctx.dev_name = dev.name.clone();
-        ctx.port_up = dev
+        ctx.phys_up = dev
             .ports
             .iter()
-            .map(|p| p.enabled && p.link.and_then(|l| self.links.get(&l)).map(|l| l.up).unwrap_or(false))
+            .map(|p| p.enabled && (p.kind == PortKind::Virtual || p.kind == PortKind::Radio && dev.wifi_connected() || p.link.and_then(|l| self.links.get(&l)).is_some_and(|l| l.up)))
             .collect();
+        ctx.port_up = dev.logical_up(&ctx.phys_up);
         let r = f(dev, &mut ctx);
         dev.flush_ip(&mut ctx);
+        dev.pump(&mut ctx);
+        if let Some(m) = &dev.mirror {
+            m.copy(&mut ctx.out);
+        }
+        for i in 0..ctx.out.len() {
+            let (port, frame) = &ctx.out[i];
+            let name = || dev.lag_of(*port).map_or("", |l| l.name.as_str());
+            let real = dev.lag_egress(*port, frame, &ctx.phys_up);
+            if real.is_none() {
+                let text = format!("{}: 使えるリンクがない → 送信不可", name());
+                ctx.log(Layer::L2, text);
+            }
+            ctx.out[i].0 = real.unwrap_or(usize::MAX);
+        }
         for (layer, text) in ctx.logs {
             self.push_log(Some(id), layer, text, cause);
         }
@@ -551,6 +657,9 @@ impl Network {
             let parent = overrides.peek().filter(|(range, _)| range.contains(&index))
                 .map_or(cause, |(_, parent)| *parent);
             self.transmit(id, port, frame, parent);
+        }
+        for a in ctx.air {
+            self.transmit_air(id, a, cause);
         }
         for event in &ctx.bridge_out {
             let info = match event {
@@ -591,7 +700,7 @@ impl Network {
         // the link may have been removed or taken down while in flight
         let link_ok = self
             .trace_get(ev.trace_id)
-            .map(|t| self.links.get(&t.link).map(|l| l.up).unwrap_or(false))
+            .map(|t| t.link == AIR || self.links.get(&t.link).is_some_and(|l| l.up))
             .unwrap_or(true);
         if !link_ok || !self.devices.contains_key(&dev) {
             if let Some(t) = self.trace_get_mut(ev.trace_id) {
@@ -617,6 +726,9 @@ impl Network {
 
     fn terminal_capture(&mut self, device: DeviceId, port: usize, outbound: bool, frame: &EthernetFrame) {
         let Some(device) = self.devices.get_mut(&device) else { return };
+        if matches!(frame.payload, EtherPayload::Wifi(_)) {
+            return; // the station shows what was inside
+        }
         let Some(iface) = device.ports.get(port).filter(|p| p.enabled) else { return };
         if let Some(ip) = &mut device.ip {
             ip.rt.terminal.capture_frame(self.rt.now, port, &iface.name, outbound, frame);
@@ -723,10 +835,7 @@ impl Network {
     }
 
     pub fn http_get(&mut self, dev: DeviceId, target: impl std::fmt::Display, port: u16) {
-        let t = target.to_string();
-        self.run_ip(dev, |ip, ctx| {
-            ip.run_target(ctx, &t, AfterResolve::Http { port, path: "/".into() });
-        });
+        self.http_get_path(dev, target, port, "/");
     }
 
     /// HTTP GET of a given path (e.g. "/download/100000" for bulk data).
@@ -734,6 +843,12 @@ impl Network {
         let t = target.to_string();
         let path = path.to_string();
         self.run_ip(dev, |ip, ctx| {
+            if let Some(proxy) = ip.http_proxy.as_deref().and_then(crate::web::parse_proxy) {
+                let to = proxy.0.clone();
+                let request = crate::web::WebRequest { host: t, port, path, proxy: Some(proxy), ..Default::default() };
+                ip.run_target(ctx, &to, AfterResolve::Web { request, notify: None });
+                return;
+            }
             ip.run_target(ctx, &t, AfterResolve::Http { port, path });
         });
     }
@@ -741,8 +856,10 @@ impl Network {
     /// Request a URL using the simulated DNS, TCP and optional TLS stacks.
     pub fn web_get(&mut self, dev: DeviceId, url: &str) -> Result<(), String> {
         let request = crate::web::WebRequest::parse(url)?;
-        let host = request.host.clone();
         self.run_ip(dev, |ip, ctx| {
+            let mut request = request;
+            request.proxy = ip.http_proxy.as_deref().and_then(crate::web::parse_proxy);
+            let host = request.connect_to().0;
             ip.run_target(ctx, &host, AfterResolve::Web { request, notify: None });
         }).ok_or_else(|| "IP スタックを持つ機器を選んでください".to_string())
     }
@@ -763,7 +880,21 @@ impl Network {
                 command: line.into(), start: self.rt.next_trace, end: None,
             });
         }
-        self.run_ip(dev, |ip, ctx| ip.terminal_command(ctx, line));
+        let d = &self.devices[&dev];
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let output = match words[..] {
+            ["show", "etherchannel" | "lacp" | "lag", ..] => Some(d.show_lag()),
+            ["show", "wifi" | "wlan" | "wireless" | "ap", ..] | ["iwconfig" | "iw", ..] => Some(d.show_wifi(self.rt.now)),
+            ["show", "spanning-tree", ..] => d.switch.as_ref().map(|s| s.show_stp(&d.port_names())),
+            _ => None,
+        };
+        self.run_ip(dev, |ip, ctx| match output {
+            Some(text) => {
+                ip.rt.terminal.push(&format!("{} $ {line}", ctx.dev_name));
+                ip.rt.terminal.push(&text);
+            }
+            None => ip.terminal_command(ctx, line),
+        });
     }
 
     /// Resolve a name through DNS (result appears in the log).
@@ -793,12 +924,15 @@ impl Network {
         let todo: Vec<(DeviceId, usize)> = self
             .devices
             .values()
-            .filter_map(|d| d.ip.as_ref().map(|ip| (d.id, ip)))
-            .flat_map(|(id, ip)| {
+            .filter_map(|d| d.ip.as_ref().map(|ip| (d, ip)))
+            .flat_map(|(d, ip)| {
+                let id = d.id;
+                // (a wireless client asks once it is connected)
+                let radio = |i: &crate::ipnode::L3Iface| i.port.and_then(|p| d.ports.get(p)).is_some_and(|p| p.kind == PortKind::Radio);
                 ip.ifaces
                     .iter()
                     .enumerate()
-                    .filter(|(_, i)| i.dhcp_client && i.addr.is_none())
+                    .filter(|(_, i)| i.dhcp_client && i.addr.is_none() && !radio(i))
                     .map(move |(n, _)| (id, n))
                     .collect::<Vec<_>>()
             })

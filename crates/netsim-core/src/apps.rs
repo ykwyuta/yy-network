@@ -24,6 +24,10 @@ pub enum App {
     Bridge { conn_id: u64, outbound: bool },
     /// BGP session (TCP 179) with a neighbour.
     Bgp { peer: std::net::Ipv4Addr, rx: Vec<u8> },
+    ProxyFront(Box<crate::proxy::ProxyFront>),
+    ProxyBack(Box<crate::proxy::ProxyBack>),
+    LbProbe(crate::lb::Probe),
+    Scan { started: crate::SimTime, done: bool },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -135,7 +139,7 @@ pub fn http_request_complete(req: &[u8]) -> Option<String> {
     }
 }
 
-pub fn http_response(device: &str, server_ip: std::net::IpAddr, client_ip: std::net::IpAddr, request_line: &str, message: &str, now: &str) -> Vec<u8> {
+pub fn http_response(device: &str, server_ip: std::net::IpAddr, client_ip: std::net::IpAddr, request_line: &str, message: &str, now: &str, extra: &[(&str, String)]) -> Vec<u8> {
     let words: Vec<_> = request_line.split_whitespace().collect();
     let [method, path, "HTTP/1.0" | "HTTP/1.1"] = words.as_slice() else {
         return http_error("400 Bad Request");
@@ -144,7 +148,7 @@ pub fn http_response(device: &str, server_ip: std::net::IpAddr, client_ip: std::
         return http_error("400 Bad Request");
     }
     let head = match *method {
-        "GET" => false,
+        "GET" | "POST" => false,
         "HEAD" => true,
         _ => return http_error("405 Method Not Allowed"),
     };
@@ -161,6 +165,10 @@ pub fn http_response(device: &str, server_ip: std::net::IpAddr, client_ip: std::
         }
         return r;
     }
+    if let Some(code) = path.strip_prefix("/status/").and_then(|c| c.parse::<u16>().ok()).filter(|c| (200..600).contains(c)) {
+        return http_error(&format!("{code} Test"));
+    }
+    let extra: String = extra.iter().map(|(k, v)| format!("<tr><td>{k}</td><td>{}</td></tr>", html_escape(v))).collect();
     let msg = if message.is_empty() {
         String::new()
     } else {
@@ -175,7 +183,7 @@ td{{padding:.2em 1em .2em 0}}.msg{{font-size:1.2em}}</style></head><body><div cl
 <table><tr><td>サーバIP</td><td>{server_ip}</td></tr>\
 <tr><td>クライアントIP (サーバから見た送信元)</td><td>{client_ip}</td></tr>\
 <tr><td>リクエスト</td><td>{req}</td></tr>\
-<tr><td>パス</td><td>{path}</td></tr>\
+<tr><td>パス</td><td>{path}</td></tr>{extra}\
 <tr><td>シミュレーション時刻</td><td>{now} s</td></tr></table></div></body></html>",
         dev = html_escape(device),
         req = html_escape(request_line),
@@ -193,7 +201,7 @@ td{{padding:.2em 1em .2em 0}}.msg{{font-size:1.2em}}</style></head><body><div cl
 }
 
 pub(crate) fn http_error(status: &str) -> Vec<u8> {
-    let allow = if status.starts_with("405") { "Allow: GET, HEAD\r\n" } else { "" };
+    let allow = if status.starts_with("405") { "Allow: GET, HEAD, POST\r\n" } else { "" };
     format!("HTTP/1.1 {status}\r\n{allow}Content-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
 }
 

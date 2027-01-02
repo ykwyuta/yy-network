@@ -11,6 +11,7 @@ use std::net::Ipv4Addr;
 
 pub const ETHERTYPE_IPV4: u16 = 0x0800;
 pub const ETHERTYPE_ARP: u16 = 0x0806;
+pub const ETHERTYPE_IPV6: u16 = 0x86dd;
 pub const ETHERTYPE_VLAN: u16 = 0x8100;
 
 pub const PROTO_ICMP: u8 = 1;
@@ -33,6 +34,8 @@ pub enum EtherPayload {
     Ipv6(crate::ipv6::Ipv6Packet),
     /// IEEE 802.1D BPDU (802.3 length + LLC encapsulation).
     Bpdu(crate::stp::Bpdu),
+    /// 802.11: what is in the air instead of Ethernet.
+    Wifi(Box<crate::wifi::WifiFrame>),
     Raw { ethertype: u16, data: Vec<u8> },
 }
 
@@ -169,7 +172,29 @@ pub enum ProtoClass {
     Dns,
     Stp,
     Ospf,
+    /// Keeps links and gateways redundant: LACP, VRRP.
+    Redundancy,
+    /// Packets inside packets: GRE, ESP, IKE, WireGuard, VXLAN.
+    Tunnel,
+    /// Wireless management.
+    Wireless,
     Other,
+}
+
+/// Protocols kept as bytes: (summary, layer title, details).
+fn raw_ip(proto: u8, data: &[u8]) -> Option<(String, &'static str, Vec<String>)> {
+    match proto {
+        crate::vrrp::PROTO_VRRP => Some((crate::vrrp::summary(data)?, "L3 VRRPv3", crate::vrrp::describe(data)?)),
+        _ => crate::ipsec::describe_ip(proto, data).or_else(|| crate::tunnel::describe_ip(proto, data)),
+    }
+}
+
+/// Tunnels in UDP: (summary, details).
+fn udp_tunnel(u: &UdpDatagram) -> Option<(String, Vec<String>)> {
+    crate::tunnel::describe_vxlan(u)
+        .or_else(|| crate::wifi::describe_capwap(u))
+        .or_else(|| crate::ipsec::describe_udp(u))
+        .or_else(|| crate::wg::summary(&u.payload).map(|s| (s, vec![])))
 }
 
 impl EthernetFrame {
@@ -191,7 +216,14 @@ impl EthernetFrame {
     pub fn is_keepalive(&self) -> bool {
         match &self.payload {
             EtherPayload::Bpdu(b) => !b.tc() && !b.proposal() && !b.agreement(),
-            EtherPayload::Ipv4(p) => matches!(&p.payload, IpPayload::Ospf(o) if o.is_hello()),
+            EtherPayload::Ipv4(p) => match &p.payload {
+                IpPayload::Ospf(o) => o.is_hello(),
+                IpPayload::Raw { proto, .. } => *proto == crate::vrrp::PROTO_VRRP,
+                IpPayload::Udp(u) => u.dst_port == crate::wifi::CAPWAP_CONTROL || crate::ipsec::keepalive(u) || u.payload.len() == 32 && crate::wg::summary(&u.payload).is_some(),
+                _ => false,
+            },
+            EtherPayload::Raw { ethertype, .. } => *ethertype == crate::lacp::ETHERTYPE_SLOW,
+            EtherPayload::Wifi(w) => w.is_keepalive(),
             _ => false,
         }
     }
@@ -210,14 +242,20 @@ impl EthernetFrame {
                         ProtoClass::Dhcp
                     } else if u.src_port == 53 || u.dst_port == 53 {
                         ProtoClass::Dns
+                    } else if udp_tunnel(u).is_some() {
+                        ProtoClass::Tunnel
                     } else {
                         ProtoClass::Udp
                     }
                 }
+                IpPayload::Raw { proto: crate::vrrp::PROTO_VRRP, .. } => ProtoClass::Redundancy,
+                IpPayload::Raw { proto: 4 | 41 | 47 | 50, .. } => ProtoClass::Tunnel,
                 IpPayload::Fragment(_) | IpPayload::Raw { .. } => ProtoClass::Other,
             },
             EtherPayload::Ipv6(ip) => ip.class(),
+            EtherPayload::Raw { ethertype: crate::lacp::ETHERTYPE_SLOW, .. } => ProtoClass::Redundancy,
             EtherPayload::Raw { .. } => ProtoClass::Other,
+            EtherPayload::Wifi(w) => w.class(),
         }
     }
 
@@ -230,6 +268,7 @@ impl EthernetFrame {
             EtherPayload::Ipv6(ip) => ip.total_len(),
             EtherPayload::Bpdu(bpdu) => bpdu.encode().len() + if bpdu.vlan.is_some() { 8 } else { 3 },
             EtherPayload::Raw { data, .. } => data.len(),
+            EtherPayload::Wifi(w) => w.wire_len(),
         };
         (header + payload).max(60)
     }
@@ -268,6 +307,10 @@ impl EthernetFrame {
                             d.summary()
                         } else if let Some(r) = crate::rip::RipMessage::of(u) {
                             r.summary()
+                        } else if let Some((s, _)) = udp_tunnel(u) {
+                            s
+                        } else if let Some(s) = crate::tftp::summary(u) {
+                            s
                         } else {
                             format!(
                                 "UDP {} → {} len={}",
@@ -298,11 +341,13 @@ impl EthernetFrame {
                         f.data.len(),
                         if f.more { " MF" } else { " (最後)" }
                     ),
-                    IpPayload::Raw { proto, data } => format!("IP proto={proto} len={}", data.len()),
+                    IpPayload::Raw { proto, data } => raw_ip(*proto, data).map_or_else(|| format!("IP proto={proto} len={}", data.len()), |x| x.0),
                 };
                 let df = if ip.df { " DF" } else { "" };
                 format!("{} → {} {} TTL={}{df}", ip.src, ip.dst, l4, ip.ttl)
             }
+            EtherPayload::Wifi(w) => w.summary(),
+            EtherPayload::Raw { ethertype: crate::lacp::ETHERTYPE_SLOW, data } => crate::lacp::summary(data).unwrap_or_default(),
             EtherPayload::Raw { ethertype, data } => {
                 format!("EtherType 0x{ethertype:04x} len={}", data.len())
             }
@@ -326,6 +371,7 @@ impl EthernetFrame {
             EtherPayload::Ipv6(_) => 0x86dd,
             EtherPayload::Bpdu(_) => 0,
             EtherPayload::Raw { ethertype, .. } => *ethertype,
+            EtherPayload::Wifi(_) => crate::wifi::ETHERTYPE_WIFI,
         };
         let title = if let EtherPayload::Bpdu(b) = &self.payload {
             if b.vlan.is_some() {
@@ -415,6 +461,10 @@ impl EthernetFrame {
                                 format!("ペイロード: {} bytes", u.payload.len()),
                             ],
                         ));
+                        if let Some((s, mut v)) = udp_tunnel(u) {
+                            v.insert(0, s);
+                            out.push(("トンネル".into(), v));
+                        }
                         if let Some(d) = crate::dhcp::DhcpMessage::decode(&u.payload) {
                             out.push(("L7 DHCP".into(), d.describe()));
                         } else if let Some(d) = dns_of(u) {
@@ -465,10 +515,18 @@ impl EthernetFrame {
                             },
                         ],
                     )),
+                    IpPayload::Raw { proto, data } if raw_ip(*proto, data).is_some() => {
+                        let (_, title, lines) = raw_ip(*proto, data).unwrap();
+                        out.push((title.into(), lines));
+                    }
                     IpPayload::Raw { data, .. } => {
                         out.push(("データ".into(), vec![format!("{} bytes", data.len())]))
                     }
                 }
+            }
+            EtherPayload::Wifi(w) => out.push(("L2 IEEE 802.11".into(), w.describe())),
+            EtherPayload::Raw { ethertype: crate::lacp::ETHERTYPE_SLOW, data } => {
+                out.push(("L2 LACP".into(), crate::lacp::describe(data).unwrap_or_default()))
             }
             EtherPayload::Raw { data, .. } => {
                 out.push(("データ".into(), vec![format!("{} bytes", data.len())]))
@@ -521,6 +579,10 @@ impl EthernetFrame {
             EtherPayload::Ipv6(ip) => {
                 b.extend_from_slice(&0x86ddu16.to_be_bytes());
                 b.extend_from_slice(&ip.encode());
+            }
+            EtherPayload::Wifi(w) => {
+                b.extend_from_slice(&crate::wifi::ETHERTYPE_WIFI.to_be_bytes());
+                b.extend_from_slice(&w.encode());
             }
             EtherPayload::Raw { ethertype, data } => {
                 b.extend_from_slice(&ethertype.to_be_bytes());
@@ -773,7 +835,12 @@ pub fn proto_name(p: u8) -> &'static str {
         PROTO_TCP => "TCP",
         PROTO_UDP => "UDP",
         58 => "ICMPv6",
+        4 => "IPIP",
+        41 => "IPv6 in IP",
+        47 => "GRE",
+        50 => "ESP",
         89 => "OSPF",
+        crate::vrrp::PROTO_VRRP => "VRRP",
         _ => "?",
     }
 }

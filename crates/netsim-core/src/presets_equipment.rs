@@ -1,0 +1,290 @@
+//! Sample topologies for redundancy, load balancers, security devices,
+//! proxies, VPNs and wireless LAN.
+
+use crate::crypt::{sha256, to_base64};
+use crate::device::{DeviceId, DeviceType};
+use crate::ipnode::{DhcpPool, L3Iface, StaticRoute};
+use crate::ipsec::IpsecConn;
+use crate::lacp::LagMode;
+use crate::lb::{HealthCheck, LbMember, LbMode, LbPersistence, VirtualServer};
+use crate::network::Network;
+use crate::presets::{cidr, ip, NetBuilder};
+use crate::resolver::DnsRecord;
+use crate::stp::StpMode;
+use crate::switch::PortMode;
+use crate::tunnel::TunnelKind;
+use crate::vrrp::VrrpGroup;
+use crate::waf::WafConfig;
+use crate::wg::{WgPeer, WireGuard};
+use crate::wifi::{Profile, Security, Ssid};
+use DeviceType::*;
+
+fn host(n: &mut Network, t: DeviceType, name: &str, at: (f32, f32), a: &str, gw: &str) -> DeviceId {
+    let d = n.dev(t, name, at.0, at.1);
+    n.addr(d, 0, a);
+    n.ip_mut(d).unwrap().set_default_gateway(gw.parse().ok());
+    d
+}
+
+fn trunk(n: &mut Network, d: DeviceId, port: usize) {
+    n.devices.get_mut(&d).unwrap().switch.as_mut().unwrap().modes[port] = PortMode::Trunk { native: 1, allowed: vec![] };
+}
+
+fn members(list: &[&str]) -> Vec<LbMember> {
+    list.iter().map(|a| LbMember { ip: ip(a), ..Default::default() }).collect()
+}
+
+/// Switches that are joined to each other: no waiting for 802.1D timers.
+fn rapid(n: &mut Network) {
+    for sw in n.devices.values_mut().filter_map(|d| d.switch.as_mut()) {
+        sw.stp.mode = StpMode::Rstp;
+    }
+}
+
+/// Two routers share a gateway address; the switches are joined by a bundle.
+pub(crate) fn redundancy() -> Network {
+    let mut n = Network::new();
+    let pc1 = host(&mut n, Pc, "PC1", (110.0, 150.0), "192.168.10.11/24", "192.168.10.254");
+    let pc2 = host(&mut n, Pc, "PC2", (110.0, 400.0), "192.168.10.12/24", "192.168.10.254");
+    let s1 = n.dev(Switch, "SW1", 290.0, 150.0);
+    let s2 = n.dev(Switch, "SW2", 290.0, 400.0);
+    let r1 = n.dev(Router, "R1", 480.0, 150.0);
+    let r2 = n.dev(Router, "R2", 480.0, 400.0);
+    let core = n.dev(Switch, "CORE", 660.0, 275.0);
+    let sv = host(&mut n, Server, "SV1", (820.0, 275.0), "10.0.0.80/24", "10.0.0.254");
+    n.link(pc1, 0, s1, 0);
+    n.link(pc2, 0, s2, 0);
+    for p in [6, 7] {
+        n.link(s1, p, s2, p);
+    }
+    for s in [s1, s2] {
+        n.devices.get_mut(&s).unwrap().set_lag("Po1", &[6, 7], LagMode::Active);
+    }
+    for (k, r, s) in [(1u8, r1, s1), (2, r2, s2)] {
+        n.addr(r, 0, &format!("192.168.10.{k}/24"));
+        n.addr(r, 1, &format!("10.0.0.{k}/24"));
+        n.link(r, 0, s, 1);
+        n.link(r, 1, core, k as usize - 1);
+        n.ip_mut(r).unwrap().vrrp = [("Gi0/0", 10, "192.168.10.254", "Gi0/1"), ("Gi0/1", 20, "10.0.0.254", "Gi0/0")]
+            .into_iter()
+            .map(|(i, vrid, vip, track)| VrrpGroup {
+                iface: i.into(), vrid, vip: ip(vip), priority: if k == 1 { 110 } else { 100 }, track: Some(track.into()), ..Default::default()
+            })
+            .collect();
+    }
+    n.link(sv, 0, core, 7);
+    rapid(&mut n);
+    n
+}
+
+/// An L4 and an L7 virtual server in front of three web servers.
+pub(crate) fn load_balancer() -> Network {
+    let mut n = Network::new();
+    let sw = n.dev(Switch, "SW1", 290.0, 275.0);
+    for (i, y) in [150.0, 400.0].into_iter().enumerate() {
+        let pc = host(&mut n, Pc, &format!("PC{}", i + 1), (110.0, y), &format!("10.0.0.{}/24", 11 + i), "10.0.0.1");
+        n.link(pc, 0, sw, i);
+    }
+    let lb = host(&mut n, LoadBalancer, "LB1", (470.0, 275.0), "10.0.0.1/24", "");
+    n.addr(lb, 1, "172.16.0.1/24");
+    n.link(lb, 0, sw, 7);
+    let back = n.dev(Switch, "SW2", 640.0, 275.0);
+    n.link(lb, 1, back, 7);
+    for i in 0..3 {
+        let sv = host(&mut n, Server, &format!("WEB{}", i + 1), (810.0, 130.0 + 145.0 * i as f32), &format!("172.16.0.{}/24", 11 + i), "172.16.0.1");
+        n.link(sv, 0, back, i);
+    }
+    let all = ["172.16.0.11", "172.16.0.12", "172.16.0.13"];
+    let mut by_path = members(&all);
+    by_path[2].path = "/images".into();
+    n.ip_mut(lb).unwrap().lb = vec![
+        VirtualServer { name: "l4".into(), vip: ip("10.0.0.100"), snat: false, members: members(&all), ..Default::default() },
+        VirtualServer {
+            name: "l7".into(), vip: ip("10.0.0.101"), port: 443, tls: true, mode: LbMode::L7Http, persistence: LbPersistence::Cookie,
+            health: HealthCheck::Http("/".into()), members: by_path, ..Default::default()
+        },
+    ];
+    n
+}
+
+/// Attacker - IPS - WAF - web server.
+pub(crate) fn security() -> Network {
+    let mut n = Network::new();
+    let out = n.dev(Switch, "WAN", 270.0, 275.0);
+    for (i, (name, y)) in [("Client", 150.0), ("Attacker", 400.0)].into_iter().enumerate() {
+        let pc = host(&mut n, Pc, name, (110.0, y), &format!("203.0.113.{}/24", 50 + i), "");
+        n.link(pc, 0, out, i);
+    }
+    let ips = n.dev(Ips, "IPS1", 420.0, 275.0);
+    let waf = host(&mut n, Waf, "WAF1", (570.0, 275.0), "203.0.113.80/24", "");
+    n.addr(waf, 1, "192.168.20.1/24");
+    let dmz = n.dev(Switch, "DMZ", 710.0, 275.0);
+    let web = host(&mut n, Server, "WEB1", (850.0, 190.0), "192.168.20.80/24", "192.168.20.1");
+    let ids = n.dev(Ips, "IDS1", 850.0, 400.0);
+    n.link(out, 7, ips, 0);
+    n.link(ips, 1, waf, 0);
+    n.link(waf, 1, dmz, 7);
+    n.link(web, 0, dmz, 0);
+    n.link(ids, crate::ips::MONITOR, dmz, 6);
+    n.devices.get_mut(&ids).unwrap().ips.as_mut().unwrap().cfg.prevent = false;
+    n.devices.get_mut(&dmz).unwrap().mirror = Some(crate::ips::Mirror { sources: vec![0], to: 6 });
+    // the two halves of the defence are seen best one at a time
+    n.devices.get_mut(&ips).unwrap().ips.as_mut().unwrap().cfg.web = false;
+    n.ip_mut(waf).unwrap().lb = vec![VirtualServer {
+        name: "web".into(), vip: ip("203.0.113.80"), mode: LbMode::L7Http, members: members(&["192.168.20.80"]),
+        waf: WafConfig { enabled: true, ..Default::default() }, ..Default::default()
+    }];
+    n
+}
+
+/// An office that may reach the web only through a proxy, and a file server.
+pub(crate) fn proxy_files() -> Network {
+    let mut n = Network::new();
+    let sw = n.dev(Switch, "LAN", 300.0, 275.0);
+    for (i, y) in [150.0, 400.0].into_iter().enumerate() {
+        let pc = host(&mut n, Pc, &format!("PC{}", i + 1), (110.0, y), &format!("192.168.1.{}/24", 11 + i), "");
+        n.ip_mut(pc).unwrap().http_proxy = Some("192.168.1.5:3128".into());
+        n.link(pc, 0, sw, i);
+    }
+    let fs = host(&mut n, FileServer, "FS1", (300.0, 440.0), "192.168.1.20/24", "");
+    n.link(fs, 0, sw, 2);
+    let f = n.ip_mut(fs).unwrap();
+    f.services.ftp_users = vec!["taro:himitsu".into()];
+    let px = host(&mut n, Proxy, "PROXY1", (480.0, 275.0), "192.168.1.5/24", "");
+    n.addr(px, 1, "203.0.113.5/24");
+    n.link(px, 0, sw, 7);
+    let wan = n.dev(Switch, "WAN", 640.0, 275.0);
+    n.link(px, 1, wan, 7);
+    for (i, name) in ["news", "games"].into_iter().enumerate() {
+        let sv = host(&mut n, Server, name, (810.0, 150.0 + 125.0 * i as f32), &format!("203.0.113.{}/24", 80 + i), "");
+        n.link(sv, 0, wan, i);
+    }
+    let dns = host(&mut n, Server, "DNS", (810.0, 400.0), "203.0.113.53/24", "");
+    n.link(dns, 0, wan, 3);
+    let d = n.ip_mut(dns).unwrap();
+    d.services.dns = true;
+    d.dns_records = vec![DnsRecord::a("www.news.test", ip("203.0.113.80")), DnsRecord::a("www.games.test", ip("203.0.113.81"))];
+    let p = n.ip_mut(px).unwrap();
+    p.dns_server = Some(ip("203.0.113.53"));
+    p.proxy.deny = vec!["games.test".into()];
+    n
+}
+
+/// Two offices joined by IPsec, and a laptop that dials in with WireGuard.
+pub(crate) fn vpn() -> Network {
+    let mut n = Network::new();
+    let isp = n.dev(Router, "ISP", 480.0, 180.0);
+    n.addr(isp, 0, "198.51.100.1/24");
+    n.addr(isp, 1, "203.0.113.1/24");
+    n.addr(isp, 2, "192.0.2.1/24");
+    let mut gw = vec![];
+    for (k, (name, x, wan, net)) in [("東京", 300.0, "198.51.100", 1), ("大阪", 660.0, "203.0.113", 2)].into_iter().enumerate() {
+        let g = n.dev(VpnGateway, &format!("VPN-{name}"), x, 300.0);
+        n.addr(g, 0, &format!("{wan}.2/24"));
+        n.addr(g, 2, &format!("192.168.{net}.1/24"));
+        n.ip_mut(g).unwrap().set_default_gateway(Some(ip(&format!("{wan}.1"))));
+        n.link(g, 0, isp, k);
+        let pc = host(&mut n, Pc, &format!("PC-{name}"), (if k == 0 { 130.0 } else { 830.0 }, 300.0), &format!("192.168.{net}.11/24"), &format!("192.168.{net}.1"));
+        n.link(pc, 0, g, 2);
+        let sv = host(&mut n, Server, &format!("SV-{name}"), (x, 440.0), &format!("192.168.{net}.80/24"), &format!("192.168.{net}.1"));
+        n.link(sv, 0, g, 3);
+        gw.push(g);
+    }
+    for (g, peer, here, there) in [(gw[0], "203.0.113.2", 1, 2), (gw[1], "198.51.100.2", 2, 1)] {
+        n.ip_mut(g).unwrap().ipsec = vec![IpsecConn {
+            name: "tokyo-osaka".into(), remote: ip(peer), psk: "k8s2-Zp0q-77Lm".into(),
+            local_nets: vec![cidr(&format!("192.168.{here}.0/24"))], remote_nets: vec![cidr(&format!("192.168.{there}.0/24"))], ..Default::default()
+        }];
+    }
+    // the sample always has the same (therefore worthless) keys
+    let key = |who: &str| to_base64(&sha256(&[b"yy-network sample ", who.as_bytes()]));
+    let laptop = host(&mut n, Laptop, "出張先のPC", (480.0, 60.0), "192.0.2.20/24", "192.0.2.1");
+    n.link(laptop, 0, isp, 2);
+    let (office, road) = (WireGuard { private_key: key("office"), ..Default::default() }, WireGuard { private_key: key("road"), ..Default::default() });
+    let (office_key, road_key) = (office.public_key(), road.public_key());
+    let peer = |name: &str, public_key: String, endpoint, allowed: &[&str]| WgPeer {
+        name: name.into(), public_key, endpoint, allowed: allowed.iter().map(|a| cidr(a)).collect(), ..Default::default()
+    };
+    let office = WireGuard { peers: vec![peer("出張先のPC", road_key, None, &["10.9.0.2/32"])], ..office };
+    let road = WireGuard { peers: vec![peer("VPN-東京", office_key, Some((ip("198.51.100.2"), 51820)), &["10.9.0.0/24", "192.168.1.0/24"])], ..road };
+    for (d, w, a) in [(gw[0], office, "10.9.0.1/24"), (laptop, road, "10.9.0.2/24")] {
+        let node = n.ip_mut(d).unwrap();
+        let name = node.add_tunnel(TunnelKind::WireGuard(Box::new(w)), ip("0.0.0.0"));
+        let i = node.iface_by_name(&name).unwrap();
+        node.ifaces[i].addr = Some(cidr(a));
+    }
+    n.ip_mut(laptop).unwrap().routes.push(StaticRoute { dest: cidr("192.168.1.0/24"), next_hop: ip("10.9.0.1") });
+    n
+}
+
+/// One L2 network in two places, over a routed network.
+pub(crate) fn vxlan() -> Network {
+    let mut n = Network::new();
+    let r = n.dev(Router, "R1", 480.0, 150.0);
+    for k in 1..=2u8 {
+        let x = if k == 1 { 300.0 } else { 660.0 };
+        n.addr(r, k as usize - 1, &format!("10.{k}.0.1/24"));
+        let s = n.dev(L3Switch, &format!("LEAF{k}"), x, 275.0);
+        n.link(s, 7, r, k as usize - 1);
+        let d = n.devices.get_mut(&s).unwrap();
+        d.set_routed(7, true);
+        let port = d.add_vxlan(100, vec![ip(&format!("10.{}.0.2", 3 - k))]).unwrap();
+        let sw = d.switch.as_mut().unwrap();
+        for p in [0, 1, port] {
+            sw.modes[p] = PortMode::Access { vlan: 10 };
+        }
+        let node = d.ip.as_mut().unwrap();
+        let i = node.ifaces.iter().position(|i| i.port == Some(7)).unwrap();
+        node.ifaces[i].addr = Some(cidr(&format!("10.{k}.0.2/24")));
+        node.set_default_gateway(Some(ip(&format!("10.{k}.0.1"))));
+        for p in 0..2u8 {
+            let t = if p == 0 { Pc } else { Server };
+            let h = host(&mut n, t, &format!("{}{k}", t.prefix()), (x + f32::from(p) * 160.0 - 80.0, 420.0), &format!("192.168.100.{}/24", u16::from(k) * 10 + u16::from(p)), "");
+            n.link(h, 0, s, p as usize);
+        }
+    }
+    n
+}
+
+/// A controller, two access points and stations to walk around with.
+pub(crate) fn wireless() -> Network {
+    let mut n = Network::new();
+    let core = n.dev(L3Switch, "CORE", 480.0, 110.0);
+    for v in [10u16, 20] {
+        let mac = crate::MacAddr::generate(core, 0);
+        n.ip_mut(core).unwrap().ifaces.push(L3Iface::svi(v, mac));
+    }
+    for (i, v) in [1, 10, 20].into_iter().enumerate() {
+        n.addr(core, i, &format!("10.0.{v}.1/24"));
+        n.ip_mut(core).unwrap().dhcp_pools.push(DhcpPool {
+            iface: format!("Vlan{v}"), start: ip(&format!("10.0.{v}.100")), end: ip(&format!("10.0.{v}.199")), gateway: Some(ip(&format!("10.0.{v}.1"))), dns: None, lease_secs: 3600,
+        });
+    }
+    let wlc = host(&mut n, WirelessController, "WLC1", (300.0, 110.0), "10.0.1.5/24", "10.0.1.1");
+    let sv = host(&mut n, Server, "SV1", (660.0, 110.0), "10.0.1.80/24", "10.0.1.1");
+    n.link(wlc, 0, core, 6);
+    n.link(sv, 0, core, 7);
+    trunk(&mut n, core, 6);
+    trunk(&mut n, wlc, 0);
+    n.devices.get_mut(&wlc).unwrap().wlc.as_mut().unwrap().ssids = vec![
+        Ssid { name: "office".into(), passphrase: "shanai-only".into(), security: Security::Wpa3, vlan: 10, ..Default::default() },
+        Ssid { name: "guest".into(), passphrase: "welcome123".into(), vlan: 20, isolation: true, central: true, ..Default::default() },
+    ];
+    for (k, x) in [340.0, 620.0].into_iter().enumerate() {
+        let ap = n.dev(AccessPoint, &format!("AP{}", k + 1), x, 280.0);
+        n.link(ap, 0, core, k);
+        trunk(&mut n, core, k);
+        trunk(&mut n, ap, 0);
+        n.devices.get_mut(&ap).unwrap().ap.as_mut().unwrap().controller = Some(ip("10.0.1.5"));
+    }
+    for (t, name, x, ssid, pass) in [
+        (Laptop, "社員PC", 250.0, "office", "shanai-only"),
+        (Smartphone, "社員スマホ", 380.0, "office", "shanai-only"),
+        (Smartphone, "来客スマホ", 680.0, "guest", "welcome123"),
+    ] {
+        let d = n.dev(t, name, x, 430.0);
+        n.devices.get_mut(&d).unwrap().sta.as_mut().unwrap().profiles = vec![Profile { ssid: ssid.into(), passphrase: pass.into() }];
+    }
+    rapid(&mut n);
+    n
+}

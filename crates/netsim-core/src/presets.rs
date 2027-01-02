@@ -31,6 +31,13 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("rip", "RIPv2: 距離ベクタ型ルーティングとポイズンリバース"),
     ("ospf-vlink", "OSPF 仮想リンク: バックボーンに直結しないエリア2をエリア1経由で接続"),
     ("bgp", "BGP-4: 3つのAS間の経路交換 (eBGP / iBGP / 最適経路選択)"),
+    ("redundancy", "冗長化: VRRPでゲートウェイを二重化、LACPでリンクを束ねる"),
+    ("lb", "ロードバランサ: L4 / L7 (HTTPS終端・Cookie・パス振り分け)"),
+    ("security", "セキュリティ: IPS・WAF・IDS (ミラーポート) で攻撃を防ぐ"),
+    ("proxy", "プロキシとファイルサーバ: サイト制限・キャッシュ・FTP / TFTP"),
+    ("vpn", "VPN: 拠点間 IPsec と、出張先からの WireGuard"),
+    ("vxlan", "VXLAN: 離れた2か所を1つのL2ネットワークにする"),
+    ("wifi", "無線LAN: コントローラ・AP 2台・ローミング・来客用SSID"),
 ];
 
 pub fn build(name: &str) -> Network {
@@ -53,14 +60,21 @@ pub fn build(name: &str) -> Network {
         "ospf-vlink" => ospf_vlink(),
         "pvst" => pvst(),
         "mstp" => mstp(),
+        "redundancy" => crate::presets_equipment::redundancy(),
+        "lb" => crate::presets_equipment::load_balancer(),
+        "security" => crate::presets_equipment::security(),
+        "proxy" => crate::presets_equipment::proxy_files(),
+        "vpn" => crate::presets_equipment::vpn(),
+        "vxlan" => crate::presets_equipment::vxlan(),
+        "wifi" => crate::presets_equipment::wireless(),
         _ => nat(),
     }
 }
 
-fn ip(s: &str) -> Ipv4Addr {
+pub(crate) fn ip(s: &str) -> Ipv4Addr {
     s.parse().unwrap()
 }
-fn cidr(s: &str) -> Ipv4Cidr {
+pub(crate) fn cidr(s: &str) -> Ipv4Cidr {
     s.parse().unwrap()
 }
 

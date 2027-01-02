@@ -1262,7 +1262,7 @@ impl Match {
                 };
                 check(c.ok(hit), &|| "cgroup: プロセスはルートの cgroup (classid 0) にいる".into())
             }
-            Match::Policy { none, .. } => check(*none, &|| "policy: このパケットは IPsec を通っていない".into()),
+            Match::Policy { inbound, none, options } => policy(if *inbound { &skb.sec_in } else { &skb.sec_out }, *none, options),
             Match::Socket { transparent, nowildcard } => match env.socket {
                 // (the services listen on every address)
                 None if *nowildcard && !*transparent && pair.is_some_and(|(_, d)| env.listen.contains(&(p.proto(), d))) => Ok(()),
@@ -1427,4 +1427,37 @@ impl Rule {
         }
         Ok(())
     }
+}
+
+/// `-m policy`: one protection at most is ever applied here.
+fn policy(sec: &Option<crate::ipsec::SecInfo>, none: bool, options: &[String]) -> Result<(), String> {
+    let Some(sec) = sec else {
+        return if none { Ok(()) } else { Err("policy: このパケットは IPsec を通っていない".into()) };
+    };
+    if none {
+        return Err("policy: このパケットは IPsec で守られている".into());
+    }
+    for o in options {
+        let (neg, o) = o.strip_prefix("! ").map_or((false, &o[..]), |o| (true, o));
+        let Some((name, v)) = o.split_once(' ') else {
+            if o == "--next" {
+                return Err("policy: 適用される IPsec は 1 段だけ".into());
+            }
+            continue;
+        };
+        let number = || v.strip_prefix("0x").map_or_else(|| v.parse().ok(), |h| u32::from_str_radix(h, 16).ok());
+        let ip = |ip: std::net::Ipv4Addr| v.parse::<crate::addr::Ipv4Cidr>().is_ok_and(|n| n.contains(ip));
+        let hit = match name {
+            "--reqid" => number() == Some(sec.conn as u32 + 1),
+            "--spi" => number() == Some(sec.spi),
+            "--proto" => matches!(v, "esp" | "50"),
+            "--mode" => (v == "transport") == sec.transport,
+            "--tunnel-src" => !sec.transport && ip(sec.src),
+            _ => !sec.transport && ip(sec.dst),
+        };
+        if hit == neg {
+            return Err(format!("policy: {name} が合わない"));
+        }
+    }
+    Ok(())
 }

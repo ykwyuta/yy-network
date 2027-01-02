@@ -29,6 +29,7 @@ pub use ipset::{IpSet, IpSets, SetRef};
 pub use pkt::{Pkt, PROTO_ICMPV6};
 pub use shell::{Host, Linux};
 pub use rule::*;
+pub(crate) use parse::service_name;
 
 use crate::addr::MacAddr;
 use crate::SimTime;

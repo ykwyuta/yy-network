@@ -743,6 +743,9 @@ impl YyApp {
             netsim_core::packet::ProtoClass::Dns,
             netsim_core::packet::ProtoClass::Stp,
             netsim_core::packet::ProtoClass::Ospf,
+            netsim_core::packet::ProtoClass::Redundancy,
+            netsim_core::packet::ProtoClass::Tunnel,
+            netsim_core::packet::ProtoClass::Wireless,
         ] {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
