@@ -52,6 +52,11 @@ impl LabWindow {
         }
     }
 
+    /// Close the window; true if it was open.
+    pub(crate) fn close(&mut self) -> bool {
+        self.page.take().is_some()
+    }
+
     pub(crate) fn open(&mut self, page: Page) {
         self.page = Some(page);
     }
@@ -84,12 +89,13 @@ impl LabWindow {
         }
         let Some(page) = self.page else { return };
         let mut open = true;
-        egui::Window::new(Page::ALL.iter().find(|(p, _)| *p == page).unwrap().1)
+        let window = egui::Window::new(Page::ALL.iter().find(|(p, _)| *p == page).unwrap().1)
             .id(egui::Id::unique("lab-window"))
             .open(&mut open)
             .default_size([620.0, 390.0])
             .max_width(root.ctx().content_rect().width() * 0.86)
-            .max_height(root.ctx().content_rect().height() * 0.8)
+            .max_height(root.ctx().content_rect().height() * 0.8);
+        crate::util::phone_window(window, root.ctx())
             .show(root.ctx(), |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("lab-content")

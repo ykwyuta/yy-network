@@ -8,6 +8,25 @@ use std::sync::Arc;
 /// Install a Japanese font so that the UI renders correctly: `font` is
 /// given by the web version (downloaded next to the page); the desktop
 /// version loads one from the OS (Windows ships Yu Gothic / Meiryo / MS Gothic).
+/// Where floating windows go on a phone (set each frame by the app).
+pub fn phone_area_id() -> egui::Id {
+    egui::Id::unique("yy-phone-window-area")
+}
+
+/// The compact (phone) layout is in use.
+pub fn is_phone(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<egui::Rect>(phone_area_id())).is_some()
+}
+
+/// On a phone, a floating window fills the space between the bars instead
+/// of floating (too small to move and resize with a finger).
+pub fn phone_window<'a>(window: egui::Window<'a>, ctx: &egui::Context) -> egui::Window<'a> {
+    match ctx.data(|d| d.get_temp::<egui::Rect>(phone_area_id())) {
+        Some(area) => window.fixed_rect(area.shrink(2.0)).collapsible(false),
+        None => window,
+    }
+}
+
 pub fn install_fonts(ctx: &egui::Context, font: Option<Vec<u8>>) {
     let mut fonts = egui::FontDefinitions::default();
     if let Some(bytes) = font {

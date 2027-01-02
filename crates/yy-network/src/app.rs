@@ -100,6 +100,20 @@ pub struct YyApp {
     pub ensure_visible: Option<DeviceId>,
     /// The "about / licence" window is open.
     show_about: bool,
+    /// Compact layout on a screen taller than wide (phone held upright):
+    /// tools at the bottom, panels as bottom sheets.
+    pub portrait: bool,
+    /// The canvas shows the drawing transposed (see canvas::View).
+    pub rotate_view: bool,
+    /// Choose `rotate_view` from the orientation at the next fit.
+    pub auto_rotate: bool,
+    /// Portrait: the packet sheet is in front of the settings sheet.
+    sheet_trace_front: bool,
+    sheet_prev: (bool, bool, Selection),
+    /// Time of the last "back" that did nothing (press again to quit).
+    last_back: Option<f64>,
+    /// Long-press menu of a device, at this screen position.
+    pub device_menu: Option<(DeviceId, egui::Pos2)>,
 }
 
 impl YyApp {
@@ -177,6 +191,13 @@ impl YyApp {
             fit_request: true,
             ensure_visible: None,
             show_about: false,
+            portrait: false,
+            rotate_view: false,
+            auto_rotate: true,
+            sheet_trace_front: false,
+            sheet_prev: (false, false, Selection::None),
+            last_back: None,
+            device_menu: None,
         }
     }
 
@@ -200,6 +221,7 @@ impl YyApp {
         self.trace_rows = Default::default();
         self.bridge_sig.clear();
         self.fit_request = true;
+        self.auto_rotate = true;
     }
 
     fn sync_bridge(&mut self) {
@@ -247,96 +269,189 @@ impl YyApp {
         }
     }
 
-    /// Top bar for phones: everything that the side panels and the wide bar
-    /// offer, as large icon buttons and menus.
+    /// Top bar for phones. Landscape: everything in one row. Portrait: menu,
+    /// run controls and the bridge; the tools go to [`Self::tool_bar`].
     fn compact_bar(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button(RichText::new("☰").size(18.0), |ui| {
-                ui.menu_button("ファイル", |ui| self.file_menu(ui));
-                ui.menu_button("サンプル", |ui| self.sample_menu(ui));
-                ui.menu_button("表示", |ui| self.view_menu(ui));
-                ui.menu_button("演習・診断", |ui| self.lab_menu(ui));
-                ui.menu_button("速度", |ui| {
-                    let mut s = lock(&self.shared);
-                    Self::speed_controls(ui, &mut s);
-                });
-                if ui.button("リセット (テーブル・トレース・時刻を消去)").clicked() {
-                    self.reset_runtime();
-                    ui.close();
-                }
-            });
-            {
-                let mut s = lock(&self.shared);
-                let (icon, tip) = if s.running { ("⏸", "一時停止") } else { ("▶", "実行") };
-                if ui.button(RichText::new(icon).size(18.0)).on_hover_text(tip).clicked() {
-                    s.running = !s.running;
-                }
-                if ui.add_enabled(!s.running, egui::Button::new(RichText::new("⏭").size(18.0))).clicked() && !s.net.step_event() {
-                    self.status = "処理待ちのフレームはありません".into();
-                }
-            }
+            self.menu_and_run(ui);
             ui.separator();
-            for (t, icon, name) in [(Tool::Select, "🖱", "選択/移動"), (Tool::Connect, "🔌", "ケーブル接続"), (Tool::Delete, "🗑", "削除")] {
-                if ui.selectable_label(self.tool == t, RichText::new(icon).size(18.0)).on_hover_text(name).clicked() {
-                    self.tool = t;
-                    self.connect_from = None;
-                    self.status = match t {
-                        Tool::Connect => "ケーブル接続: 機器を2つ順にタップ".into(),
-                        Tool::Delete => "削除: 機器かケーブルをタップ".into(),
-                        _ => "選択/移動: タップで選択、ドラッグで移動、2本指で拡大縮小".into(),
-                    };
+            if self.portrait {
+                if ui.button(RichText::new("⛶").size(20.0)).on_hover_text("全体を表示").clicked() {
+                    self.fit_request = true;
                 }
+            } else {
+                self.tools(ui, false);
+                ui.separator();
             }
-            let placing = matches!(self.tool, Tool::Place(_));
-            ui.menu_button(RichText::new(if placing { "＋機器 ●" } else { "＋機器" }).size(15.0), |ui| {
-                let max_h = (ui.ctx().content_rect().height() - 60.0).max(120.0);
-                egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
-                    for t in DeviceType::ALL {
-                        if ui.button(format!("{}  [{}]", t.label(), t.layer())).clicked() {
-                            self.tool = Tool::Place(t);
-                            self.status = format!("{} を置く場所をタップ", t.label());
-                            ui.close();
-                        }
-                    }
-                });
-            });
-            if ui.button(RichText::new("⛶").size(18.0)).on_hover_text("全体を表示").clicked() {
-                self.fit_request = true;
-            }
-            ui.separator();
-            if ui.selectable_label(self.compact_trace, RichText::new("📦").size(18.0)).on_hover_text("パケット・ログ").clicked() {
-                self.compact_trace = !self.compact_trace;
-            }
-            let info = self.compact_info || self.selected != Selection::None;
-            if ui.selectable_label(info, RichText::new("ℹ").size(18.0)).on_hover_text("設定・状態・説明").clicked() {
-                if info {
-                    self.compact_info = false;
-                    self.selected = Selection::None;
-                } else {
-                    self.compact_info = true;
-                }
-            }
-            if !crate::WEB {
-                let mut s = lock(&self.shared);
-                let on = s.bridge_on;
-                let txt = if on {
-                    RichText::new("🌐 外部 ON").color(Color32::from_rgb(20, 140, 60)).strong()
-                } else {
-                    RichText::new("🌐 外部 OFF")
-                };
-                if ui.button(txt.size(15.0)).clicked() {
-                    s.bridge_on = !on;
-                    self.status = if on {
-                        "外部接続を停止しました".into()
-                    } else {
-                        let lan = crate::local_ip().map(|i| i.to_string()).unwrap_or("?".into());
-                        format!("外部接続 ON: この端末は localhost、同じWi-Fiの機器からは {lan} (全IFを許可したポートのみ) で接続できます")
-                    };
-                }
-            }
+            self.bridge_button(ui);
             let s = lock(&self.shared);
             ui.label(RichText::new(format!("t={}s", fmt_time(s.net.rt.now))).small().monospace());
         });
+    }
+
+    /// Portrait: tool buttons with labels along the bottom edge.
+    fn tool_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            self.tools(ui, true);
+        });
+    }
+
+    fn menu_and_run(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(RichText::new("☰").size(20.0), |ui| {
+            ui.menu_button("ファイル", |ui| self.file_menu(ui));
+            ui.menu_button("サンプル", |ui| self.sample_menu(ui));
+            ui.menu_button("表示", |ui| self.view_menu(ui));
+            ui.menu_button("演習・診断", |ui| self.lab_menu(ui));
+            ui.menu_button("速度", |ui| {
+                let mut s = lock(&self.shared);
+                Self::speed_controls(ui, &mut s);
+            });
+            if ui.button("リセット (テーブル・トレース・時刻を消去)").clicked() {
+                self.reset_runtime();
+                ui.close();
+            }
+        });
+        let mut s = lock(&self.shared);
+        let (icon, tip) = if s.running { ("⏸", "一時停止") } else { ("▶", "実行") };
+        if ui.button(RichText::new(icon).size(20.0)).on_hover_text(tip).clicked() {
+            s.running = !s.running;
+            self.status = if s.running { "実行中".into() } else { "一時停止中: ⏭ でフレームを1つずつ進めます".into() };
+        }
+        if ui.add_enabled(!s.running, egui::Button::new(RichText::new("⏭").size(20.0))).on_hover_text("1ステップ").clicked()
+            && !s.net.step_event()
+        {
+            self.status = "処理待ちのフレームはありません".into();
+        }
+    }
+
+    /// A toolbar button: the icon, and under it a short label (portrait).
+    fn tool_button(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str, labelled: bool) -> egui::Response {
+        if !labelled {
+            return ui.add(egui::Button::selectable(selected, RichText::new(icon).size(20.0))).on_hover_text(label);
+        }
+        let color = ui.visuals().text_color();
+        let mut job = egui::text::LayoutJob { halign: egui::Align::Center, ..Default::default() };
+        job.append(icon, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(21.0), color, ..Default::default() });
+        job.append("\n", 0.0, egui::TextFormat { font_id: egui::FontId::proportional(4.0), color, ..Default::default() });
+        job.append(label, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.0), color, ..Default::default() });
+        let width = ((ui.available_width() - 2.0) / 7.0).clamp(44.0, 72.0);
+        ui.add_sized([width, 52.0], egui::Button::selectable(selected, job))
+    }
+
+    /// Select / connect / delete / add device / fit / packets / settings.
+    fn tools(&mut self, ui: &mut egui::Ui, labelled: bool) {
+        for (t, icon, name) in [(Tool::Select, "🖱", "選択"), (Tool::Connect, "🔌", "接続"), (Tool::Delete, "🗑", "削除")] {
+            if Self::tool_button(ui, self.tool == t, icon, name, labelled).clicked() {
+                self.tool = t;
+                self.connect_from = None;
+                self.status = match t {
+                    Tool::Connect => "ケーブル接続: 機器を2つ順にタップ".into(),
+                    Tool::Delete => "削除: 機器かケーブルをタップ".into(),
+                    _ => "選択: タップで選択、選択中の機器はドラッグで移動、2本指で拡大縮小".into(),
+                };
+            }
+        }
+        let placing = matches!(self.tool, Tool::Place(_));
+        let add = Self::tool_button(ui, placing, "＋", "機器", labelled);
+        egui::Popup::menu(&add).show(|ui| {
+            let max_h = (ui.ctx().content_rect().height() - 60.0).max(120.0);
+            egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                for t in DeviceType::ALL {
+                    if ui.button(format!("{}  [{}]", t.label(), t.layer())).clicked() {
+                        self.tool = Tool::Place(t);
+                        self.status = format!("{} を置く場所をタップ", t.label());
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if !labelled && Self::tool_button(ui, false, "⛶", "全体", false).clicked() {
+            self.fit_request = true;
+        }
+        if !labelled {
+            ui.separator();
+        }
+        // portrait shows one sheet at a time: a tap brings a sheet that is
+        // open but hidden to the front instead of closing it
+        let info = self.compact_info || self.selected != Selection::None;
+        let trace_shown = self.compact_trace && (!self.portrait || !info || self.sheet_trace_front);
+        if Self::tool_button(ui, trace_shown, "📦", "パケット", labelled).clicked() {
+            if trace_shown {
+                self.compact_trace = false;
+            } else {
+                self.compact_trace = true;
+                self.sheet_trace_front = true;
+            }
+        }
+        let info_shown = info && (!self.portrait || !self.compact_trace || !self.sheet_trace_front);
+        if Self::tool_button(ui, info_shown, "ℹ", "設定", labelled).clicked() {
+            if info_shown {
+                self.compact_info = false;
+                self.selected = Selection::None;
+            } else {
+                self.compact_info = true;
+                self.sheet_trace_front = false;
+            }
+        }
+    }
+
+    fn bridge_button(&mut self, ui: &mut egui::Ui) {
+        if crate::WEB {
+            return;
+        }
+        let mut s = lock(&self.shared);
+        let on = s.bridge_on;
+        let txt = if on {
+            RichText::new("🌐 外部 ON").color(Color32::from_rgb(20, 140, 60)).strong()
+        } else {
+            RichText::new("🌐 外部 OFF")
+        };
+        if ui.button(txt.size(15.0)).clicked() {
+            s.bridge_on = !on;
+            self.status = if on {
+                "外部接続を停止しました".into()
+            } else {
+                let lan = crate::local_ip().map(|i| i.to_string()).unwrap_or("?".into());
+                format!("外部接続 ON: この端末は localhost、同じWi-Fiの機器からは {lan} (全IFを許可したポートのみ) で接続できます")
+            };
+        }
+    }
+
+    /// Android's back button: close what is open, innermost first; with
+    /// nothing open, a second press within two seconds quits.
+    fn back(&mut self, ctx: &egui::Context) {
+        self.last_back = if self.device_menu.take().is_some() {
+            None
+        } else if egui::Popup::is_any_open(ctx) {
+            egui::Popup::close_all(ctx);
+            None
+        } else if self.show_about {
+            self.show_about = false;
+            None
+        } else if self.files.close_picker() || self.route.close() || self.terminal.close() || self.lab.close() {
+            None
+        } else if self.compact_trace && (self.sheet_trace_front || !(self.compact_info || self.selected != Selection::None)) {
+            self.compact_trace = false;
+            None
+        } else if self.compact_info || self.selected != Selection::None {
+            self.compact_info = false;
+            self.selected = Selection::None;
+            None
+        } else if self.tool != Tool::Select || self.connect_from.is_some() {
+            self.tool = Tool::Select;
+            self.connect_from = None;
+            None
+        } else {
+            let now = ctx.input(|i| i.time);
+            if self.last_back.is_some_and(|t| now - t < 2.0) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                None
+            } else {
+                self.status = "もう一度「戻る」を押すと終了します".into();
+                Some(now)
+            }
+        };
     }
 
     fn reset_runtime(&mut self) {
@@ -441,6 +556,9 @@ impl YyApp {
             ui.label("STP表示VLAN (PVST+)");
             ui.add(egui::DragValue::new(&mut self.stp_vlan).range(1..=4094));
         });
+        if ui.checkbox(&mut self.rotate_view, "図を縦横入れ替えて表示 (縦長の画面向け)").changed() {
+            self.fit_request = true;
+        }
         if ui.button("全体を表示").clicked() {
             self.fit_request = true;
             ui.close();
@@ -462,12 +580,13 @@ impl YyApp {
     fn about_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_about;
         let screen = ctx.content_rect();
-        egui::Window::new("このアプリについて")
+        let window = egui::Window::new("このアプリについて")
             .open(&mut open)
             .collapsible(false)
             .default_size([560.0, 360.0])
             .max_width(screen.width() * 0.9)
-            .max_height(screen.height() * 0.85)
+            .max_height(screen.height() * 0.85);
+        crate::util::phone_window(window, ctx)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     let edition = if crate::WEB { "Web版" } else if crate::ANDROID { "Android版" } else { "デスクトップ版" };
@@ -676,6 +795,9 @@ impl eframe::App for YyApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)) {
+            self.back(&ctx);
+        }
         // keyboard shortcuts
         if !ctx.egui_wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
@@ -720,9 +842,17 @@ impl eframe::App for YyApp {
 
         // narrow screens (phones): tools move to the top bar, the side and
         // bottom panels open on demand
-        let width = ctx.content_rect().width();
+        let screen = ctx.content_rect();
+        let width = screen.width();
         let narrow = width < 1000.0;
         self.compact = narrow;
+        let portrait = narrow && screen.height() > width * 1.1;
+        if portrait != self.portrait {
+            // the phone was turned: refit, and turn the drawing to match
+            self.portrait = portrait;
+            self.fit_request = true;
+            self.auto_rotate = true;
+        }
         // touch screens: bigger buttons and spacing (fingers, not a mouse)
         if !self.touch_style && (crate::ANDROID || ctx.input(|i| i.any_touches())) {
             self.touch_style = true;
@@ -734,15 +864,32 @@ impl eframe::App for YyApp {
                 s.spacing.icon_width_inner = 12.0;
                 s.spacing.slider_width = 160.0;
                 s.spacing.combo_height = 300.0;
+                s.spacing.scroll.bar_width = 10.0;
                 s.interaction.resize_grab_radius_side = 12.0;
+                // phone text: about the size of Android's own (14–16 sp)
+                use egui::{FontId, TextStyle};
+                s.text_styles.insert(TextStyle::Small, FontId::proportional(12.5));
+                s.text_styles.insert(TextStyle::Body, FontId::proportional(15.5));
+                s.text_styles.insert(TextStyle::Button, FontId::proportional(15.5));
+                s.text_styles.insert(TextStyle::Monospace, FontId::monospace(14.0));
+                s.text_styles.insert(TextStyle::Heading, FontId::proportional(21.0));
             });
         }
         egui::Panel::top("top").show(ui, |ui| {
             self.top_bar(ui);
         });
+        if self.portrait {
+            egui::Panel::bottom("tools").show(ui, |ui| self.tool_bar(ui));
+        }
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&self.status).small());
+                let status = RichText::new(&self.status).small();
+                if self.compact {
+                    // a long message wraps instead of running off the screen
+                    ui.add(egui::Label::new(status).wrap());
+                } else {
+                    ui.label(status);
+                }
                 let s = lock(&self.shared);
                 if s.bridge_on {
                     let mut st: Vec<_> = s.net.rt.bridge.status.values().cloned().collect();
@@ -752,6 +899,15 @@ impl eframe::App for YyApp {
                     });
                 }
             });
+        });
+        // floating windows (terminal, labs…) fill this area on a phone
+        let area = ui.available_rect_before_wrap();
+        ctx.data_mut(|d| {
+            if self.compact {
+                d.insert_temp(crate::util::phone_area_id(), area);
+            } else {
+                d.remove::<egui::Rect>(crate::util::phone_area_id());
+            }
         });
         if self.compact {
             self.compact_panels(ui, width);
@@ -784,24 +940,59 @@ impl YyApp {
     /// Compact layout: canvas first, the inspector and the packet list as
     /// panels that open when needed.
     fn compact_panels(&mut self, ui: &mut egui::Ui, width: f32) {
-        if self.show_inspector && (self.selected != Selection::None || self.compact_info) {
-            egui::Panel::right("inspector")
-                .resizable(true)
-                .default_size((width * 0.45).clamp(260.0, 420.0))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("✖ 閉じる").clicked() {
-                            self.selected = Selection::None;
-                            self.compact_info = false;
-                        }
-                    });
-                    self.inspector_scroll(ui);
-                });
+        let info = self.show_inspector && (self.selected != Selection::None || self.compact_info);
+        let trace = self.compact_trace;
+        // whichever sheet was opened last goes to the front
+        let (prev_info, prev_trace, prev_sel) = self.sheet_prev;
+        if trace && !prev_trace {
+            self.sheet_trace_front = true;
         }
-        if self.compact_trace {
-            egui::Panel::bottom("trace").resizable(true).default_size(170.0).show(ui, |ui| {
-                crate::trace_view::show(self, ui);
+        if (info && !prev_info) || (self.selected != Selection::None && self.selected != prev_sel) {
+            self.sheet_trace_front = false;
+        }
+        self.sheet_prev = (info, trace, self.selected);
+        let height = ui.available_height();
+        let close_info = |app: &mut Self, ui: &mut egui::Ui| {
+            ui.horizontal(|ui| {
+                if ui.button("✖ 閉じる").clicked() {
+                    app.selected = Selection::None;
+                    app.compact_info = false;
+                }
             });
+        };
+        if self.portrait {
+            // one bottom sheet at a time, the canvas stays visible above it
+            if info && !(trace && self.sheet_trace_front) {
+                egui::Panel::bottom("inspector-sheet")
+                    .resizable(true)
+                    .default_size(height * 0.58)
+                    .max_size(height * 0.85)
+                    .show(ui, |ui| {
+                        close_info(self, ui);
+                        self.inspector_scroll(ui);
+                    });
+            } else if trace {
+                egui::Panel::bottom("trace-sheet")
+                    .resizable(true)
+                    .default_size(height * 0.5)
+                    .max_size(height * 0.85)
+                    .show(ui, |ui| crate::trace_view::show(self, ui));
+            }
+        } else {
+            if info {
+                egui::Panel::right("inspector")
+                    .resizable(true)
+                    .default_size((width * 0.5).clamp(280.0, 460.0))
+                    .show(ui, |ui| {
+                        close_info(self, ui);
+                        self.inspector_scroll(ui);
+                    });
+            }
+            if trace {
+                egui::Panel::bottom("trace").resizable(true).default_size(170.0).show(ui, |ui| {
+                    crate::trace_view::show(self, ui);
+                });
+            }
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             crate::canvas::show(self, ui);

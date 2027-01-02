@@ -54,6 +54,12 @@ impl FileIo {
         None
     }
 
+    /// Close the Android file list; true if it was open.
+    pub fn close_picker(&mut self) -> bool {
+        self.opening_snapshot = false;
+        self.browse.take().is_some()
+    }
+
     /// Show pending file UI (Android picker) and return a file that has
     /// been read since the last frame (web / Android).
     pub fn ui(&mut self, ctx: &eframe::egui::Context) -> Option<Opened> {
@@ -68,7 +74,7 @@ impl FileIo {
             let mut chosen = None;
             let mut open = true;
             let title = if self.opening_snapshot { "スナップショットを開く" } else { "ネットワークを開く" };
-            eframe::egui::Window::new(title).collapsible(false).open(&mut open).show(ctx, |ui| {
+            crate::util::phone_window(eframe::egui::Window::new(title), ctx).collapsible(false).open(&mut open).show(ctx, |ui| {
                 if let Some(d) = &self.data_dir {
                     ui.label(eframe::egui::RichText::new(format!("保存先: {}", d.display())).small().weak());
                 }

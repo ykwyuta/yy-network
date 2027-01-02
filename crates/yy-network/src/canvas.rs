@@ -10,11 +10,47 @@ use std::collections::HashSet;
 
 const R: f32 = 26.0;
 
+/// World (device positions) ⇄ screen. With `rot` the drawing is shown
+/// transposed (x ⇄ y): a wide network reads top-to-bottom on a phone held
+/// upright. Only the view turns; saved positions stay as they are.
+#[derive(Clone, Copy)]
+struct View {
+    origin: egui::Vec2,
+    pan: egui::Vec2,
+    zoom: f32,
+    rot: bool,
+}
+
+impl View {
+    fn turn(&self, v: egui::Vec2) -> egui::Vec2 {
+        if self.rot { vec2(v.y, v.x) } else { v }
+    }
+    fn w2s(&self, p: [f32; 2]) -> Pos2 {
+        (self.turn(vec2(p[0], p[1])) * self.zoom + self.pan + self.origin).to_pos2()
+    }
+    fn s2w(&self, p: Pos2) -> [f32; 2] {
+        let w = self.turn((p - self.origin - self.pan).to_vec2() / self.zoom);
+        [w.x, w.y]
+    }
+}
+
+fn wider_than_tall(net: &netsim_core::Network) -> bool {
+    let (mut min, mut max) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for d in net.devices.values() {
+        for k in 0..2 {
+            min[k] = min[k].min(d.pos[k]);
+            max[k] = max[k].max(d.pos[k]);
+        }
+    }
+    max[0] - min[0] > (max[1] - min[1]) * 1.2
+}
+
 /// Zoom and pan so that every device is visible in `rect` (never zooming in
 /// beyond 100 %).
 fn fit_view(app: &mut YyApp, rect: Rect) {
     let s = lock(&app.shared);
-    let mut it = s.net.devices.values().map(|d| pos2(d.pos[0], d.pos[1]));
+    let rot = app.rotate_view;
+    let mut it = s.net.devices.values().map(|d| if rot { pos2(d.pos[1], d.pos[0]) } else { pos2(d.pos[0], d.pos[1]) });
     let Some(first) = it.next() else {
         app.zoom = 1.0;
         app.pan = vec2(0.0, 0.0);
@@ -45,13 +81,18 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     let rect = ui.max_rect();
     if app.fit_request && rect.width() > 50.0 && rect.height() > 50.0 {
         app.fit_request = false;
+        // after loading or turning the phone: upright shows a wide
+        // network turned, landscape shows it as drawn
+        if std::mem::take(&mut app.auto_rotate) && app.compact {
+            app.rotate_view = app.portrait && wider_than_tall(&lock(&app.shared).net);
+        }
         fit_view(app, rect);
     }
     // compact layout: the panel that opened may cover the device just tapped
     if let Some(d) = app.ensure_visible.take() {
-        let pos = lock(&app.shared).net.devices.get(&d).map(|x| pos2(x.pos[0], x.pos[1]));
+        let pos = lock(&app.shared).net.devices.get(&d).map(|x| x.pos);
         if let Some(pos) = pos {
-            let sp = pos * app.zoom + app.pan + rect.min.to_vec2();
+            let sp = View { origin: rect.min.to_vec2(), pan: app.pan, zoom: app.zoom, rot: app.rotate_view }.w2s(pos);
             // shift just enough to bring it inside the visible area
             let inner = rect.shrink(60.0);
             let target = pos2(sp.x.clamp(inner.left(), inner.right()), sp.y.clamp(inner.top(), inner.bottom()));
@@ -59,16 +100,15 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         }
     }
     let resp = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
+    let ts = if app.touch_style { 1.25 } else { 1.0 };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, Color32::from_rgb(248, 249, 252));
 
     let origin = rect.min.to_vec2();
+    let rot = app.rotate_view;
     let to_world = {
-        let (pan, zoom) = (app.pan, app.zoom);
-        move |p: Pos2| {
-            let w = (p - origin - pan) / zoom;
-            [w.x, w.y]
-        }
+        let view = View { origin, pan: app.pan, zoom: app.zoom, rot };
+        move |p: Pos2| view.s2w(p)
     };
 
     // zoom with wheel
@@ -77,21 +117,21 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         let zd = ui.input(|i| i.zoom_delta());
         let factor = zd * (1.0 + scroll * 0.0015);
         if (factor - 1.0).abs() > 1e-4 {
-            if let Some(mp) = ui.input(|i| i.pointer.hover_pos()) {
+            if let Some(mp) = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos())) {
                 let before = to_world(mp);
                 app.zoom = (app.zoom * factor).clamp(0.3, 3.0);
-                app.pan = mp.to_vec2() - origin - vec2(before[0], before[1]) * app.zoom;
+                let view = View { origin, pan: app.pan, zoom: app.zoom, rot };
+                app.pan = mp.to_vec2() - origin - view.turn(vec2(before[0], before[1])) * app.zoom;
             }
         }
     }
 
     let (zoom, pan) = (app.zoom, app.pan);
-    let to_screen = move |p: [f32; 2]| pos2(p[0], p[1]) * zoom + pan + origin;
-    let clicked_world = |p: Pos2| {
-        let world = (p - origin - pan) / zoom;
-        [world.x, world.y]
-    };
-    let mut s = lock(&app.shared);
+    let view = View { origin, pan, zoom, rot };
+    let to_screen = move |p: [f32; 2]| view.w2s(p);
+    let clicked_world = |p: Pos2| view.s2w(p);
+    let shared = app.shared.clone();
+    let mut s = lock(&shared);
     let net = &mut s.net;
     let now = net.rt.now;
     // A lifted finger sends the release and "pointer gone" together, which
@@ -119,6 +159,7 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     }
 
     // ---------------- hit testing ----------------
+    let touch = app.touch_style;
     let hit_device = |p: Pos2, devs: &std::collections::BTreeMap<DeviceId, Device>| -> Option<DeviceId> {
         let distance = |d: &Device| to_screen(d.pos).distance(p);
         let near = || devs.values().rev().filter(|d| distance(d) < R * zoom + device_slop);
@@ -180,8 +221,12 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     });
     if let Some(origin) = press {
         app.canvas_drag = (rect.contains(origin) && ui.ctx().layer_id_at(origin) == Some(resp.layer_id)).then(|| {
+            // touch: only the selected device follows the finger, a drag
+            // elsewhere pans (no devices moved by accident while scrolling)
             let device = if app.tool == Tool::Select {
-                hit_device(origin, &net.devices).and_then(|id| net.devices.get(&id).map(|d| (id, d.pos)))
+                hit_device(origin, &net.devices)
+                    .filter(|id| !touch || app.selected == Selection::Device(*id))
+                    .and_then(|id| net.devices.get(&id).map(|d| (id, d.pos)))
             } else {
                 None
             };
@@ -198,7 +243,8 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             drag.moved = true;
             if let Some((id, start)) = drag.device {
                 if let Some(dev) = net.devices.get_mut(&id) {
-                    dev.pos = [start[0] + delta.x / drag.zoom, start[1] + delta.y / drag.zoom];
+                    let d = view.turn(delta) / drag.zoom;
+                    dev.pos = [start[0] + d.x, start[1] + d.y];
                     app.selected = Selection::Device(id);
                 }
             } else {
@@ -209,7 +255,8 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     if !down {
         app.canvas_drag = None;
     }
-    if !dragged && resp.clicked() {
+    // the release of a long press is not a tap
+    if !dragged && resp.clicked() && app.device_menu.is_none() {
         match app.tool {
             Tool::Place(t) => {
                 if let Some(p) = pointer {
@@ -282,14 +329,20 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             }
         }
     }
-    if resp.secondary_clicked() {
+    if resp.long_touched() && app.tool == Tool::Select && !dragged {
+        // long press: the device's menu (touch has no right click)
+        if let Some((p, d)) = pointer.and_then(|p| hit_device(p, &net.devices).map(|d| (p, d))) {
+            app.device_menu = Some((d, p));
+        }
+    } else if resp.secondary_clicked() {
         app.tool = Tool::Select;
         app.connect_from = None;
     }
 
     // Use the updated transform for this frame after a pan or drag.
     let (zoom, pan) = (app.zoom, app.pan);
-    let to_screen = move |p: [f32; 2]| pos2(p[0], p[1]) * zoom + pan + origin;
+    let view = View { origin, pan, zoom, rot };
+    let to_screen = move |p: [f32; 2]| view.w2s(p);
     // grid
     let step = (40.0 * zoom).max(22.0);
     if step > 8.0 {
@@ -332,12 +385,12 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             painter.extend(Shape::dashed_line(&[a, b], Stroke::new(width, color), 8.0, 6.0));
         }
         // port labels
-        if app.show_labels && zoom > 0.6 {
+        if app.show_labels && zoom > 0.6 / ts {
             let dir = (b - a).normalized();
             let n = vec2(-dir.y, dir.x) * 9.0;
             let pa = a + dir * (R * zoom + 18.0) + n;
             let pb = b - dir * (R * zoom + 18.0) + n;
-            let f = FontId::proportional(10.0);
+            let f = FontId::proportional(10.0 * ts);
             let pc = Color32::from_gray(90);
             painter.text(pa, Align2::CENTER_CENTER, &da.ports[l.a.1].name, f.clone(), pc);
             painter.text(pb, Align2::CENTER_CENTER, &db.ports[l.b.1].name, f, pc);
@@ -368,8 +421,8 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
                 }
             }
             painter.circle_filled(pt, 3.5, col);
-            if !role.is_empty() && zoom > 0.6 {
-                painter.text(pt + out * 30.0 - n * 1.1, Align2::CENTER_CENTER, role, FontId::proportional(10.0), col);
+            if !role.is_empty() && zoom > 0.6 / ts {
+                painter.text(pt + out * 30.0 - n * 1.1, Align2::CENTER_CENTER, role, FontId::proportional(10.0 * ts), col);
             }
         }
     }
@@ -390,8 +443,8 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         let hov = hovered_dev == Some(d.id);
         draw_device(&painter, c, R * zoom, d.dtype, sel, hov);
         let badge = |txt: &str, col: Color32, k: f32| {
-            let at = c + vec2(R * zoom * 0.9, -R * zoom * 0.95 + k * 15.0);
-            let gal = painter.layout_no_wrap(txt.to_string(), FontId::proportional(9.5), Color32::WHITE);
+            let at = c + vec2(R * zoom * 0.9, -R * zoom * 0.95 + k * 15.0 * ts);
+            let gal = painter.layout_no_wrap(txt.to_string(), FontId::proportional(9.5 * ts), Color32::WHITE);
             let rect = egui::Rect::from_min_size(at, gal.size()).expand2(vec2(3.0, 1.0));
             painter.rect_filled(rect, 3.0, col);
             painter.galley(at, gal, Color32::WHITE);
@@ -411,12 +464,12 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             c + vec2(0.0, R * zoom + 4.0),
             Align2::CENTER_TOP,
             &d.name,
-            FontId::proportional(13.0 * zoom.clamp(0.7, 1.3)),
+            FontId::proportional(13.0 * ts * zoom.clamp(0.7, 1.3)),
             Color32::from_gray(30),
         );
-        if app.show_labels && zoom > 0.6 {
+        if app.show_labels && zoom > 0.6 / ts {
             if let Some(ip) = &d.ip {
-                let mut y = R * zoom + 20.0 * zoom.clamp(0.7, 1.3);
+                let mut y = R * zoom + 20.0 * ts * zoom.clamp(0.7, 1.3);
                 let mut shown = 0;
                 for i in &ip.ifaces {
                     if shown >= 3 {
@@ -431,10 +484,10 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
                         c + vec2(0.0, y),
                         Align2::CENTER_TOP,
                         txt,
-                        FontId::monospace(10.5),
+                        FontId::monospace(10.5 * ts),
                         Color32::from_rgb(40, 90, 160),
                     );
-                    y += 13.0;
+                    y += 13.0 * ts;
                     shown += 1;
                 }
             }
@@ -453,7 +506,7 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
                 *p + vec2(0.0, -r - 2.0),
                 Align2::CENTER_BOTTOM,
                 util::proto_label(*class),
-                FontId::proportional(9.5),
+                FontId::proportional(9.5 * ts),
                 col.gamma_multiply(0.9),
             );
         }
@@ -514,6 +567,55 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     }
     if !s.running {
         painter.text(rect.right_top() + vec2(-12.0, 10.0), Align2::RIGHT_TOP, "⏸ 一時停止中", FontId::proportional(15.0), Color32::from_rgb(200, 80, 40));
+    }
+    device_menu(app, ui, &mut s.net);
+}
+
+/// The menu a long press on a device opens.
+fn device_menu(app: &mut YyApp, ui: &egui::Ui, net: &mut netsim_core::Network) {
+    let Some((id, at)) = app.device_menu else { return };
+    let Some(dev) = net.devices.get(&id) else {
+        app.device_menu = None;
+        return;
+    };
+    let (name, has_ip) = (dev.name.clone(), dev.ip.is_some());
+    let mut close = false;
+    let area = egui::Area::new(egui::Id::unique("device-long-press-menu"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(at + vec2(8.0, 8.0))
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_min_width(200.0);
+                ui.strong(&name);
+                ui.separator();
+                if ui.button("⚙ 設定・状態を開く").clicked() {
+                    app.selected = Selection::Device(id);
+                    app.ensure_visible = Some(id);
+                    close = true;
+                }
+                if has_ip && ui.button("🖥 ターミナル").clicked() {
+                    app.terminal.open(id);
+                    close = true;
+                }
+                if ui.button("🔌 ここからケーブル接続").clicked() {
+                    app.tool = Tool::Connect;
+                    app.connect_from = Some(id);
+                    app.status = format!("{name} の接続先をタップ");
+                    close = true;
+                }
+                if ui.button("🗑 削除").clicked() {
+                    net.remove_device(id);
+                    app.selected = Selection::None;
+                    app.edits.clear();
+                    close = true;
+                }
+            });
+        });
+    // a tap anywhere else closes it (not the release of the long press)
+    let outside = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p)));
+    if close || outside {
+        app.device_menu = None;
     }
 }
 

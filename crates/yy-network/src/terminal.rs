@@ -67,6 +67,11 @@ impl Input {
 }
 
 impl TerminalWindow {
+    /// Close the window; true if it was open.
+    pub fn close(&mut self) -> bool {
+        self.device.take().is_some()
+    }
+
     pub fn open(&mut self, device: DeviceId) {
         self.device = Some(device);
         self.focus = true;
@@ -142,6 +147,9 @@ impl TerminalWindow {
                     screen.min,
                     screen.size() - margin,
                 ));
+        } else if crate::util::is_phone(ui.ctx()) {
+            // phone: fill the window area (set last, over the size limits)
+            window = crate::util::phone_window(window, ui.ctx());
         } else if was_tight {
             // the window remembers the squeezed size: grow it back once
             window = window.min_size([
@@ -200,15 +208,20 @@ impl TerminalWindow {
                             } else {
                                 transcript
                             };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(console)
-                                        .monospace()
-                                        .color(Color32::from_rgb(223, 232, 242)),
-                                )
-                                .selectable(true)
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                            );
+                            // phone: long lines wrap instead of running off
+                            // the narrow screen
+                            let phone = crate::util::is_phone(ui.ctx());
+                            let mut text = RichText::new(console)
+                                .monospace()
+                                .color(Color32::from_rgb(223, 232, 242));
+                            if phone {
+                                text = text.size(12.5);
+                            }
+                            ui.add(egui::Label::new(text).selectable(true).wrap_mode(if phone {
+                                egui::TextWrapMode::Wrap
+                            } else {
+                                egui::TextWrapMode::Extend
+                            }));
                         });
                 });
             ui.horizontal(|ui| {
@@ -224,9 +237,16 @@ impl TerminalWindow {
                     }
                 }
                 let enter = has_focus && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                // no arrow keys on a phone: buttons recall the history
+                let phone = crate::util::is_phone(ui.ctx());
+                let buttons = match (tight, phone) {
+                    (true, _) => 140.0,
+                    (false, true) => 160.0,
+                    (false, false) => 70.0,
+                };
                 let editor = ui.add_sized(
                     [
-                        (ui.available_width() - if tight { 140.0 } else { 70.0 }).max(80.0),
+                        (ui.available_width() - buttons).max(80.0),
                         INPUT_HEIGHT,
                     ],
                     egui::TextEdit::singleline(&mut input.text)
@@ -240,6 +260,14 @@ impl TerminalWindow {
                     focus = false;
                 }
                 let clicked = ui.add_enabled(!busy, egui::Button::new("実行")).clicked();
+                if phone && !tight && !busy {
+                    if ui.button("↑").on_hover_text("前のコマンド").clicked() {
+                        input.recall(true);
+                    }
+                    if ui.button("↓").on_hover_text("次のコマンド").clicked() {
+                        input.recall(false);
+                    }
+                }
                 if !busy && (enter || clicked) {
                     submit = input.submit();
                     editor.request_focus();
