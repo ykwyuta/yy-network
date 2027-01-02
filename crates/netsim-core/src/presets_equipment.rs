@@ -6,6 +6,7 @@ use crate::desk::Account;
 use crate::guard::{PortGuard, Supplicant};
 use crate::lldp::Power;
 use crate::mcast::Stream;
+use crate::policy::Policy;
 use crate::smb::Share;
 use crate::voice::Extension;
 use crate::device::{DeviceId, DeviceType};
@@ -438,6 +439,11 @@ pub(crate) fn company() -> Network {
         name: name.into(), password: format!("pw-{name}"), full_name: full.into(), groups: vec![group.into()], vlan, disabled: false,
     };
     o.office.accounts = vec![person("tanaka", "田中", "営業部", Some(10)), person("suzuki", "鈴木", "開発部", Some(20)), person("admin", "管理者", "管理者", None)];
+    o.office.computers = vec![crate::desk::Computer { name: "FILES".into(), password: "files-machine-password".into() }];
+    o.office.policies = vec![
+        Policy { name: "営業部".into(), groups: vec!["営業部".into()], drives: vec!["S: //files.corp.example/sales".into()], ..Default::default() },
+        Policy { name: "全員".into(), message: "社内のファイルは共有フォルダに保存してください".into(), secure: true, ..Default::default() },
+    ];
     o.radius.enabled = true;
     o.dns_zones.push("www.example".into()); // stands for the DNS servers outside
     o.dns_records = vec![
@@ -446,6 +452,7 @@ pub(crate) fn company() -> Network {
     ];
     let f = n.ip_mut(files).unwrap();
     f.office.smb = true;
+    f.office.machine_password = "files-machine-password".into();
     f.office.shares = vec![
         Share { name: "sales".into(), path: "sales".into(), allowed: vec!["営業部".into()], ..Default::default() },
         Share { name: "public".into(), path: "public".into(), ..Default::default() },

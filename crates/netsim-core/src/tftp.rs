@@ -83,7 +83,7 @@ impl IpNode {
     }
 
     pub(crate) fn tftp_command(&mut self, ctx: &mut Ctx, sink: CommandSink, host: &str, get: bool, file: &str) -> (String, bool) {
-        let data = if get { None } else { self.linux.files.get(file).cloned().map(String::into_bytes) };
+        let data = if get { None } else { self.linux.files.get(file).map(|f| crate::blob::unpack(f)) };
         if !get && data.is_none() {
             return (format!("{file}: そのようなファイルはありません"), false);
         }
@@ -129,7 +129,7 @@ impl IpNode {
         let refuse = match op {
             1 => match self.ftp_file(&file) {
                 Some(d) => {
-                    (t.data, t.block) = (d.into_bytes(), 1);
+                    (t.data, t.block) = (crate::blob::unpack(&d), 1);
                     let d = packet(3, 1, t.chunk());
                     self.tftp_send(ctx, &mut t, d);
                     None
@@ -171,7 +171,7 @@ impl IpNode {
                 }
                 self.tftp_send(ctx, t, packet(4, n, &[]));
                 if rest.len() < BLOCK {
-                    let body = String::from_utf8_lossy(&t.data).into_owned();
+                    let body = crate::blob::pack(&t.data);
                     let text = format!("{} を受信しました ({} bytes)", t.file, t.data.len());
                     self.linux.files.insert(t.file.clone(), body);
                     self.tftp_end(ctx, t, Ok(text));

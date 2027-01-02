@@ -1229,8 +1229,9 @@ impl IpNode {
         }
     }
 
-    fn web_server_config(&mut self, ctx: &Ctx) -> Result<Arc<rustls::ServerConfig>, String> {
+    pub(crate) fn web_server_config(&mut self, ctx: &Ctx) -> Result<Arc<rustls::ServerConfig>, String> {
         let mut names = self.services.https_names.clone();
+        names.extend(self.office.certificate_names(&ctx.dev_name));
         for iface in self.ifaces.iter().filter(|i| i.enabled) {
             names.extend(iface.addr.map(|a| a.addr.to_string()));
             names.extend(iface.addr6.map(|a| a.addr.to_string()));
@@ -1381,7 +1382,7 @@ impl IpNode {
                 AppAction::Write(d) => conn.write(&d),
                 AppAction::Close => conn.close(),
                 AppAction::Log(s) => ctx.log(Layer::App, s),
-                AppAction::Command(_) => {}
+                AppAction::Command(_) | AppAction::StartTls => {}
             }
         }
         let (segs, evs2) = conn.poll(ctx.now);

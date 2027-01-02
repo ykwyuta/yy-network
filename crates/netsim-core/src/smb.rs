@@ -1,4 +1,4 @@
-//! Shared folders: SMB 2.1 ([MS-SMB2]) with NTLMv2 logins ([MS-NLMP]).
+//! Shared folders: SMB 2.0.2 to 3.1.1 ([MS-SMB2]) with NTLMv2 logins ([MS-NLMP]).
 
 use crate::apps::AppAction;
 use crate::crypt::hmac_sha256;
@@ -6,11 +6,13 @@ use crate::desk::{Answer, Desk, Identity, Role};
 use crate::device::Ctx;
 use crate::ipnode::IpNode;
 use crate::network::Layer;
+use crate::smb3::{self, Crypto, ShareInfo};
 use crate::tcp::ConnKey;
 use crate::terminal::CommandSink;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::net::IpAddr;
 
 pub const SMB_PORT: u16 = 445;
 const CHUNK: usize = 60_000;
@@ -40,6 +42,7 @@ const FLUSH: u16 = 7;
 const READ: u16 = 8;
 const WRITE: u16 = 9;
 const LOCK: u16 = 10;
+const IOCTL: u16 = 11;
 const ECHO: u16 = 13;
 const DIR: u16 = 14;
 const QUERY: u16 = 16;
@@ -60,6 +63,8 @@ pub struct Share {
     pub allowed: Vec<String>,
     /// Users or groups who may change files; empty: all of the above.
     pub writers: Vec<String>,
+    /// Only with SMB 3 encryption.
+    pub encrypt: bool,
 }
 
 impl Share {
@@ -80,7 +85,7 @@ pub(crate) mod ntlm {
     use md5::{Digest, Md5};
 
     const SIGNATURE: &[u8] = b"NTLMSSP\0";
-    const FLAGS: u32 = 0x2288_8215;
+    const FLAGS: u32 = 0x2288_8235;
 
     fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
         let mut m = <Hmac<Md5> as Mac>::new_from_slice(key).unwrap();
@@ -194,10 +199,16 @@ pub(crate) mod ntlm {
         use crate::manage::ber;
         const SPNEGO: [u32; 7] = [1, 3, 6, 1, 5, 5, 2];
         const NTLM: [u32; 10] = [1, 3, 6, 1, 4, 1, 311, 2, 2, 10];
-        pub fn init(token: Option<&[u8]>) -> Vec<u8> {
-            let mut v = vec![ber::tlv(0xa0, &ber::tlv(0x30, &ber::oid(6, &NTLM)))];
+        /// An offer; of Kerberos too, whose token comes first if there is one.
+        pub fn init(token: Option<&[u8]>, kerberos: bool) -> Vec<u8> {
+            let mut mechs = if kerberos { crate::krb5::MECHS.concat() } else { vec![] };
+            mechs.extend(ber::oid(6, &NTLM));
+            let mut v = vec![ber::tlv(0xa0, &ber::tlv(0x30, &mechs))];
             v.extend(token.map(|t| ber::tlv(0xa2, &ber::tlv(4, t))));
             ber::seq(0x60, &[ber::oid(6, &SPNEGO), ber::tlv(0xa0, &ber::seq(0x30, &v))])
+        }
+        pub fn kerberos(mech: &[u8], token: &[u8]) -> Vec<u8> {
+            ber::tlv(0xa1, &ber::seq(0x30, &[ber::tlv(0xa0, &ber::tlv(10, &[0])), ber::tlv(0xa1, mech), ber::tlv(0xa2, &ber::tlv(4, token))]))
         }
         pub fn response(state: u8, token: Option<&[u8]>) -> Vec<u8> {
             let mut v = vec![ber::tlv(0xa0, &ber::tlv(10, &[state]))];
@@ -247,13 +258,13 @@ impl Header {
     }
 }
 
-fn u16at(b: &[u8], i: usize) -> u16 {
+pub(crate) fn u16at(b: &[u8], i: usize) -> u16 {
     b.get(i..i + 2).map_or(0, |x| u16::from_le_bytes(x.try_into().unwrap()))
 }
-fn u32at(b: &[u8], i: usize) -> u32 {
+pub(crate) fn u32at(b: &[u8], i: usize) -> u32 {
     b.get(i..i + 4).map_or(0, |x| u32::from_le_bytes(x.try_into().unwrap()))
 }
-fn u64at(b: &[u8], i: usize) -> u64 {
+pub(crate) fn u64at(b: &[u8], i: usize) -> u64 {
     b.get(i..i + 8).map_or(0, |x| u64::from_le_bytes(x.try_into().unwrap()))
 }
 
@@ -277,7 +288,7 @@ fn unframe(rx: &mut Vec<u8>) -> Option<Vec<u8>> {
     Some(b[4..].to_vec())
 }
 
-fn sign(b: &mut [u8], key: &[u8; 16]) {
+pub(crate) fn sign(b: &mut [u8], key: &[u8; 16]) {
     let flags = u32at(b, 16) | 8;
     b[16..20].copy_from_slice(&flags.to_le_bytes());
     b[48..64].fill(0);
@@ -300,6 +311,10 @@ fn status_text(s: u32) -> String {
 
 pub(crate) fn describe(b: &[u8]) -> Option<(String, Vec<String>)> {
     let b = b.get(4..)?;
+    if b.starts_with(b"\xfdSMB") {
+        let s = smb3::describe(b);
+        return Some((s.clone(), vec![s]));
+    }
     let Some(h) = Header::decode(b) else {
         return b.starts_with(b"\xffSMB").then(|| ("SMB1 Negotiate".into(), vec![]));
     };
@@ -327,7 +342,10 @@ pub(crate) struct Server {
     challenge: Option<[u8; 8]>,
     session: u64,
     who: Option<Identity>,
-    key: Option<[u8; 16]>,
+    crypto: Crypto,
+    /// The message we are answering came encrypted.
+    sealed: bool,
+    caps: u32,
     /// tree number → share; None: IPC$
     trees: BTreeMap<u32, Option<Share>>,
     files: BTreeMap<u64, Open>,
@@ -344,12 +362,14 @@ struct Open {
     write: bool,
     delete: bool,
     listed: bool,
+    /// Answers of a pipe.
+    pipe: Option<Vec<u8>>,
 }
 
 type Reply = (u32, Vec<u8>);
 
 impl Server {
-    fn respond(&self, h: &Header, (status, body): Reply, last: bool) -> Vec<u8> {
+    fn respond(&mut self, h: &Header, (status, body): Reply, last: bool) -> Vec<u8> {
         // (a new tree gets its number here)
         let tree = if h.command == TREE && status == OK { self.next } else { h.tree };
         let r = Header { status, tree, flags: 1, session: if h.command == NEGOTIATE { 0 } else { self.session }, credits: h.credits.clamp(1, 128), ..h.clone() };
@@ -361,11 +381,29 @@ impl Server {
             b[20..24].copy_from_slice(&n);
         }
         // (the answer to the last step of a login is signed even if the question was not)
-        let signed = h.flags & 8 != 0 || (h.command == SETUP && status == OK);
-        if let Some(k) = self.key.filter(|k| signed && *k != [0; 16]) {
-            sign(&mut b, &k);
+        if h.command == SETUP && status == OK {
+            self.crypto.agree(&self.who.as_ref().map_or([0; 16], |w| w.key));
+        }
+        if !self.sealed && (h.flags & 8 != 0 || (h.command == SETUP && status == OK)) && self.crypto.has_key() {
+            self.crypto.sign(&mut b);
+        }
+        match h.command {
+            NEGOTIATE => self.crypto.said_hello(&b),
+            SETUP if status == MORE => self.crypto.logged_in(&b),
+            _ => {}
         }
         b
+    }
+
+    /// The login is good. `strict`: only with encryption.
+    fn welcome(&mut self, who: Identity, strict: bool, blob: &[u8]) -> Reply {
+        if strict && self.crypto.cipher == 0 {
+            return (DENIED, vec![]);
+        }
+        self.who = Some(who);
+        let mut b = setup_body(blob);
+        b[2] = if strict { 4 } else { 0 };
+        (OK, b)
     }
 }
 
@@ -392,11 +430,21 @@ impl IpNode {
             if s.waiting.is_some() {
                 break;
             }
-            let Some(b) = unframe(&mut d.rx) else { break };
+            let Some(mut b) = unframe(&mut d.rx) else { break };
+            s.sealed = b.starts_with(b"\xfdSMB");
+            if s.sealed {
+                let Some(plain) = s.crypto.open(&b) else {
+                    ctx.log(Layer::App, format!("ファイル共有: {} からの暗号文を復号できない", key.2));
+                    out.push(AppAction::Close);
+                    return out;
+                };
+                b = plain;
+            }
             if b.starts_with(b"\xffSMB") {
                 // an old hello that offers SMB 2 as well
                 let h = Header { command: NEGOTIATE, status: 0, flags: 0, message: 0, tree: 0, session: 0, credits: 1 };
-                out.push(AppAction::Write(framed(s.respond(&h, self.smb_hello(0x2ff), true))));
+                let r = self.smb_hello(0x2ff, &[], 0);
+                out.push(AppAction::Write(framed(s.respond(&h, r, true))));
                 continue;
             }
             let (mut at, mut answer, mut last_file) = (0, vec![], u64::MAX);
@@ -408,7 +456,27 @@ impl IpNode {
                 };
                 let next = u32at(b, 20) as usize;
                 let part = &b[..if next == 0 { b.len() } else { next.min(b.len()) }];
-                let r = self.smb_request(ctx, key, d, &h, part, &mut last_file);
+                let Role::Smb(s) = &mut d.role else { return out };
+                match h.command {
+                    NEGOTIATE => {
+                        s.crypto = Crypto::new(true);
+                        s.crypto.said_hello(part);
+                    }
+                    SETUP => {
+                        if h.session == 0 {
+                            s.crypto.new_login();
+                        }
+                        s.crypto.logged_in(part);
+                    }
+                    _ => {}
+                }
+                let forged = h.command != SETUP && h.flags & 8 != 0 && !s.sealed && !s.crypto.genuine(part);
+                let r = if forged {
+                    ctx.log(Layer::App, format!("ファイル共有: {} からのメッセージの署名が違う", key.2));
+                    Some((DENIED, vec![]))
+                } else {
+                    self.smb_request(ctx, key, d, &h, part, &mut last_file)
+                };
                 let Role::Smb(s) = &mut d.role else { return out };
                 match r {
                     Some(r) => answer.extend(s.respond(&h, r, next == 0)),
@@ -420,19 +488,28 @@ impl IpNode {
                 at += next;
             }
             if !answer.is_empty() {
+                match &mut d.role {
+                    Role::Smb(s) if s.sealed => answer = s.crypto.seal(s.session, &answer),
+                    _ => {}
+                }
                 out.push(AppAction::Write(framed(answer)));
             }
         }
         out
     }
 
-    fn smb_hello(&self, dialect: u16) -> Reply {
-        let blob = spnego::init(None);
+    fn smb_hello(&self, dialect: u16, contexts: &[u8], caps: u32) -> Reply {
+        let blob = spnego::init(None, self.has_service_key());
         let mut b = vec![];
-        le![b; 2 => 65, 2 => 1, 2 => dialect, 2 => 0];
+        le![b; 2 => 65, 2 => 1, 2 => dialect, 2 => smb3::contexts(contexts).len()];
         b.extend([&self.ifaces.first().map_or([0; 6], |i| i.mac.0)[..], &[0; 10]].concat());
-        le![b; 4 => 0, 4 => 65536, 4 => 65536, 4 => 65536, 8 => TIME, 8 => TIME, 2 => 128, 2 => blob.len(), 4 => 0];
+        let at = if contexts.is_empty() { 0 } else { (128 + blob.len()).next_multiple_of(8) };
+        le![b; 4 => caps, 4 => 65536, 4 => 65536, 4 => 65536, 8 => TIME, 8 => TIME, 2 => 128, 2 => blob.len(), 4 => at];
         b.extend(blob);
+        if at > 0 {
+            b.resize(at - 64, 0);
+            b.extend(contexts);
+        }
         (OK, b)
     }
 
@@ -445,8 +522,13 @@ impl IpNode {
         match h.command {
             NEGOTIATE => {
                 let n = usize::from(u16at(p, 2));
-                let best = (0..n).map(|i| u16at(p, 36 + 2 * i)).filter(|d| matches!(d, 0x202 | 0x210)).max();
-                return Some(best.map_or((NOT_SUPPORTED, vec![]), |d| self.smb_hello(d)));
+                let best = (0..n).map(|i| u16at(p, 36 + 2 * i)).filter(|d| matches!(d, 0x202 | 0x210 | 0x300 | 0x302 | 0x311)).max();
+                let Some(best) = best else { return Some((NOT_SUPPORTED, vec![])) };
+                let salt = self.fresh_key();
+                let c = s.crypto.choose(best, u32at(p, 8), b.get(u32at(p, 28) as usize..).unwrap_or(&[]), &salt);
+                s.caps = if best < 0x311 && s.crypto.cipher != 0 { 0x40 } else { 0 };
+                let caps = s.caps;
+                return Some(self.smb_hello(best, &c, caps));
             }
             SETUP => {
                 let token = bytes(u16at(p, 12).into(), u16at(p, 14).into()).unwrap_or(&[]);
@@ -454,9 +536,21 @@ impl IpNode {
                 if s.session == 0 {
                     s.session = 0x1000_0000 + u64::from(self.rand() >> 4);
                 }
+                if let Some((_, mech)) = crate::krb5::find(token).filter(|_| self.has_service_key()) {
+                    return Some(match self.kerberos_login(ctx, token) {
+                        Ok((who, answer)) => {
+                            ctx.log(Layer::App, format!("ファイル共有: {} ({}) が Kerberos のチケットでログオン", who.name, key.2));
+                            s.welcome(who, self.office.require_tls, &spnego::kerberos(mech, &answer))
+                        }
+                        Err(e) => {
+                            ctx.notice(4, "SMB", format!("{} からの Kerberos ログオン失敗: {e}", key.2));
+                            (LOGON_FAILURE, vec![])
+                        }
+                    });
+                }
                 return match ntlm::find(token) {
                     Some((1, t)) => {
-                        (s.who, s.key) = (None, None);
+                        s.who = None;
                         let local = self.office.directory || self.office.directory_server.is_none();
                         if !local && self.relay_ntlm(ctx, key, t, true) {
                             return None;
@@ -470,8 +564,7 @@ impl IpNode {
                         Some(c) => Some(match self.verify_ntlm(ctx, &c, t) {
                             Ok(who) => {
                                 ctx.log(Layer::App, format!("ファイル共有: {} ({}) がログオン", who.name, key.2));
-                                (s.key, s.who) = (Some(who.key), Some(who));
-                                (OK, setup_body(&if wrapped { spnego::response(0, None) } else { vec![] }))
+                                s.welcome(who, self.office.require_tls, &if wrapped { spnego::response(0, None) } else { vec![] })
                             }
                             Err(_) => {
                                 ctx.notice(4, "SMB", format!("{} からのログオン失敗", key.2));
@@ -491,7 +584,7 @@ impl IpNode {
         let Some(who) = s.who.clone().filter(|_| h.session == s.session) else { return Some((SESSION_GONE, vec![])) };
         // the file number of a request; all ones in a chain: the one just opened
         let at = match h.command {
-            CLOSE | FLUSH | LOCK | DIR => 8,
+            CLOSE | FLUSH | LOCK | DIR | IOCTL => 8,
             READ | WRITE => 16,
             QUERY => 24,
             SET => 16,
@@ -499,15 +592,19 @@ impl IpNode {
         };
         let fid = Some(u64at(p, at)).filter(|f| *f != u64::MAX).unwrap_or(*last);
         let open = s.files.get(&fid).cloned();
+        let secret = matches!(s.trees.get(&h.tree), Some(Some(x)) if x.encrypt) && !matches!(h.command, LOGOFF | TREE | TREE_OFF);
+        if !s.sealed && (secret || (self.office.require_tls && h.command != LOGOFF)) {
+            return Some((DENIED, vec![]));
+        }
         Some(match h.command {
             LOGOFF => {
-                (s.who, s.key) = (None, None);
+                s.who = None;
                 simple
             }
             TREE => {
                 let path = narrow(bytes(u16at(p, 4).into(), u16at(p, 6).into()).unwrap_or(&[]));
                 let name = path.rsplit('\\').next().unwrap_or("").to_string();
-                let share = self.office.shares.iter().find(|x| x.name.eq_ignore_ascii_case(&name)).cloned();
+                let share = self.all_shares().into_iter().find(|x| x.name.eq_ignore_ascii_case(&name));
                 if share.is_none() && !name.eq_ignore_ascii_case("IPC$") {
                     return Some((BAD_SHARE, vec![]));
                 }
@@ -515,12 +612,17 @@ impl IpNode {
                     ctx.notice(4, "SMB", format!("{} ({}) は共有 {name} を使えない", who.name, key.2));
                     return Some((DENIED, vec![]));
                 }
+                let encrypt = share.as_ref().is_some_and(|x| x.encrypt);
+                if encrypt && !s.crypto.can_encrypt() {
+                    ctx.notice(4, "SMB", format!("{} ({}) は共有 {name} を使えない: SMB3 の暗号化に対応していない", who.name, key.2));
+                    return Some((DENIED, vec![]));
+                }
                 ctx.log(Layer::App, format!("ファイル共有: {} が {name} に接続", who.name));
                 s.next += 1;
                 let disk = share.is_some();
                 s.trees.insert(s.next, share);
                 let mut b = vec![];
-                le![b; 2 => 16, 2 => if disk { 1 } else { 2 }, 4 => 0, 4 => 0, 4 => 0x1f01ff];
+                le![b; 2 => 16, 2 => if disk { 1 } else { 2 }, 4 => if encrypt { 0x8000 } else { 0 }, 4 => 0, 4 => 0x1f01ff];
                 (OK, b)
             }
             TREE_OFF => {
@@ -528,8 +630,19 @@ impl IpNode {
                 simple
             }
             CREATE => {
-                let Some(Some(share)) = s.trees.get(&h.tree) else { return Some((NOT_FOUND, vec![])) };
                 let rel = narrow(bytes(u16at(p, 44).into(), u16at(p, 46).into()).unwrap_or(&[])).replace('\\', "/");
+                if matches!(s.trees.get(&h.tree), Some(None)) && rel.trim_matches('/').eq_ignore_ascii_case("srvsvc") {
+                    s.next += 1;
+                    let id = u64::from(s.next);
+                    s.files.insert(id, Open { name: "\0srvsvc".into(), folder: false, write: false, delete: false, listed: false, pipe: Some(vec![]) });
+                    *last = id;
+                    let mut b = vec![];
+                    le![b; 2 => 89, 2 => 0, 4 => 1];
+                    b.extend(sizes(0, false));
+                    le![b; 4 => 0, 8 => id, 8 => id, 4 => 0, 4 => 0];
+                    return Some((OK, b));
+                }
+                let Some(Some(share)) = s.trees.get(&h.tree) else { return Some((NOT_FOUND, vec![])) };
                 let full = format!("{}{}", share.prefix(), rel.trim_matches('/'));
                 let (access, how, options) = (u32at(p, 24), u32at(p, 36), u32at(p, 40));
                 let is_folder = rel.is_empty() || self.linux.files.keys().any(|f| f.starts_with(&format!("{full}/")));
@@ -559,8 +672,8 @@ impl IpNode {
                 }
                 s.next += 1;
                 let id = u64::from(s.next);
-                let size = self.linux.files.get(&full).map_or(0, |f| f.len() as u64);
-                s.files.insert(id, Open { name: full, folder, write: wants && may, delete: options & 0x1000 != 0, listed: false });
+                let size = self.linux.files.get(&full).map_or(0, |f| crate::blob::size(f) as u64);
+                s.files.insert(id, Open { name: full, folder, write: wants && may, delete: options & 0x1000 != 0, listed: false, pipe: None });
                 *last = id;
                 let mut b = vec![];
                 le![b; 2 => 89, 2 => 0, 4 => if exists || is_folder { 1 } else { 2 }];
@@ -585,8 +698,16 @@ impl IpNode {
             FLUSH | LOCK => simple,
             READ => {
                 let (n, from) = (u32at(p, 4) as usize, u64at(p, 8) as usize);
+                if let Some(answer) = s.files.get_mut(&fid).and_then(|o| o.pipe.as_mut()) {
+                    let part: Vec<u8> = answer.drain(..n.min(answer.len())).collect();
+                    let mut b = vec![];
+                    le![b; 2 => 17, 2 => 80, 4 => part.len(), 4 => 0, 4 => 0];
+                    b.extend(part);
+                    return Some((OK, b));
+                }
                 let Some(f) = open.filter(|o| !o.folder).and_then(|o| self.linux.files.get(&o.name)) else { return Some((INVALID, vec![])) };
-                let part = f.as_bytes().get(from..).filter(|x| !x.is_empty()).map(|x| &x[..n.min(x.len()).min(65536)]);
+                let f = crate::blob::unpack(f);
+                let part = f.get(from..).filter(|x| !x.is_empty()).map(|x| &x[..n.min(x.len()).min(65536)]);
                 let Some(part) = part else { return Some((END_OF_FILE, vec![])) };
                 let mut b = vec![];
                 le![b; 2 => 17, 2 => 80, 4 => part.len(), 4 => 0, 4 => 0];
@@ -596,17 +717,27 @@ impl IpNode {
             WRITE => {
                 let (n, from) = (u32at(p, 4) as usize, u64at(p, 8) as usize);
                 let Some(o) = open.filter(|o| !o.folder) else { return Some((INVALID, vec![])) };
+                if o.pipe.is_some() {
+                    let data = bytes(u16at(p, 2).into(), n).unwrap_or(&[]);
+                    if let Some(f) = s.files.get_mut(&fid) {
+                        f.pipe = Some(smb3::srvsvc(data, &self.share_list()));
+                    }
+                    let mut b = vec![];
+                    le![b; 2 => 17, 2 => 0, 4 => n, 4 => 0, 4 => 0];
+                    b.push(0);
+                    return Some((OK, b));
+                }
                 if !o.write {
                     return Some((DENIED, vec![]));
                 }
                 let data = bytes(u16at(p, 2).into(), n).unwrap_or(&[]);
-                let mut f = self.linux.files.get(&o.name).cloned().unwrap_or_default().into_bytes();
+                let mut f = self.linux.files.get(&o.name).map_or(vec![], |f| crate::blob::unpack(f));
                 if from > 4 << 20 {
                     return Some((0xc000_007f, vec![])); // disk full
                 }
                 f.resize(f.len().max(from + data.len()), 0);
                 f[from..from + data.len()].copy_from_slice(data);
-                self.linux.files.insert(o.name, String::from_utf8_lossy(&f).into_owned());
+                self.linux.files.insert(o.name, crate::blob::pack(&f));
                 let mut b = vec![];
                 le![b; 2 => 17, 2 => 0, 4 => data.len(), 4 => 0, 4 => 0];
                 b.push(0);
@@ -626,7 +757,7 @@ impl IpNode {
                     let Some(rest) = f.strip_prefix(&here) else { continue };
                     match rest.split_once('/') {
                         Some((dir, _)) => _ = list.insert(dir.into(), None),
-                        None if rest != ".folder" => _ = list.insert(rest.into(), Some(text.len() as u64)),
+                        None if rest != ".folder" => _ = list.insert(rest.into(), Some(crate::blob::size(text) as u64)),
                         None => {}
                     }
                 }
@@ -677,7 +808,7 @@ impl IpNode {
             QUERY => {
                 let (kind, class) = (p.get(2).copied().unwrap_or(0), p.get(3).copied().unwrap_or(0));
                 let Some(o) = open else { return Some((INVALID, vec![])) };
-                let size = self.linux.files.get(&o.name).map_or(0, |f| f.len() as u64);
+                let size = self.linux.files.get(&o.name).map_or(0, |f| crate::blob::size(f) as u64);
                 let t = sizes(size, o.folder);
                 let (basic, standard) = ([&t[..32], &t[48..52], &[0; 4]].concat(), [&t[32..48], &[1, 0, 0, 0, 0, u8::from(o.folder), 0, 0]].concat());
                 let mut v = vec![];
@@ -717,6 +848,28 @@ impl IpNode {
                 b.extend(v);
                 (OK, b)
             }
+            IOCTL => {
+                let (code, input) = (u32at(p, 4), bytes(u32at(p, 24) as usize, u32at(p, 28) as usize).unwrap_or(&[]));
+                let answer = match code {
+                    smb3::PIPE if open.is_some_and(|o| o.pipe.is_some()) => smb3::srvsvc(input, &self.share_list()),
+                    // (nobody made us choose an old version)
+                    smb3::VALIDATE => {
+                        let mut b = vec![];
+                        le![b; 4 => s.caps];
+                        b.extend([&self.ifaces.first().map_or([0; 6], |i| i.mac.0)[..], &[0; 10]].concat());
+                        le![b; 2 => 1, 2 => s.crypto.dialect];
+                        b
+                    }
+                    0x0006_0194 => return Some((0xc000_0225, vec![])), // no DFS here
+                    _ => return Some((NOT_SUPPORTED, vec![])),
+                };
+                let mut b = vec![];
+                le![b; 2 => 49, 2 => 0, 4 => code];
+                b.extend(p.get(8..24).unwrap_or(&[0; 16]));
+                le![b; 4 => 112, 4 => 0, 4 => 112, 4 => answer.len(), 4 => 0, 4 => 0];
+                b.extend(answer);
+                (OK, b)
+            }
             SET => {
                 let (class, n, off) = (p.get(3).copied().unwrap_or(0), u32at(p, 4) as usize, usize::from(u16at(p, 8)));
                 let v = bytes(off, n).unwrap_or(&[]).to_vec();
@@ -742,9 +895,9 @@ impl IpNode {
                     20 => {
                         let n = (u64at(&v, 0) as usize).min(4 << 20);
                         if let Some(f) = self.linux.files.get_mut(&o.name) {
-                            let mut b = std::mem::take(f).into_bytes();
+                            let mut b = crate::blob::unpack(f);
                             b.resize(n, 0);
-                            *f = String::from_utf8_lossy(&b).into_owned();
+                            *f = crate::blob::pack(&b);
                         }
                     }
                     _ => {}
@@ -762,8 +915,7 @@ impl IpNode {
             Answer::Challenge(m) => (MORE, setup_body(&if wrapped { spnego::response(1, Some(&m)) } else { m })),
             Answer::Verdict(Ok(who)) => {
                 ctx.log(Layer::App, format!("ファイル共有: {} がログオン (ディレクトリで確認)", who.name));
-                (s.key, s.who) = (Some(who.key), Some(who));
-                (OK, setup_body(&if wrapped { spnego::response(0, None) } else { vec![] }))
+                s.welcome(who, self.office.require_tls, &if wrapped { spnego::response(0, None) } else { vec![] })
             }
             Answer::Verdict(Err(e)) => {
                 ctx.notice(4, "SMB", format!("ログオン失敗: {e}"));
@@ -795,7 +947,8 @@ fn fits(mask: &str, name: &str) -> bool {
 enum Task {
     List(String),
     Get(String, String),
-    Put(String, String),
+    Put(String, Vec<u8>),
+    Shares,
     Delete(String),
     Rename(String, String),
     Folder(String),
@@ -811,7 +964,15 @@ pub(crate) struct Client {
     random: [u8; 8],
     tasks: Vec<Task>,
     header: Header,
-    key: Option<[u8; 16]>,
+    crypto: Crypto,
+    /// Insist on encryption.
+    encrypt: bool,
+    /// A ticket for this server, and the key that goes with it.
+    pub ticket: Option<(Vec<u8>, [u8; 16])>,
+    /// Settings of the domain are fetched.
+    policy: bool,
+    /// Known without asking the DNS.
+    address: Option<IpAddr>,
     file: [u8; 16],
     /// Data of the file on its way, in or out.
     data: Vec<u8>,
@@ -820,24 +981,37 @@ pub(crate) struct Client {
 }
 
 impl Client {
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
     fn request(&mut self, command: u16, body: Vec<u8>) -> AppAction {
         self.header.command = command;
         self.header.message += 1;
         let mut b = self.header.encode();
         b.extend(body);
-        if let Some(k) = self.key.filter(|_| command != SETUP) {
-            sign(&mut b, &k);
+        if command == SETUP {
+            self.crypto.logged_in(&b);
+        } else if self.crypto.on {
+            b = self.crypto.seal(self.header.session, &b);
+        } else {
+            self.crypto.sign(&mut b);
         }
         AppAction::Write(framed(b))
     }
 
     pub fn start(&mut self) -> Vec<AppAction> {
         let mut b: Vec<u8> = vec![];
-        le![b; 2 => 36, 2 => 2, 2 => 1, 2 => 0, 4 => 0, 8 => 0x5959, 8 => 0x5959, 8 => 0, 2 => 0x202, 2 => 0x210];
+        let salt = crate::crypt::sha256(&[&self.random]);
+        le![b; 2 => 36, 2 => 5, 2 => 1, 2 => 0, 4 => 0x40, 8 => 0x5959, 8 => 0x5959, 4 => 112, 2 => 2, 2 => 0, 2 => 0x202, 2 => 0x210, 2 => 0x300, 2 => 0x302, 2 => 0x311];
+        b.resize(48, 0);
+        b.extend(smb3::hello_contexts(&salt, &[2, 1]));
         // (the first message has number 0)
         self.header.message = 0;
         let mut p = self.header.encode();
         p.extend(b);
+        self.crypto = Crypto::new(false);
+        self.crypto.said_hello(&p);
         vec![AppAction::Write(framed(p))]
     }
 
@@ -846,6 +1020,16 @@ impl Client {
         le![b; 2 => 25, 1 => 0, 1 => 1, 4 => 0, 4 => 0, 2 => 88, 2 => token.len(), 8 => 0];
         b.extend(token);
         self.request(SETUP, b)
+    }
+
+    /// Ask a pipe.
+    fn pipe(&mut self, data: &[u8]) -> AppAction {
+        let mut b = vec![];
+        le![b; 2 => 57, 2 => 0, 4 => smb3::PIPE];
+        b.extend(self.file);
+        le![b; 4 => 120, 4 => data.len(), 4 => 0, 4 => 120, 4 => 0, 4 => 65536, 4 => 1, 4 => 0];
+        b.extend(data);
+        self.request(IOCTL, b)
     }
 
     fn create(&mut self, name: &str, access: u32, how: u32, options: u32) -> AppAction {
@@ -892,9 +1076,10 @@ impl Client {
             Task::List(d) => self.create(&d, 0x100081, 1, 1),
             Task::Get(f, _) => self.create(&f, 0x120089, 1, 0x40),
             Task::Put(f, text) => {
-                self.data = text.into_bytes();
+                self.data = text;
                 self.create(&f, 0x120196, 5, 0x40)
             }
+            Task::Shares => self.create("srvsvc", 0x12019f, 1, 0),
             Task::Delete(f) => self.create(&f, 0x110080, 1, 0x1000),
             Task::Rename(f, _) => self.create(&f, 0x110080, 1, 0),
             Task::Folder(d) => self.create(&d, 0x100081, 2, 1),
@@ -910,8 +1095,16 @@ impl IpNode {
 
     pub(crate) fn smb_client(&mut self, ctx: &mut Ctx, d: &mut Desk) -> Vec<AppAction> {
         let mut out = vec![];
-        while let Some(b) = unframe(&mut d.rx) {
+        while let Some(mut b) = unframe(&mut d.rx) {
             let Role::SmbClient(c) = &mut d.role else { break };
+            let sealed = b.starts_with(b"\xfdSMB");
+            if sealed {
+                b = c.crypto.open(&b).unwrap_or_default();
+            }
+            if sealed != c.crypto.on || (b.len() > 20 && u32at(&b, 16) & 8 != 0 && u16at(&b, 12) != SETUP && !c.crypto.genuine(&b)) {
+                self.desk_finish(ctx, d, "ファイル共有: 応答が改ざんされています (署名か暗号が違う)");
+                return vec![AppAction::Close];
+            }
             let Some(h) = Header::decode(&b) else { continue };
             let p = &b[64..];
             let blob = |off: usize, len: usize| b.get(off..off.checked_add(len)?).map(<[u8]>::to_vec).unwrap_or_default().into();
@@ -929,6 +1122,7 @@ impl IpNode {
                     return out;
                 }
                 let name = match &task {
+                    Some(Task::Shares) => "共有の一覧".into(),
                     Some(Task::List(n) | Task::Get(n, _) | Task::Put(n, _) | Task::Delete(n) | Task::Rename(n, _) | Task::Folder(n)) => n.clone(),
                     None => String::new(),
                 };
@@ -941,16 +1135,29 @@ impl IpNode {
             } else {
                 match h.command {
                     NEGOTIATE => {
-                        out.push(c.setup(spnego::init(Some(&ntlm::negotiate()))));
+                        c.crypto.said_hello(&b);
+                        c.crypto.dialect = u16at(p, 4);
+                        c.crypto.cipher = match c.crypto.dialect {
+                            0x311 => smb3::contexts(b.get(u32at(p, 60) as usize..).unwrap_or(&[])).iter().find(|c| c.0 == 2).map_or(0, |c| u16at(&c.1, 2)),
+                            0x300.. if u32at(p, 24) & 0x40 != 0 => 1,
+                            _ => 0,
+                        };
+                        if let Some((token, k)) = c.ticket.take() {
+                            out.push(c.setup(spnego::init(Some(&token), true)));
+                            c.crypto.agree(&k);
+                            continue;
+                        }
+                        out.push(c.setup(spnego::init(Some(&ntlm::negotiate()), false)));
                         continue;
                     }
                     SETUP if h.status == MORE => {
                         c.header.session = h.session;
+                        c.crypto.logged_in(&b);
                         let token: Option<Vec<u8>> = blob(u16at(p, 4).into(), u16at(p, 6).into());
                         match ntlm::authenticate(&token.unwrap_or_default(), &c.user, &c.domain, &c.password, c.random) {
                             Some((m, k)) => {
                                 out.push(c.setup(spnego::response(1, Some(&m))));
-                                c.key = Some(k);
+                                c.crypto.agree(&k);
                             }
                             None => {
                                 self.desk_finish(ctx, d, "ファイル共有: サーバの応答がわかりません");
@@ -960,9 +1167,15 @@ impl IpNode {
                         continue;
                     }
                     SETUP => {
+                        c.header.session = h.session;
                         // (a server that asked the directory does not know the key, so it cannot sign)
                         if h.flags & 8 == 0 {
-                            c.key = None;
+                            c.crypto.new_login();
+                        }
+                        c.crypto.on = c.crypto.can_encrypt() && (c.encrypt || u16at(p, 2) & 4 != 0);
+                        if c.encrypt && !c.crypto.on {
+                            self.desk_finish(ctx, d, "ファイル共有: 相手が暗号化に対応していません");
+                            return vec![AppAction::Close];
                         }
                         let path = wide(&format!("\\\\{}\\{}", c.host, c.share));
                         let mut r = vec![];
@@ -971,7 +1184,10 @@ impl IpNode {
                         out.push(c.request(TREE, r));
                         continue;
                     }
-                    TREE => c.header.tree = h.tree,
+                    TREE => {
+                        c.header.tree = h.tree;
+                        c.crypto.on |= u32at(p, 4) & 0x8000 != 0 && c.crypto.can_encrypt();
+                    }
                     CREATE => {
                         c.file.copy_from_slice(p.get(64..80).unwrap_or(&[0; 16]));
                         out.push(match &task {
@@ -984,6 +1200,7 @@ impl IpNode {
                                 r.extend(mask);
                                 c.request(DIR, r)
                             }
+                            Some(Task::Shares) => c.pipe(&smb3::bind()),
                             Some(Task::Get(..)) => c.read(),
                             Some(Task::Put(..)) if !c.data.is_empty() => c.write(),
                             Some(Task::Rename(_, to)) => {
@@ -996,6 +1213,22 @@ impl IpNode {
                                 c.request(SET, r)
                             }
                             _ => c.close(),
+                        });
+                        continue;
+                    }
+                    IOCTL => {
+                        let data = b.get(u32at(p, 32) as usize..).unwrap_or(&[]);
+                        out.push(if data.get(2) == Some(&12) {
+                            let ask = smb3::ask_shares(&c.host);
+                            c.pipe(&ask)
+                        } else {
+                            match smb3::read_shares(data) {
+                                Some(list) => list.iter().for_each(|x| {
+                                    let _ = writeln!(c.text, "  {:<16} {:<8} {}", x.name, match x.kind & 0xff { 0 => "フォルダ", 1 => "プリンタ", _ => "IPC" }, x.comment);
+                                }),
+                                None => c.text.push_str("一覧を読めません\n"),
+                            }
+                            c.close()
                         });
                         continue;
                     }
@@ -1033,11 +1266,17 @@ impl IpNode {
                         continue;
                     }
                     CLOSE => match task {
-                        Some(Task::List(_)) | None => _ = (!c.tasks.is_empty()).then(|| c.tasks.remove(0)),
+                        Some(Task::List(_) | Task::Shares) | None => _ = (!c.tasks.is_empty()).then(|| c.tasks.remove(0)),
                         Some(Task::Get(f, to)) => {
-                            let data = String::from_utf8_lossy(&c.data).into_owned();
+                            let data = std::mem::take(&mut c.data);
                             done(c, format!("{f} を取得 ({} バイト) → {to}", data.len()));
-                            self.linux.files.insert(to, data);
+                            if c.policy {
+                                self.policy_apply(ctx, &String::from_utf8_lossy(&data));
+                                let Role::SmbClient(c) = &mut d.role else { break };
+                                c.text = self.show_policy();
+                            } else {
+                                self.linux.files.insert(to, crate::blob::pack(&data));
+                            }
                         }
                         Some(Task::Put(f, t)) => done(c, format!("{f} に保存 ({} バイト)", t.len())),
                         Some(Task::Delete(f)) => done(c, format!("{f} を削除")),
@@ -1069,17 +1308,20 @@ impl IpNode {
         if *cmd != "smbclient" {
             return None;
         }
-        let usage = || Some(("使い方: smbclient //<サーバ>/<共有> [-U ユーザー%パスワード] -c \"<命令>[; …]\"\n命令: ls [フォルダ] / get <ファイル> [名前] / put <ファイル> [名前] / rm <ファイル> / rename <前> <後> / mkdir <フォルダ>".to_string(), false));
-        let (mut target, mut commands) = ("", String::from("ls"));
+        let usage = || Some(("使い方: smbclient -L <サーバ> (共有の一覧)  /  smbclient //<サーバ>/<共有> [-e (暗号化)] [-U ユーザー%パスワード] -c \"<命令>[; …]\"\n命令: ls [フォルダ] / get <ファイル> [名前] / put <ファイル> [名前] / rm <ファイル> / rename <前> <後> / mkdir <フォルダ>".to_string(), false));
+        let (mut target, mut commands, mut list, mut encrypt) = ("", String::from("ls"), false, self.office.secure);
         let (mut user, mut password) = self.who();
-        let mut it = rest;
+        let (mut it, mut other) = (rest, false);
         while let Some((w, r)) = it.split_first() {
             it = r;
             match (*w, r.first()) {
                 ("-U", Some(u)) => {
                     let (a, b) = u.split_once('%').unwrap_or((u, ""));
+                    other = true;
                     (user, password, it) = (a.into(), b.into(), &r[1..]);
                 }
+                ("-L", _) => list = true,
+                ("-e", _) => encrypt = true,
                 ("-c", Some(_)) => {
                     commands = r.join(" ").replace(['"', '\''], "");
                     break;
@@ -1087,13 +1329,15 @@ impl IpNode {
                 _ => target = w,
             }
         }
-        let path = target.replace('\\', "/");
-        let (host, share) = path.trim_start_matches('/').split_once('/').unwrap_or(("", ""));
+        let drive = self.rt.desk.drives.get(&target.to_uppercase()).cloned();
+        let path = drive.as_deref().unwrap_or(target).replace('\\', "/");
+        let path = path.trim_start_matches('/');
+        let (host, share) = if list { (path.trim_matches('/'), "IPC$") } else { path.split_once('/').unwrap_or(("", "")) };
         if host.is_empty() || share.is_empty() {
             return usage();
         }
-        let mut tasks = vec![];
-        for c in commands.split(';') {
+        let mut tasks = if list { vec![Task::Shares] } else { vec![] };
+        for c in commands.split(';').filter(|_| !list) {
             let w: Vec<&str> = c.split_whitespace().collect();
             tasks.push(match w[..] {
                 ["ls" | "dir"] => Task::List(String::new()),
@@ -1101,7 +1345,7 @@ impl IpNode {
                 ["get", f] => Task::Get(f.into(), f.rsplit('/').next().unwrap_or(f).into()),
                 ["get", f, to] => Task::Get(f.into(), to.into()),
                 ["put", f] | ["put", f, _] => match self.file(f) {
-                    Some(t) => Task::Put(w.get(2).unwrap_or(&f).to_string(), t),
+                    Some(t) => Task::Put(w.get(2).unwrap_or(&f).to_string(), crate::blob::unpack(&t)),
                     None => return Some((format!("{f} というファイルはありません"), false)),
                 },
                 ["rm" | "del", f] => Task::Delete(f.into()),
@@ -1121,8 +1365,60 @@ impl IpNode {
         };
         let random = std::array::from_fn(|_| self.rand() as u8);
         let header = Header { command: 0, status: 0, flags: 0, message: 0, tree: 0, session: 0, credits: 31 };
-        let c = Client { host: host.into(), share: share.into(), user, domain, password, random, tasks, header, key: None, file: [0; 16], data: vec![], sent: 0, text: String::new() };
-        Some((self.desk_connect(ctx, host, SMB_PORT, Role::SmbClient(Box::new(c)), Some(sink)), true))
+        let c = Client { host: host.into(), share: share.into(), user, domain, password, random, tasks, header, crypto: Crypto::new(false), encrypt, ticket: None, policy: false, address: None, file: [0; 16], data: vec![], sent: 0, text: String::new() };
+        let c = if other { Err(c) } else { self.smb_with_ticket(ctx, c, Some(sink)) };
+        if let Err(c) = c {
+            self.smb_connect(ctx, c, Some(sink));
+        }
+        Some((String::new(), true))
+    }
+
+    pub(crate) fn smb_connect(&mut self, ctx: &mut Ctx, c: Client, sink: Option<CommandSink>) {
+        let (host, address) = (c.host.clone(), c.address);
+        let role = Role::SmbClient(Box::new(c));
+        match address {
+            Some(ip) => {
+                let job = self.desk_job(ctx, SMB_PORT, role, sink);
+                self.desk_go(ctx, job, Ok(ip));
+            }
+            None => {
+                let text = self.desk_connect(ctx, &host, SMB_PORT, role, sink);
+                match sink {
+                    Some(s) if !text.is_empty() => self.ping_line(ctx, Some(s), text),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Ask the server of the domain for its settings.
+    pub(crate) fn policy_fetch(&mut self, ctx: &mut Ctx, sink: Option<CommandSink>) {
+        let Some(server) = self.office.directory_server else { return };
+        let (user, password) = self.who();
+        let random = std::array::from_fn(|_| self.rand() as u8);
+        let header = Header { command: 0, status: 0, flags: 0, message: 0, tree: 0, session: 0, credits: 31 };
+        let tasks = vec![Task::Get(format!("{}/policies.ini", self.office.domain), String::new())];
+        let domain = self.office.domain.split('.').next().unwrap_or("").to_uppercase();
+        let c = Client {
+            host: self.office.domain.clone(), share: "SYSVOL".into(), user, domain, password, random, tasks, header, crypto: Crypto::new(false), encrypt: false, ticket: None, policy: true,
+            address: Some(server.into()), file: [0; 16], data: vec![], sent: 0, text: String::new(),
+        };
+        if let Err(c) = self.smb_with_ticket(ctx, c, sink) {
+            self.smb_connect(ctx, c, sink);
+        }
+    }
+
+    fn all_shares(&self) -> Vec<Share> {
+        let mut v = self.office.shares.clone();
+        if self.office.directory && !self.office.policies.is_empty() {
+            v.push(Share { name: "SYSVOL".into(), path: "sysvol".into(), read_only: true, ..Default::default() });
+        }
+        v
+    }
+
+    fn share_list(&self) -> Vec<ShareInfo> {
+        let shares = self.all_shares().into_iter().map(|x| ShareInfo { name: x.name.clone(), comment: if x.read_only { "読み取り専用".into() } else { String::new() }, kind: 0 });
+        shares.chain([ShareInfo { name: "IPC$".into(), comment: "IPC Service".into(), kind: 0x8000_0003 }]).collect()
     }
 
     pub fn show_shares(&self) -> String {
@@ -1133,7 +1429,7 @@ impl IpNode {
         for x in &self.office.shares {
             let or = |v: &[String], none: &str| if v.is_empty() { none.to_string() } else { v.join(", ") };
             let write = if x.read_only { "読み取り専用".into() } else { format!("書き込み: {}", or(&x.writers, "使える人全員")) };
-            let _ = writeln!(s, "{:<12} /{:<12} 使える人: {} / {write}", x.name, x.path, or(&x.allowed, "ログオンできる人全員"));
+            let _ = writeln!(s, "{:<12} /{:<12} 使える人: {} / {write}{}", x.name, x.path, or(&x.allowed, "ログオンできる人全員"), if x.encrypt || self.office.require_tls { " / 暗号化が必要" } else { "" });
         }
         if s.is_empty() { "共有フォルダがありません\n".into() } else { s }
     }

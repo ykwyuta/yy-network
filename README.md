@@ -42,7 +42,7 @@
 | L2 | **有線ポートの保護**: 802.1X (PEAP / EAP-TLS)、MAC アドレス認証、ゲスト・隔離・緊急用 VLAN、ポートセキュリティ、DHCP スヌーピング、ARP 検査 (DAI)、IP ソースガード、RA ガード、BPDU ガード、ルートガード、ループ検知、ストーム制御、分離ポート、止めたポートの自動復旧 |
 | L1/L2 | **社内配線の機能**: LLDP (LLDP-MED による音声 VLAN の通知)、PoE の給電と電力不足、Wake-on-LAN、IGMP スヌーピング、DSCP による優先制御 (QoS) |
 | L3〜L7 | **管理の機能**: L2 スイッチの管理 IP、DHCP リレー・固定割当・オプション・更新と返却、動的 DNS、IPv6 のルータ広告と SLAAC、マルチキャスト (IGMPv2 とネットワーク間の中継)、NTP、Syslog、SNMP v2c (トラップと死活監視)、mDNS |
-| L7 | **仕事で使うサービス**: ドメインの利用者管理 (LDAP とログオン、アカウントロック)、ファイル共有 (SMB 2.1)、印刷 (IPP / TCP 9100)、メール (SMTP / POP3、MX による配送と返送)、SSH、IP 電話 (SIP / RTP、PBX、遅延・欠落から求めた通話品質) |
+| L7 | **仕事で使うサービス**: ドメインの利用者管理 (LDAP / LDAPS とログオン、アカウントロック、Kerberos、グループポリシー)、ファイル共有 (SMB 2 / 3、署名と暗号化)、印刷 (IPP / TCP 9100)、メール (SMTP / IMAP / POP3 と TLS、MX による配送と返送)、SSH (公開鍵、scp / sftp)、IP 電話 (SIP / RTP、PBX、遅延・欠落から求めた通話品質) |
 | L2 | **無線 LAN**: IEEE 802.11 の実フレーム形式と CCMP 暗号、距離と壁の材質による電波強度と速度、チャネルの自動選択と共有、隠れ端末との衝突と再送、ビーコン、SSID ごとの VLAN、非公開 SSID、ローミング、コントローラによる AP の一括管理と集中転送 |
 | L2 | **無線 LAN の認証**: オープン、OWE、WPA2 / WPA3-Personal (4 ウェイハンドシェイク、SAE) と混在モード、WPA2 / WPA3-Enterprise (802.1X: PEAP-MSCHAPv2、EAP-TLS)、MAC アドレス認証、管理フレームの保護 (PMF)、高速ローミング (802.11r)、認証済みの鍵の再利用 (PMKSA)、AP をまたぐ端末間通信の禁止、来客用の Web ログイン |
 | L7 | **RADIUS サーバ**: 利用者ごと・機器ごとの VLAN 割り当て、利用記録 (Accounting)、再認証の間隔、2 台目への自動切り替え |
@@ -120,7 +120,7 @@
 | ドメインコントローラ、メールサーバ、プリンタ、IP 電話、IP-PBX、ネットワークカメラ、監視サーバ | 下の「社内 LAN 有線編」 | 社内LAN 有線編 |
 | 認証サーバ (RADIUS) | 社員の PC が名前とパスワード、または証明書で接続し、部署の VLAN に入る。AUTH1 のケーブルを切っても AUTH2 で認証できる | 社内LAN |
 
-端末の確認用コマンド: `show lb` `show proxy` `show alerts` `show vrrp` `show etherchannel` `show tunnel` `show ipsec` `show wg` `show vxlan` `show wifi` `show radius` `show guard` `show lldp` `show qos` `show syslog` `show monitor` `show voice` `show printer` `show mail`
+端末の確認用コマンド: `show lb` `show proxy` `show alerts` `show vrrp` `show etherchannel` `show tunnel` `show ipsec` `show wg` `show vxlan` `show wifi` `show radius` `show guard` `show lldp` `show qos` `show syslog` `show monitor` `show voice` `show printer` `show mail` `klist` `gpresult`
 
 `nmap` は仮想ネットワーク内のアドレスだけを調べます。実際のネットワークには送りません。
 
@@ -148,8 +148,9 @@
 * **給電**: SW-2F の「電源・近隣・優先制御」で PoE の給電電力を 10 W にすると、電話とカメラの両方には足りず、片方が止まります。
 * **監視**: FILES を「切る」と、しばらくして MON のバッジが「応答なし 1」になります。MON の「操作 / ログ」の「FILES を起こす」で電源が入ります (Wake-on-LAN)。MON の「状態」タブに、全機器のログが集まります。
 * **スイッチの管理**: PC の端末で `ssh admin:pw-admin@10.0.1.2 show lldp` を実行します。ログインは DC が確かめます。
+* **ドメイン**: ログオンすると Kerberos のチケットを受け取り (`klist`)、グループポリシーでネットワークドライブ `S:` が割り当てられます (`gpresult`)。`smbclient S: -c ls` で、パスワードを送らずに共有フォルダを開けます。
 
-デスクトップ版で外部公開すると、実 PC の `ssh`・`smbclient`・`ldapsearch`・メールソフト (TLS なしの SMTP / POP3) からも使えます。
+デスクトップ版で外部公開すると、実 PC の `ssh`・`smbclient`・`ldapsearch`・`kinit`・`scp`・`sftp`・`snmpwalk -v3`・メールソフト (SMTP / IMAP / POP3、TLS あり・なし) からも使えます。TLS の証明書はこのアプリの認証局が発行するため、相手側で信頼するか、確認を省く設定が要ります。
 
 ![社内LAN 有線編](docs/company.png)
 
@@ -442,7 +443,8 @@ crates/
     eap.rs radius.rs portal.rs  802.1X の認証 (PEAP, EAP-TLS)、RADIUS、Web ログイン
     guard.rs lldp.rs mcast.rs  有線ポートの保護、LLDP と PoE、マルチキャスト
     leases.rs manage.rs  DHCP のサーバ・クライアント・リレー、NTP / Syslog / SNMP / mDNS
-    desk.rs smb.rs printing.rs mail.rs ssh.rs voice.rs  ドメイン、ファイル共有、印刷、メール、SSH、IP 電話
+    desk.rs krb5.rs policy.rs smb.rs smb3.rs  ドメイン (LDAP, Kerberos, グループポリシー)、ファイル共有
+    printing.rs mail.rs ssh.rs sftp.rs usm.rs voice.rs  印刷、メール、SSH、SNMPv3、IP 電話
     tftp.rs scan.rs  TFTP、ポートスキャン
     netfilter/   iptables / ip6tables / ipset (conntrack, ルールの照合, コマンド解析, 1 台と経路全体のシミュレーション)
     network.rs   離散イベントシミュレータ (イベントキュー, リンク, トレース, ログ)
@@ -470,10 +472,9 @@ android/         Android の Gradle プロジェクト (NativeActivity) とビ�
 * ロードバランサとサーバの間は HTTP だけです (HTTPS の再暗号化はしません)。WAF と IPS の検査は代表的な攻撃の文字列を見つけるもので、実製品のルールを網羅したものではありません。IPS は暗号化された通信の中を検査できません。
 * 無線の電波は距離と壁による減衰だけを計算し、反射や人の動きは考慮しません。減衰量は代表的な値です。速度は信号強度から決まる目安で、ビームフォーミング、複数端末への同時送信 (OFDMA / MU-MIMO)、RTS / CTS、6 GHz 帯は対象外です。
 * 無線の認証: グループ鍵の定期更新、RADIUS からの強制切断 (CoA)、WPA3-Enterprise の 192 ビットモード、グループ宛て管理フレームの保護 (BIP) は未対応です。EAP-TLS の証明書は利用者名から自動で発行され、失効は RADIUS サーバ側で利用者を無効にして行います。
-* ドメインは LDAP と NTLM だけです。Kerberos、グループポリシー、Windows のドメイン参加の手順 (Netlogon) は再現していないため、実際の Windows PC を参加させることはできません。共有フォルダがドメインの利用者を確かめる通信には、独自の拡張を使います。
-* LDAPS、メールの TLS、IMAP、SMB 3 の暗号化、共有の一覧 (`smbclient -L`)、SNMPv3、SSH の公開鍵ログイン・鍵の更新・sftp は未対応です。ファイル共有で扱えるのはテキストファイルです。
+* ドメインで再現しているのは LDAP、NTLM、Kerberos (AES) と、このアプリの機器どうしの参加・グループポリシーです。Windows の参加手順 (Netlogon などの RPC) と本物の GPO 形式は再現していないため、実際の Windows PC は参加できません。共有フォルダが NTLM の利用者を確かめる通信には、独自の拡張を使います。
 * マルチキャストの中継は、つながったネットワークの間だけです (PIM はありません)。IPv4 だけが対象です。
-* メールボックス、DHCP の貸し出し、印刷待ち、集めたログは JSON に保存されません。
+* JSON には設定のほか、メールボックス、DHCP の貸し出し、印刷待ち、集めたログも保存します。通信中の接続、ARP や MAC アドレスの表、パケット一覧は保存しません。
 * コントローラと AP の通信は CAPWAP と同じポートを使う独自の形式で、暗号化 (DTLS) していません。802.11r で AP どうしが鍵を渡すメッセージも独自の形式です (規格でもメーカーごとに異なる部分です)。
 * Web ログインが転送するのは HTTP だけです。ログイン前の HTTPS はつながりません。
 * 無線の「データ」は暗号化されたまま記録されるため、パケット一覧では中身が見えません。中身は端末の `tcpdump` か、AP より先の有線側で確認します。

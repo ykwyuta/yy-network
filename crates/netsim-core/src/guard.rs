@@ -98,7 +98,7 @@ pub struct Binding {
     pub vlan: u16,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Learned {
     pub binding: Binding,
     pub port: usize,

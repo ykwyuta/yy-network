@@ -329,7 +329,7 @@ impl IpNode {
                     AppAction::Write(d) => conn.write(&d),
                     AppAction::Close => conn.close(),
                     AppAction::Log(t) => ctx.log(Layer::App, t),
-                    AppAction::Command(_) => {}
+                    AppAction::Command(_) | AppAction::StartTls => {}
                 }
             }
         }

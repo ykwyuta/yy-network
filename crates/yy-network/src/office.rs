@@ -5,7 +5,7 @@ use crate::equipment::{addr, choose, hint, many, section, text, WgChoice};
 use crate::util::Edits;
 use eframe::egui::{self, Color32, RichText};
 use netsim_core::addr::{Ipv4Cidr, MacAddr};
-use netsim_core::desk::Account;
+use netsim_core::desk::{Account, Office};
 use netsim_core::device::{Device, DeviceId, DeviceType};
 use netsim_core::eap::{EapMethod, Login};
 use netsim_core::guard::{Binding, PortGuard, Supplicant, Violation};
@@ -13,7 +13,9 @@ use netsim_core::ipnode::{DhcpPool, IpNode};
 use netsim_core::lldp::Power;
 use netsim_core::mcast::Stream;
 use netsim_core::network::Network;
+use netsim_core::policy::Policy;
 use netsim_core::smb::Share;
+use netsim_core::usm::SnmpUser;
 use netsim_core::voice::{CallState, Extension};
 use netsim_core::SimTime;
 use std::net::Ipv4Addr;
@@ -263,7 +265,7 @@ pub fn parts(t: DeviceType, ip: &IpNode) -> Vec<(&'static str, Part, bool, bool)
     let desk = matches!(t, Pc | Laptop | Smartphone);
     vec![
         ("ドメインと利用者 (LDAP)", directory, t == DirectoryServer, o.directory || !o.accounts.is_empty()),
-        ("メールサーバ (SMTP / POP3)", mail, t == MailServer, o.mail),
+        ("メールサーバ (SMTP / IMAP / POP3)", mail, t == MailServer, o.mail),
         ("共有フォルダ (SMB)", shares, matches!(t, FileServer | Server), o.smb),
         ("プリンタ", printer, t == Printer, o.printer.is_some()),
         ("電話", voice, matches!(t, Pbx | IpPhone), ip.voice.pbx || ip.voice.phone),
@@ -312,7 +314,7 @@ fn domain(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, key: 
 fn directory(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[WgChoice]) {
     let o = &mut ip.office;
     ui.horizontal_wrapped(|ui| {
-        ui.checkbox(&mut o.directory, "ドメインの利用者をまとめる (LDAP, TCP 389)");
+        ui.checkbox(&mut o.directory, "ドメインの利用者をまとめる (LDAP 389 / 636, Kerberos 88)");
         if o.directory {
             text(ui, "ドメイン", &mut o.domain, 130.0, "corp.example");
         }
@@ -323,16 +325,74 @@ fn directory(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _:
     });
     ui.strong("利用者");
     accounts(ui, e, &mut o.accounts, &format!("acc{id}"), true);
-    hint(ui, "同じ機器の RADIUS サーバも、この利用者と VLAN を使います。PC の「仕事で使うもの」、共有フォルダ、メール、SSH から、この機器の IP アドレスを指定します。Kerberos とグループポリシーは再現していません。");
+    strict(ui, o);
+    policies(ui, e, o, id);
+    if !o.computers.is_empty() {
+        ui.strong("参加している機器");
+        let mut del = None;
+        for (i, c) in o.computers.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(&c.name);
+                if ui.small_button("✖").on_hover_text("ドメインから外す").clicked() {
+                    del = Some(i);
+                }
+            });
+        }
+        if let Some(i) = del {
+            o.computers.remove(i);
+        }
+    }
+    hint(ui, "同じ機器の RADIUS サーバも、この利用者と VLAN を使います。PC の「仕事で使うもの」、共有フォルダ、メール、SSH から、この機器の IP アドレスを指定します。ファイルサーバの端末で join を実行すると、Kerberos のチケットでログオンできます。");
+}
+
+fn strict(ui: &mut egui::Ui, o: &mut Office) {
+    ui.checkbox(&mut o.require_tls, "暗号化していない接続ではパスワードを受け付けない");
+}
+
+fn policies(ui: &mut egui::Ui, e: &mut Edits, o: &mut Office, id: DeviceId) {
+    ui.strong("グループポリシー");
+    let mut del = None;
+    for (i, p) in o.policies.iter_mut().enumerate() {
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                text(ui, "名前", &mut p.name, 90.0, "");
+                ui.label("対象のグループ");
+                many(e, ui, &format!("pol{id}-{i}"), &mut p.groups, 110.0, "全員");
+                if ui.small_button("✖").clicked() {
+                    del = Some(i);
+                }
+            });
+            ui.label("ネットワークドライブ (1行に1つ)");
+            let mut drives = p.drives.join("\n");
+            if ui.add(egui::TextEdit::multiline(&mut drives).desired_rows(1).hint_text("S: //files.corp.example/sales")).changed() {
+                p.drives = drives.split('\n').map(str::to_string).collect();
+            }
+            ui.horizontal_wrapped(|ui| {
+                text(ui, "メールサーバ", &mut p.mail_server, 130.0, "変えない");
+                text(ui, "プロキシ", &mut p.proxy, 130.0, "変えない");
+            });
+            maybe_addr(e, ui, &format!("poln{id}-{i}"), "時刻の相手", &mut p.ntp, "変えない");
+            ui.checkbox(&mut p.secure, "ディレクトリとメールへの接続を TLS にする");
+            text(ui, "ログオン時の知らせ", &mut p.message, 180.0, "なし");
+        });
+    }
+    if let Some(i) = del {
+        o.policies.remove(i);
+        e.clear();
+    }
+    if ui.button("＋ ポリシーを追加").on_hover_text("SYSVOL 共有に置かれ、ドメインにログオンした PC が取りに来ます。").clicked() {
+        o.policies.push(Policy { name: format!("ポリシー {}", o.policies.len() + 1), ..Default::default() });
+    }
 }
 
 fn mail(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[WgChoice]) {
-    ui.checkbox(&mut ip.office.mail, "メールサーバ (TCP 25 / 587 / 110)");
+    ui.checkbox(&mut ip.office.mail, "メールサーバ (TCP 25 / 587 / 143 / 110、TLS は 465 / 993 / 995)");
     ui.horizontal(|ui| text(ui, "受け取るドメイン", &mut ip.office.mail_domain, 130.0, "corp.example"));
     domain(e, ui, ip, id, "mdir");
     if ip.office.directory_server.is_none() {
         accounts(ui, e, &mut ip.office.accounts, &format!("macc{id}"), false);
     }
+    strict(ui, &mut ip.office);
     hint(ui, "ほかのドメイン宛ては、DNS の MX レコードで相手のサーバを探して送ります。届かなければ差出人に返します。");
 }
 
@@ -350,6 +410,7 @@ fn shares(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[
                 text(ui, "共有名", &mut s.name, 80.0, "");
                 text(ui, "フォルダ", &mut s.path, 80.0, "全部");
                 ui.checkbox(&mut s.read_only, "読み取り専用");
+                ui.checkbox(&mut s.encrypt, "暗号化").on_hover_text("SMB 3 の暗号化ができる相手にだけ開きます");
                 if ui.small_button("✖").clicked() {
                     del = Some(i);
                 }
@@ -372,6 +433,8 @@ fn shares(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[
         let n = ip.office.shares.len() + 1;
         ip.office.shares.push(Share { name: format!("share{n}"), path: format!("share{n}"), ..Default::default() });
     }
+    strict(ui, &mut ip.office);
+    hint(ui, if ip.office.machine_password.is_empty() { "ドメインには未参加です。この機器の端末で join ドメイン 名前 パスワード を実行すると、Kerberos も使えます。" } else { "ドメインに参加済みです (Kerberos)。" });
     hint(ui, "PC の端末から: smbclient //アドレス/共有名 -c \"ls; get メモ.txt\"");
 }
 
@@ -474,6 +537,10 @@ fn worker(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[
     });
     domain(e, ui, ip, id, "wdir");
     ui.horizontal(|ui| text(ui, "メールサーバ", &mut ip.office.mail_server, 140.0, "mail.corp.example"));
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut ip.office.secure, "TLS で接続する").on_hover_text("ディレクトリ・メール・ファイル共有への接続を暗号化し、証明書の名前を確かめます。");
+        ui.checkbox(&mut ip.office.imap, "メールを IMAP で読む").on_hover_text("外すと POP3。IMAP ではメールがサーバに残ります。");
+    });
     match &ip.rt.desk.login {
         Some(l) => ui.colored_label(GREEN, format!("{} がログオン中 {}", l.user, l.groups.join("・"))),
         None => ui.label("ログオンしていません"),
@@ -493,8 +560,26 @@ fn manage(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[
     ui.strong("ログ (Syslog)");
     ui.checkbox(&mut m.syslog_server, "ほかの機器のログを集める (UDP 514)");
     maybe_addr(e, ui, &format!("slog{id}"), "ログの送り先", &mut m.syslog_to, "なし");
-    ui.strong("監視 (SNMP v2c)");
-    ui.horizontal(|ui| text(ui, "コミュニティ名", &mut m.community, 90.0, "SNMPなし"));
+    ui.strong("監視 (SNMP v2c / v3)");
+    ui.horizontal(|ui| text(ui, "コミュニティ名 (v2c)", &mut m.community, 90.0, "なし"));
+    let mut del = None;
+    for (i, u) in m.snmp_users.iter_mut().enumerate() {
+        ui.horizontal_wrapped(|ui| {
+            text(ui, "v3 利用者", &mut u.name, 60.0, "");
+            text(ui, "認証", &mut u.auth, 80.0, "なし");
+            text(ui, "暗号", &mut u.secret, 80.0, "なし");
+            ui.checkbox(&mut u.sha256, "SHA-256");
+            if ui.small_button("✖").clicked() {
+                del = Some(i);
+            }
+        });
+    }
+    if let Some(i) = del {
+        m.snmp_users.remove(i);
+    }
+    if ui.small_button("＋ SNMPv3 の利用者").on_hover_text("見張る側では、先頭の利用者で相手に問い合わせます。").clicked() {
+        m.snmp_users.push(SnmpUser { name: "ops".into(), auth: "password1".into(), secret: "password2".into(), sha256: false });
+    }
     maybe_addr(e, ui, &format!("trap{id}"), "異常の通知先 (トラップ)", &mut m.trap_to, "なし");
     ui.horizontal_wrapped(|ui| {
         ui.label("見張る機器");

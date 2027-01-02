@@ -161,7 +161,7 @@ impl IpNode {
                     last = d;
                     s.push_str(&format!("drwxr-xr-x  {:>8}  {d}\r\n", "-"));
                 }
-                None => s.push_str(&format!("-rw-r--r--  {:>8}  {rest}\r\n", text.len())),
+                None => s.push_str(&format!("-rw-r--r--  {:>8}  {rest}\r\n", crate::blob::size(text))),
             }
         }
         s
@@ -213,7 +213,7 @@ impl IpNode {
                     write("250 Directory successfully changed.")
                 }
                 "SIZE" => match self.ftp_file(&full(s, arg)) {
-                    Some(f) => write(format!("213 {}", f.len())),
+                    Some(f) => write(format!("213 {}", crate::blob::size(&f))),
                     None => write("550 Could not get file size."),
                 },
                 "STOR" | "DELE" | "MKD" | "RMD" | "RNFR" | "APPE" if !self.services.file_upload => write("550 Permission denied."),
@@ -265,7 +265,7 @@ impl IpNode {
                     match body {
                         None => write("550 Failed to open file."),
                         Some(b) => {
-                            s.outgoing = Some(b.into_bytes());
+                            s.outgoing = Some(crate::blob::unpack(&b));
                             if let Some(to) = s.port.take() {
                                 let data = FtpData { control: key, server: true, data: vec![], done: false };
                                 ctx.log(Layer::App, format!("FTP: アクティブモード → {}:{} へデータ接続", to.0, to.1));
@@ -334,7 +334,7 @@ impl IpNode {
                 s.data = None;
                 if let (Some(name), None) = (s.storing.take(), error) {
                     ctx.log(Layer::App, format!("FTPサーバ: {name} を保存 ({} bytes)", d.data.len()));
-                    self.linux.files.insert(name, String::from_utf8_lossy(&d.data).into_owned());
+                    self.linux.files.insert(name, crate::blob::pack(&d.data));
                 }
                 conn.write(if error.is_some() { b"425 Failed to establish connection.\r\n" } else { b"226 Transfer complete.\r\n" });
             }

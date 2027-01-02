@@ -376,16 +376,6 @@ impl Network {
     // persistence
     // ------------------------------------------------------------------
 
-    pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_default()
-    }
-
-    pub fn from_json(s: &str) -> Result<Network, String> {
-        let mut n: Network = serde_json::from_str(s).map_err(|e| e.to_string())?;
-        n.rebuild();
-        Ok(n)
-    }
-
     /// Clear all dynamic state (tables, connections, trace) but keep config.
     pub fn reset_runtime(&mut self) {
         let mut bridge = std::mem::take(&mut self.rt.bridge);

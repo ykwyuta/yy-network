@@ -30,7 +30,7 @@ impl Default for Printer {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Job {
     pub id: u32,
     pub user: String,
@@ -41,7 +41,7 @@ pub struct Job {
     pub since: SimTime,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PrintRuntime {
     pub queue: Vec<Job>,
     /// What lies in the tray, newest last.
@@ -286,7 +286,7 @@ impl IpNode {
         }
         let data = if job {
             match self.file(file) {
-                Some(t) => Some(t.into_bytes()),
+                Some(t) => Some(crate::blob::unpack(&t)),
                 None => return Some((format!("{file} というファイルはありません"), false)),
             }
         } else {

@@ -58,7 +58,7 @@ fn logged(n: &Network, what: &str) -> bool {
 }
 
 fn dump(n: &Network) -> String {
-    n.rt.logs.iter().rev().take(60).map(|l| format!("{} {:?} {}\n", l.time / 1000, l.device, l.text)).collect()
+    n.rt.logs.iter().rev().filter(|l| !["転送", "送信:", "カプセル化", "TCP"].iter().any(|x| l.text.trim_start().starts_with(x))).take(60).map(|l| format!("{} {:?} {}\n", l.time / 1000, l.device, l.text)).collect()
 }
 
 fn addr_of(n: &mut Network, d: DeviceId) -> String {
@@ -615,6 +615,9 @@ fn the_sample_office_works() {
     let (pc, _) = at(&n, "PC-tanaka");
     let (suzuki, _) = at(&n, "PC-suzuki");
     assert!(sh(&mut n, pc, "logon").contains("営業部"), "{}", dump(&n));
+    run(&mut n, 2000);
+    let s = sh(&mut n, pc, "gpresult") + &sh(&mut n, pc, "smbclient S: -c ls") + &sh(&mut n, pc, "klist");
+    assert!(s.contains("plan.txt") && s.contains("cifs/files.corp.example"), "{s}\n{}", dump(&n));
     assert!(sh(&mut n, pc, "smbclient //files.corp.example/sales -c \"ls; get plan.txt\"").contains("plan.txt"));
     assert!(sh(&mut n, pc, "lp -h 10.0.10.30 readme.txt").contains("ジョブ"));
     assert!(sh(&mut n, pc, "mail suzuki@corp.example 会議 10時から").contains("送信しました"));
@@ -669,4 +672,158 @@ fn the_sample_office_protects_itself() {
     run(&mut n, 2000);
     let dark = ["電話 202", "玄関カメラ"].map(|d| n.devices[&n.device_by_name(d).unwrap()].starved);
     assert_eq!(dark, [false, true]);
+}
+
+/// A directory server, a file server, a PC and a mail server with names.
+fn domain_lab() -> (Network, [DeviceId; 4]) {
+    use netsim_core::smb::Share;
+    let mut n = Network::new();
+    let sw = add(&mut n, DeviceType::Switch, "SW");
+    let list = [(DeviceType::DirectoryServer, "dc1"), (DeviceType::FileServer, "fs"), (DeviceType::Pc, "pc"), (DeviceType::MailServer, "mail")];
+    let ids = std::array::from_fn(|i| {
+        let d = host(&mut n, list[i].0, list[i].1, &format!("10.1.0.{}/24", i + 1), "10.1.0.254");
+        n.connect((d, 0), (sw, i)).unwrap();
+        let ip = n.ip_mut(d).unwrap();
+        if i == 0 {
+            ip.dns_records = ["dc1", "fs", "pc", "mail"].iter().enumerate().map(|(j, h)| DnsRecord::a(&format!("{h}.corp.example"), [10, 1, 0, j as u8 + 1].into())).collect();
+        } else {
+            ip.dns_server = "10.1.0.1".parse().ok();
+        }
+        ip.office.domain = "corp.example".into();
+        ip.office.mail_domain = "corp.example".into();
+        ip.office.directory_server = (i > 0).then(|| "10.1.0.1".parse().unwrap());
+        d
+    });
+    let o = &mut n.ip_mut(ids[0]).unwrap().office;
+    o.directory = true;
+    o.accounts = vec![account("sato", "sales"), account("ito", "dev")];
+    let f = n.ip_mut(ids[1]).unwrap();
+    f.office.smb = true;
+    f.office.shares = vec![Share { name: "sales".into(), path: "sales".into(), allowed: vec!["sales".into()], encrypt: true, ..Default::default() }];
+    f.linux.files.insert("sales/plan.txt".into(), "sell more\n".into());
+    (n, ids)
+}
+
+#[test]
+fn one_login_for_everything() {
+    let (mut n, [dc, fs, pc, _]) = domain_lab();
+    let out = sh(&mut n, fs, "join corp.example sato wrong");
+    assert!(out.contains("パスワードが違います"), "{out}");
+    let out = sh(&mut n, fs, "join corp.example sato pw-sato");
+    assert!(out.contains("参加しました"), "{out}\n{}", dump(&n));
+    assert_eq!(n.ip_mut(dc).unwrap().office.computers[0].name, "FS");
+    n.ip_mut(dc).unwrap().office.policies = vec![
+        netsim_core::policy::Policy { name: "営業".into(), groups: vec!["sales".into()], drives: vec!["S: //fs.corp.example/sales".into()], ..Default::default() },
+        netsim_core::policy::Policy { name: "全員".into(), mail_server: "mail.corp.example".into(), secure: true, ..Default::default() },
+    ];
+    run(&mut n, 100);
+    let out = sh(&mut n, pc, "logon sato pw-sato");
+    assert!(out.contains("ログオンしました"), "{out}");
+    run(&mut n, 2000);
+    let out = sh(&mut n, pc, "gpresult");
+    assert!(out.contains("S:") && n.ip_mut(pc).unwrap().office.secure, "{out}\n{}", dump(&n));
+    let out = sh(&mut n, pc, "smbclient S: -c ls");
+    assert!(out.contains("plan.txt"), "{out}\n{}", dump(&n));
+    assert!(logged(&n, "Kerberos のチケットでログオン"), "{}", dump(&n));
+    let out = sh(&mut n, pc, "klist");
+    assert!(out.contains("krbtgt/CORP.EXAMPLE") && out.contains("cifs/fs.corp.example"), "{out}");
+    // clocks that differ too much
+    n.ip_mut(pc).unwrap().manage.clock_error_ms = 400_000;
+    let out = sh(&mut n, pc, "kinit sato pw-sato");
+    assert!(out.contains("時計"), "{out}");
+    let out = sh(&mut n, pc, "kinit sato bad");
+    assert!(out.contains("パスワードが違います"), "{out}");
+}
+
+#[test]
+fn mail_and_passwords_are_encrypted() {
+    let (mut n, [dc, _, pc, mail]) = domain_lab();
+    for d in [dc, mail] {
+        n.ip_mut(d).unwrap().office.require_tls = true;
+    }
+    n.ip_mut(mail).unwrap().office.mail = true;
+    n.ip_mut(mail).unwrap().office.secure = true;
+    n.ip_mut(pc).unwrap().office.mail_server = "mail.corp.example".into();
+    let out = sh(&mut n, pc, "logon sato pw-sato");
+    assert!(out.contains("暗号化していない"), "{out}");
+    n.ip_mut(pc).unwrap().office.secure = true;
+    let out = sh(&mut n, pc, "logon sato pw-sato");
+    assert!(out.contains("ログオンしました"), "{out}\n{}", dump(&n));
+    let out = sh(&mut n, pc, "mail sato@corp.example hello text");
+    assert!(out.contains("送信しました"), "{out}\n{}", dump(&n));
+    n.ip_mut(pc).unwrap().office.imap = true;
+    let out = sh(&mut n, pc, "mail");
+    assert!(out.contains("未読") && out.contains("Subject: hello"), "{out}");
+    assert!(sh(&mut n, pc, "mail").contains("既読"));
+    // the name in the certificate counts
+    n.ip_mut(pc).unwrap().office.mail_server = "10.1.0.4".into();
+    assert!(sh(&mut n, pc, "mail").contains("既読"));
+    n.ip_mut(dc).unwrap().dns_records.push(DnsRecord::a("post.corp.example", [10, 1, 0, 4].into()));
+    n.ip_mut(pc).unwrap().office.mail_server = "post.corp.example".into();
+    let out = sh(&mut n, pc, "mail -d");
+    assert!(out.contains("証明書に書かれた名前"), "{out}");
+}
+
+#[test]
+fn keys_copies_and_measurements_with_users() {
+    use netsim_core::usm::SnmpUser;
+    let (mut n, [_, fs, pc, mail]) = domain_lab();
+    let f = n.ip_mut(fs).unwrap();
+    f.office.ssh = true;
+    f.office.accounts = vec![account("admin", "it")];
+    f.manage.snmp_users = vec![SnmpUser { name: "ops".into(), auth: "password1".into(), secret: "password2".into(), sha256: true }];
+    sh(&mut n, pc, "ssh-keygen");
+    let out = sh(&mut n, pc, "ssh-copy-id admin:pw-admin@10.1.0.2");
+    assert!(!out.contains("Permission"), "{out}");
+    let out = sh(&mut n, pc, "ssh admin@10.1.0.2 show ssh");
+    assert!(logged(&n, "公開鍵でログイン"), "{out}\n{}", dump(&n));
+    let data = netsim_core::blob::pack(&(0..200_000u32).map(|i| (i * 31 >> 3) as u8).collect::<Vec<_>>());
+    n.ip_mut(pc).unwrap().linux.files.insert("x.bin".into(), data.clone());
+    let out = sh(&mut n, pc, "scp x.bin admin@10.1.0.2:up/");
+    assert!(out.contains("200000 バイト"), "{out}\n{}", dump(&n));
+    assert!(n.ip_mut(fs).unwrap().linux.files["up/x.bin"] == data);
+    let out = sh(&mut n, pc, "scp admin@10.1.0.2:up/x.bin y.bin");
+    assert!(out.contains("200000 バイト") && n.ip_mut(pc).unwrap().linux.files["y.bin"] == data, "{out}");
+    assert!(sh(&mut n, pc, "sftp admin@10.1.0.2 ls up").contains("x.bin"));
+    assert!(sh(&mut n, pc, "smbclient -L 10.1.0.2 -U sato%pw-sato").contains("sales"));
+    let out = sh(&mut n, pc, "snmpget -v3 -u ops -a SHA-256 -A password1 -x AES -X password2 10.1.0.2 sysName.0");
+    assert!(out.contains("STRING: fs"), "{out}\n{}", dump(&n));
+    let out = sh(&mut n, pc, "snmpget -v3 -u ops -a SHA-256 -A password9 -x AES -X password2 10.1.0.2 sysName.0");
+    assert!(out.contains("認証パスワード"), "{out}");
+    let m = &mut n.ip_mut(mail).unwrap().manage;
+    m.snmp_users = vec![SnmpUser { name: "ops".into(), auth: "password1".into(), secret: "password2".into(), sha256: true }];
+    m.watch = vec!["10.1.0.2".parse().unwrap()];
+    run(&mut n, 15_000);
+    let now = n.rt.now;
+    assert!(n.ip_mut(mail).unwrap().show_watch(now).contains("fs"), "{}", dump(&n));
+}
+
+#[test]
+fn what_devices_keep_is_saved() {
+    let mut n = netsim_core::presets::build("company");
+    n.start_dhcp_clients();
+    run(&mut n, 25_000);
+    let id = |n: &Network, s: &str| n.device_by_name(s).unwrap();
+    let pc = id(&n, "PC-tanaka");
+    sh(&mut n, pc, "logon");
+    sh(&mut n, pc, "mail suzuki@corp.example 会議 10時から");
+    sh(&mut n, pc, "lp -h 10.0.10.30 readme.txt");
+    sh(&mut n, pc, "logger saved?");
+    run(&mut n, 5000);
+    let clock = n.rt.now;
+    let json = n.to_json();
+    assert!(!n.config_json().contains("会議"));
+    let mut n = Network::from_json(&json).unwrap();
+    assert_eq!((n.rt.now, &n.to_json()), (clock, &json));
+    let of = |n: &Network, s: &str| n.devices[&id(n, s)].ip.as_ref().unwrap().rt.leases.len() + n.devices[&id(n, s)].ip.as_ref().unwrap().rt.desk.mail.boxes.len();
+    let served: usize = n.devices.values().filter_map(|d| d.ip.as_ref()).map(|i| i.rt.leases.len()).sum();
+    assert!(served >= 4 && of(&n, "MAIL") > 0);
+    n.start_dhcp_clients();
+    run(&mut n, 25_000);
+    let suzuki = id(&n, "PC-suzuki");
+    sh(&mut n, suzuki, "logon");
+    assert!(sh(&mut n, suzuki, "mail").contains("会議"), "{}", dump(&n));
+    // the client goes on with its lease
+    let now = n.rt.now;
+    assert!(n.ip_mut(pc).unwrap().show_dhcp(now).contains("BOUND"));
 }

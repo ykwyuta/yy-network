@@ -11,6 +11,7 @@ use crate::network::Layer;
 use crate::packet::*;
 use crate::resolver::DnsRecord;
 use crate::{SimTime, SEC};
+use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
@@ -18,8 +19,8 @@ const NONE: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
 /// A server does not give out an address again that turned out to be in use.
 const REFUSED: SimTime = 300 * SEC;
 
-#[derive(Clone, Debug, PartialEq)]
-enum State {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum State {
     Selecting,
     Requesting { offered: Ipv4Addr },
     Bound,
@@ -27,7 +28,7 @@ enum State {
     Renewing,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Client {
     state: State,
     xid: u32,
@@ -37,12 +38,19 @@ pub(crate) struct Client {
     lease: SimTime,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Lease {
     pub ip: Ipv4Addr,
     pub expires: SimTime,
     pub iface: usize,
     pub name: String,
+}
+
+impl Client {
+    /// Has an address.
+    pub(crate) fn holds(&self) -> bool {
+        matches!(self.state, State::Bound | State::Renewing)
+    }
 }
 
 impl DhcpPool {

@@ -10,6 +10,7 @@ use crate::network::Layer;
 use crate::packet::*;
 use crate::resolver::AfterResolve;
 use crate::terminal::CommandSink;
+use crate::usm::{self, Engine, SnmpUser};
 use crate::{SimTime, MS, SEC};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -45,6 +46,8 @@ pub struct Manage {
     pub syslog_to: Option<Ipv4Addr>,
     /// SNMP community; empty: no SNMP.
     pub community: String,
+    /// SNMPv3; the first one is also used to ask others and for traps.
+    pub snmp_users: Vec<SnmpUser>,
     pub trap_to: Option<Ipv4Addr>,
     /// Devices this one keeps an eye on.
     pub watch: Vec<Ipv4Addr>,
@@ -86,6 +89,8 @@ pub struct Watched {
     pub rtt: SimTime,
     asked: SimTime,
     missed: u8,
+    /// SNMPv3: the other side, as we know it since then.
+    engine: Option<(Engine, SimTime)>,
 }
 
 #[derive(Debug)]
@@ -94,6 +99,8 @@ struct Query {
     to: Ipv4Addr,
     port: u16,
     community: String,
+    user: Option<SnmpUser>,
+    engine: Option<(Engine, SimTime)>,
     base: Vec<u32>,
     at: Vec<u32>,
     walk: bool,
@@ -124,6 +131,7 @@ pub struct ManageRuntime {
     pub sip: Option<Ipv4Addr>,
     pub domain: String,
     pub(crate) boot: SimTime,
+    usm: usm::Keys,
 }
 
 /// (year, month, day, hour, minute, second)
@@ -246,18 +254,24 @@ struct Snmp {
 }
 
 impl Snmp {
-    fn encode(&self) -> Vec<u8> {
+    fn pdu(&self) -> Vec<u8> {
         let vars: Vec<Vec<u8>> = self.vars.iter().map(|(o, v)| ber::seq(0x30, &[ber::oid(6, o), v.clone()])).collect();
-        ber::seq(0x30, &[
-            ber::int(2, 1),
-            ber::text(&self.community),
-            ber::seq(self.kind, &[ber::int(2, self.id.into()), ber::int(2, self.error), ber::int(2, 0), ber::seq(0x30, &vars)]),
-        ])
+        ber::seq(self.kind, &[ber::int(2, self.id.into()), ber::int(2, self.error), ber::int(2, 0), ber::seq(0x30, &vars)])
+    }
+    fn encode(&self) -> Vec<u8> {
+        ber::seq(0x30, &[ber::int(2, 1), ber::text(&self.community), self.pdu()])
     }
     fn decode(b: &[u8]) -> Option<Snmp> {
         let (0x30, m) = ber::read(&mut Rd(b))? else { return None };
         let m = ber::all(m)?;
-        let [(2, [1]), (4, community), (kind @ 0xa0..=0xa7, pdu)] = m[..] else { return None };
+        let [(2, [1]), (4, community), (kind @ 0xa0..=0xa8, pdu)] = m[..] else { return None };
+        Some(Snmp { community: String::from_utf8_lossy(community).into(), ..Self::read(kind, pdu)? })
+    }
+    fn decode_pdu(b: &[u8]) -> Option<Snmp> {
+        let (kind, pdu) = ber::read(&mut Rd(b))?;
+        Self::read(kind, pdu)
+    }
+    fn read(kind: u8, pdu: &[u8]) -> Option<Snmp> {
         let pdu = ber::all(pdu)?;
         let [(2, id), (2, error), (2, _), (0x30, vars)] = pdu[..] else { return None };
         let vars = ber::all(vars)?.into_iter().map(|(_, v)| {
@@ -265,7 +279,7 @@ impl Snmp {
             let (_, o) = ber::read(&mut r)?;
             Some((ber::read_oid(o), r.0.to_vec()))
         }).collect::<Option<_>>()?;
-        Some(Snmp { community: String::from_utf8_lossy(community).into(), kind, id: ber::number(id) as u32, error: ber::number(error), vars })
+        Some(Snmp { community: String::new(), kind, id: ber::number(id) as u32, error: ber::number(error), vars })
     }
 }
 
@@ -433,8 +447,59 @@ impl IpNode {
                 ([&LAB[..], &[1]].concat(), ber::text(&format!("{tag}: {text}"))),
             ];
             let m = Snmp { community: self.manage.community.clone(), kind: TRAP2, id, error: 0, vars };
-            self.send_outer(ctx, udp(none, to, TRAP, TRAP, m.encode()));
+            let b = match self.manage.snmp_users.first().cloned() {
+                Some(u) => {
+                    let e = self.engine(ctx.now);
+                    let salt = self.salt();
+                    usm::seal(&mut self.rt.manage.usm, Some(&u), &e, &e.id, id.into(), salt, false, &m.pdu())
+                }
+                None => m.encode(),
+            };
+            self.send_outer(ctx, udp(none, to, TRAP, TRAP, b));
         }
+    }
+
+    /// Who we are in SNMPv3.
+    fn engine(&self, now: SimTime) -> Engine {
+        let mac = self.ifaces.first().map_or([0; 6], |i| i.mac.0);
+        Engine { id: [&[0x80, 0, 0x1f, 0x88, 3][..], &mac].concat(), boots: 1, time: ((now - self.rt.manage.boot) / SEC) as i64 }
+    }
+
+    fn salt(&mut self) -> [u8; 8] {
+        (u64::from(self.rand()) << 32 | u64::from(self.rand())).to_be_bytes()
+    }
+
+    /// A question to another device: with a user once its engine is known.
+    fn snmp_question(&mut self, now: SimTime, user: &SnmpUser, engine: &Option<(Engine, SimTime)>, m: &Snmp) -> Vec<u8> {
+        let salt = self.salt();
+        let keys = &mut self.rt.manage.usm;
+        match engine {
+            Some((e, at)) => {
+                let e = Engine { time: e.time + ((now - at) / SEC) as i64, ..e.clone() };
+                usm::seal(keys, Some(user), &e, &e.id, m.id.into(), salt, true, &m.pdu())
+            }
+            None => usm::seal(keys, None, &Engine::default(), &[], m.id.into(), salt, true, &Snmp { community: String::new(), kind: GET, id: m.id, error: 0, vars: vec![] }.pdu()),
+        }
+    }
+
+    /// An SNMPv3 message. The engine of its sender goes into `engine`; Err:
+    /// what it complains about.
+    fn snmp_opened(&mut self, now: SimTime, user: &SnmpUser, engine: &mut Option<(Engine, SimTime)>, b: &[u8]) -> Option<Result<Snmp, String>> {
+        let o = match usm::open(&mut self.rt.manage.usm, std::slice::from_ref(user), None, b)? {
+            Ok(o) => o,
+            Err((_, n)) => return Some(Err(format!("応答を確かめられません: {}", usm::complaint(n)))),
+        };
+        let m = Snmp::decode_pdu(&o.pdu)?;
+        if m.kind == usm::REPORT {
+            let n = m.vars.first().and_then(|v| v.0.get(9).copied()).unwrap_or(0);
+            // who it is, or what time it is there
+            if (n == 4 && engine.is_none()) || (n == 2 && engine.as_ref().is_some_and(|e| e.0.time != o.engine.time)) {
+                *engine = Some((o.engine, now));
+                return None;
+            }
+            return Some(Err(usm::complaint(n).into()));
+        }
+        (o.signed || user.auth.is_empty()).then_some(Ok(m))
     }
 
     fn uptime(&self, now: SimTime) -> Vec<u8> {
@@ -455,15 +520,51 @@ impl IpNode {
                 self.send_ip(ctx, udp(p.dst, p.src, NTP, u.src_port, b));
             }
             (NTP, NTP) if u.payload.len() == 48 && u.payload[0] & 7 == 4 => self.ntp_answer(ctx, p.src, &u.payload),
+            (crate::krb5::KRB_PORT, _) if self.office.directory => {
+                if let Some(b) = self.kdc(ctx, p.src.into(), &u.payload) {
+                    self.send_ip(ctx, udp(p.dst, p.src, u.dst_port, u.src_port, b));
+                }
+            }
             (SYSLOG, _) if self.manage.syslog_server => {
                 let text = String::from_utf8_lossy(&u.payload).into_owned();
                 self.keep(ctx.now, p.src, text);
             }
             (TRAP, _) if self.manage.syslog_server || !self.manage.watch.is_empty() => {
-                if let Some(t) = Snmp::decode(&u.payload).filter(|t| t.kind == TRAP2) {
+                let t = if usm::version3(&u.payload) {
+                    let users = self.manage.snmp_users.clone();
+                    match usm::open(&mut self.rt.manage.usm, &users, None, &u.payload) {
+                        Some(Ok(o)) if o.signed || users.iter().any(|u| u.name == o.user && u.auth.is_empty()) => Snmp::decode_pdu(&o.pdu),
+                        _ => {
+                            ctx.log(Layer::App, format!("SNMP: {} からのトラップを確かめられない → 無視", p.src));
+                            None
+                        }
+                    }
+                } else {
+                    Snmp::decode(&u.payload)
+                };
+                if let Some(t) = t.filter(|t| t.kind == TRAP2) {
                     let what = t.vars.last().map_or(String::new(), |v| value(&v.1).trim_start_matches("STRING: ").to_string());
                     self.keep(ctx.now, p.src, format!("[SNMPトラップ] {what}"));
                 }
+            }
+            (SNMP, _) if !self.manage.snmp_users.is_empty() && usm::version3(&u.payload) => {
+                let (me, users, salt) = (self.engine(ctx.now), self.manage.snmp_users.clone(), self.salt());
+                let b = match usm::open(&mut self.rt.manage.usm, &users, Some(&me), &u.payload) {
+                    Some(Ok(o)) => {
+                        let Some(q) = Snmp::decode_pdu(&o.pdu) else { return true };
+                        let r = self.snmp_answer(ctx, q);
+                        let user = users.iter().find(|u| u.name == o.user);
+                        usm::seal(&mut self.rt.manage.usm, user, &me, &me.id, o.message, salt, false, &r.pdu())
+                    }
+                    Some(Err((id, n))) => {
+                        if n != 4 {
+                            ctx.log(Layer::App, format!("SNMPv3: {} を拒否: {}", p.src, usm::complaint(n)));
+                        }
+                        usm::seal(&mut self.rt.manage.usm, None, &me, &me.id, id, salt, false, &usm::report(id, n))
+                    }
+                    None => return true,
+                };
+                self.send_ip(ctx, udp(p.dst, p.src, SNMP, u.src_port, b));
             }
             (SNMP, _) if !self.manage.community.is_empty() => {
                 let Some(q) = Snmp::decode(&u.payload) else { return true };
@@ -475,7 +576,48 @@ impl IpNode {
                 self.send_ip(ctx, udp(p.dst, p.src, SNMP, u.src_port, r.encode()));
             }
             (port, SNMP) => {
-                let Some(r) = Snmp::decode(&u.payload).filter(|r| r.kind == RESPONSE) else { return false };
+                let r = if usm::version3(&u.payload) {
+                    let me = self.manage.snmp_users.first().cloned().unwrap_or_default();
+                    let at = self.rt.manage.queries.iter().position(|q| q.port == port && q.to == p.src);
+                    let (user, mut engine) = match at {
+                        _ if port == WATCH_PORT => (me, self.rt.manage.watched.get(&p.src).and_then(|w| w.engine.clone())),
+                        Some(i) => (self.rt.manage.queries[i].user.clone().unwrap_or_default(), self.rt.manage.queries[i].engine.clone()),
+                        None => return false,
+                    };
+                    let r = self.snmp_opened(ctx.now, &user, &mut engine, &u.payload);
+                    match (at, self.rt.manage.watched.get_mut(&p.src)) {
+                        (_, Some(w)) if port == WATCH_PORT => w.engine = engine.clone(),
+                        (Some(i), _) => self.rt.manage.queries[i].engine = engine.clone(),
+                        _ => {}
+                    }
+                    match (r, at) {
+                        (Some(Ok(r)), _) => r,
+                        (None, _) if port == WATCH_PORT => {
+                            self.watch_ask(ctx, p.src);
+                            return true;
+                        }
+                        (None, Some(i)) => {
+                            if self.rt.manage.queries[i].tries < 4 {
+                                self.snmp_ask(ctx, i);
+                            }
+                            return true;
+                        }
+                        (Some(Err(e)), Some(i)) if port != WATCH_PORT => {
+                            let q = self.rt.manage.queries.remove(i);
+                            self.complete_command(ctx, q.sink, format!("SNMPv3: {e}"));
+                            return true;
+                        }
+                        _ => return true,
+                    }
+                } else {
+                    match Snmp::decode(&u.payload) {
+                        Some(r) => r,
+                        None => return false,
+                    }
+                };
+                if r.kind != RESPONSE {
+                    return false;
+                }
                 if port == WATCH_PORT {
                     let text = |v: &Var| value(&v.1).split_once(": ").map_or(String::new(), |x| x.1.to_string());
                     if let (Some(w), [name, up]) = (self.rt.manage.watched.get_mut(&p.src), &r.vars[..]) {
@@ -596,12 +738,19 @@ impl IpNode {
 
     /// `snmpget` and `snmpwalk`.
     pub(crate) fn snmp_command(&mut self, ctx: &mut Ctx, sink: CommandSink, walk: bool, args: &[&str]) -> (String, bool) {
-        const USAGE: &str = "使い方: snmpget|snmpwalk -v2c -c <コミュニティ> <IP> [項目 (例 sysName.0, ifOperStatus, system, .1.3.6.1.2.1)]";
+        const USAGE: &str = "使い方: snmpget|snmpwalk -v2c -c <コミュニティ> <IP> [項目 (例 sysName.0, ifOperStatus, system, .1.3.6.1.2.1)]\n        または -v3 -u <ユーザー> [-a SHA|SHA-256 -A <認証パスワード>] [-x AES -X <暗号化パスワード>] <IP> [項目]";
+        let (mut user, mut v3) = (self.manage.snmp_users.first().cloned().unwrap_or_default(), false);
         let (mut community, mut rest, mut it) = ("public", vec![], args.iter());
         while let Some(a) = it.next() {
             match *a {
                 "-v2c" => {}
-                "-v" => _ = it.next(),
+                "-v3" => v3 = true,
+                "-v" => v3 = it.next() == Some(&"3"),
+                "-u" => user = SnmpUser { name: it.next().unwrap_or(&"").to_string(), ..Default::default() },
+                "-a" => user.sha256 = it.next().is_some_and(|a| a.to_uppercase().ends_with("256")),
+                "-A" => user.auth = it.next().unwrap_or(&"").to_string(),
+                "-X" => user.secret = it.next().unwrap_or(&"").to_string(),
+                "-x" | "-l" => _ = it.next(),
                 "-c" => community = it.next().unwrap_or(&""),
                 x => rest.push(x),
             }
@@ -609,7 +758,7 @@ impl IpNode {
         let Some(to) = rest.first().and_then(|a| a.parse().ok()) else { return (USAGE.into(), false) };
         let Some(base) = rest.get(1).map_or(Some(vec![1, 3, 6, 1, 2, 1]), |o| parse_oid(o)) else { return (USAGE.into(), false) };
         let (id, port) = (self.rand() & 0x7fff_ffff, self.ephemeral_port());
-        self.rt.manage.queries.push(Query { id, to, port, community: community.into(), at: base.clone(), base, walk, sink, lines: 0, tries: 0, next: ctx.now });
+        self.rt.manage.queries.push(Query { id, to, port, community: community.into(), user: v3.then_some(user), engine: None, at: base.clone(), base, walk, sink, lines: 0, tries: 0, next: ctx.now });
         self.snmp_ask(ctx, self.rt.manage.queries.len() - 1);
         (String::new(), true)
     }
@@ -618,7 +767,12 @@ impl IpNode {
         let q = &mut self.rt.manage.queries[at];
         (q.tries, q.next) = (q.tries + 1, ctx.now + SEC);
         let m = Snmp { community: q.community.clone(), kind: if q.walk { NEXT } else { GET }, id: q.id, error: 0, vars: vec![(q.at.clone(), vec![5, 0])] };
-        let p = udp(Ipv4Addr::UNSPECIFIED, q.to, q.port, SNMP, m.encode());
+        let (to, port, user, engine) = (q.to, q.port, q.user.clone(), q.engine.clone());
+        let b = match user {
+            Some(u) => self.snmp_question(ctx.now, &u, &engine, &m),
+            None => m.encode(),
+        };
+        let p = udp(Ipv4Addr::UNSPECIFIED, to, port, SNMP, b);
         self.send_ip(ctx, p);
     }
 
@@ -665,12 +819,23 @@ impl IpNode {
             w.asked = now.max(1);
             let echo = IcmpPacket::EchoRequest { id: WATCH_ID, seq: n as u16, data: vec![0; 32] };
             self.send_ip(ctx, Ipv4Packet::new(Ipv4Addr::UNSPECIFIED, to, IpPayload::Icmp(echo)));
-            if !self.manage.community.is_empty() {
-                let vars = [5, 3].map(|n| ([&SYS[..], &[n, 0]].concat(), vec![5, 0])).into();
-                let m = Snmp { community: self.manage.community.clone(), kind: GET, id: n as u32, error: 0, vars };
-                self.send_ip(ctx, udp(Ipv4Addr::UNSPECIFIED, to, WATCH_PORT, SNMP, m.encode()));
-            }
+            self.watch_ask(ctx, to);
         }
+    }
+
+    fn watch_ask(&mut self, ctx: &mut Ctx, to: Ipv4Addr) {
+        let user = self.manage.snmp_users.first().cloned();
+        if self.manage.community.is_empty() && user.is_none() {
+            return;
+        }
+        let vars = [5, 3].map(|n| ([&SYS[..], &[n, 0]].concat(), vec![5, 0])).into();
+        let m = Snmp { community: self.manage.community.clone(), kind: GET, id: self.rand() & 0xffff, error: 0, vars };
+        let engine = self.rt.manage.watched.get(&to).and_then(|w| w.engine.clone());
+        let b = match user {
+            Some(u) => self.snmp_question(ctx.now, &u, &engine, &m),
+            None => m.encode(),
+        };
+        self.send_ip(ctx, udp(Ipv4Addr::UNSPECIFIED, to, WATCH_PORT, SNMP, b));
     }
 
     /// True: the echo was for the monitoring.

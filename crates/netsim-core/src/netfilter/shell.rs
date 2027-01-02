@@ -243,7 +243,7 @@ impl Host {
         if let Some(key) = sysctl_path(name) {
             return self.sysctl(&key).map(|v| format!("{v}\n"));
         }
-        self.linux.files.get(path(name)).cloned().ok_or_else(|| format!("{name}: No such file or directory"))
+        self.linux.files.get(path(name)).map(|f| crate::blob::show(f)).ok_or_else(|| format!("{name}: No such file or directory"))
     }
 
     fn write(&mut self, name: &str, text: String, append: bool) -> Result<()> {

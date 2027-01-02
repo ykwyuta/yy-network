@@ -55,6 +55,8 @@ enum IacState {
 pub enum AppAction {
     Write(Vec<u8>),
     Close,
+    /// Everything after this is protected by TLS.
+    StartTls,
     Log(String),
     Command(String),
 }
