@@ -247,6 +247,8 @@ impl Pkt {
                     Icmp6::Echo { .. } => (129, 0),
                     Icmp6::Solicitation { .. } => (135, 0),
                     Icmp6::Advertisement { .. } => (136, 0),
+                    Icmp6::RouterSolicitation { .. } => (133, 0),
+                    Icmp6::RouterAdvertisement { .. } => (134, 0),
                     Icmp6::Unreachable { code, .. } => (1, *code),
                     Icmp6::PacketTooBig { .. } => (2, 0),
                     Icmp6::TimeExceeded { .. } => (3, 0),

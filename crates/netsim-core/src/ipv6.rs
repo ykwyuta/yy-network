@@ -110,6 +110,15 @@ pub enum Icmp6 {
         mac: MacAddr,
         router: bool,
     },
+    RouterSolicitation {
+        mac: Option<MacAddr>,
+    },
+    RouterAdvertisement {
+        mac: MacAddr,
+        /// Seconds this router may be the way out (0: it is none).
+        lifetime: u16,
+        prefix: Ipv6Cidr,
+    },
     Unreachable {
         code: u8,
         original: Vec<u8>,
@@ -134,6 +143,8 @@ impl Icmp6 {
             Self::Advertisement { target, mac, .. } => {
                 format!("Neighbor Advertisement: {target} = {mac}")
             }
+            Self::RouterSolicitation { .. } => "Router Solicitation (ルータはいますか)".into(),
+            Self::RouterAdvertisement { prefix, lifetime, .. } => format!("Router Advertisement: プレフィックス {prefix} 有効 {lifetime} 秒"),
             Self::Unreachable { code, .. } => format!("Destination Unreachable (code {code})"),
             Self::PacketTooBig { mtu, .. } => format!("Packet Too Big (MTU {mtu})"),
             Self::TimeExceeded { .. } => "Time Exceeded".into(),
@@ -165,6 +176,16 @@ impl Icmp6 {
                 data.extend_from_slice(&[if adv { 2 } else { 1 }, 1]);
                 data.extend_from_slice(&mac.0);
                 (if adv { 136 } else { 135 }, 0, flags, data)
+            }
+            Self::RouterSolicitation { mac } => (133, 0, 0, mac.map_or(vec![], |m| [&[1, 1][..], &m.0].concat())),
+            Self::RouterAdvertisement { mac, lifetime, prefix } => {
+                let mut d = vec![0; 8];
+                d.extend([&[1, 1][..], &mac.0].concat());
+                d.extend([3, 4, prefix.prefix, 0xc0]);
+                d.extend(u32::from(*lifetime).to_be_bytes().repeat(2));
+                d.extend([0; 4]);
+                d.extend(prefix.addr.octets());
+                (134, 0, 64 << 24 | u32::from(*lifetime), d)
             }
             Self::Unreachable { code, original } => (1, *code, 0, original.clone()),
             Self::PacketTooBig { mtu, original } => (2, 0, *mtu, original.clone()),
@@ -212,6 +233,8 @@ impl Ipv6Packet {
             Ipv6Payload::Icmp(message) => 8 + match message {
                 Icmp6::Echo { data, .. } => data.len(),
                 Icmp6::Solicitation { .. } | Icmp6::Advertisement { .. } => 24,
+                Icmp6::RouterSolicitation { mac } => mac.map_or(0, |_| 8),
+                Icmp6::RouterAdvertisement { .. } => 48,
                 Icmp6::Unreachable { original, .. }
                 | Icmp6::PacketTooBig { original, .. }
                 | Icmp6::TimeExceeded { original } => original.len(),
@@ -294,10 +317,15 @@ impl Ipv6Packet {
         ]
     }
 
-    pub(crate) fn accepts_multicast(&self, dst: MacAddr, iface: Option<Ipv6Cidr>) -> bool {
+    pub(crate) fn accepts_multicast(&self, dst: MacAddr, iface: Option<Ipv6Cidr>, mac: MacAddr) -> bool {
+        if matches!(self.payload, Ipv6Payload::Icmp(Icmp6::RouterSolicitation { .. } | Icmp6::RouterAdvertisement { .. })) {
+            return true;
+        }
         matches!(self.payload, Ipv6Payload::Icmp(Icmp6::Solicitation { .. }))
             && iface.is_some_and(|a| {
-                self.dst == solicited_node(a.addr) && dst == multicast_mac(self.dst)
+                // (the last bytes of a link local address are the ones of the MAC)
+                let low = self.dst.octets();
+                (self.dst == solicited_node(a.addr) || low[13..] == mac.0[3..]) && dst == multicast_mac(self.dst)
             })
     }
 }
@@ -307,7 +335,26 @@ pub(crate) struct Ipv6Runtime {
     neighbors: HashMap<(usize, Ipv6Addr), (MacAddr, SimTime)>,
     pending: HashMap<(usize, Ipv6Addr), PendingNeighbor>,
     loopback: Vec<Skb>,
+    /// Ways out that announced themselves: interface -> (address, until).
+    routers: HashMap<usize, (Ipv6Addr, SimTime)>,
+    next_ra: SimTime,
+    next_rs: SimTime,
 }
+
+/// fe80:: and the MAC address as EUI-64.
+pub(crate) fn link_local(mac: MacAddr) -> Ipv6Addr {
+    from_mac(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), mac)
+}
+
+fn from_mac(prefix: Ipv6Addr, mac: MacAddr) -> Ipv6Addr {
+    let (mut a, m) = (prefix.octets(), mac.0);
+    a[8..].copy_from_slice(&[m[0] ^ 2, m[1], m[2], 0xff, 0xfe, m[3], m[4], m[5]]);
+    a.into()
+}
+
+const ALL_NODES: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+const ALL_ROUTERS: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2);
+const RA_LIFETIME: u16 = 1800;
 
 #[derive(Clone, Debug)]
 struct PendingNeighbor {
@@ -359,7 +406,7 @@ impl IpNode {
                 })
             }
             (_, Some((_, iface, next_hop))) => Some(RouteHit6 { iface, next_hop }),
-            _ => None,
+            _ => self.rt.ipv6.routers.iter().min_by_key(|r| r.0).map(|(iface, r)| RouteHit6 { iface: *iface, next_hop: r.0 }),
         }
     }
 
@@ -534,6 +581,9 @@ impl IpNode {
     }
 
     pub(crate) fn receive6(&mut self, ctx: &mut Ctx, iface: usize, p: Ipv6Packet, from: MacAddr, pkttype: PktType) {
+        if let Ipv6Payload::Icmp(i @ (Icmp6::RouterSolicitation { .. } | Icmp6::RouterAdvertisement { .. })) = &p.payload {
+            return self.router6(ctx, iface, p.src, i, p.hop_limit);
+        }
         let Some(local) = self.ifaces[iface].addr6.filter(|a| is_unicast(a.addr)) else {
             return;
         };
@@ -577,22 +627,78 @@ impl IpNode {
         self.rt.nf.tproxy = None;
     }
 
+    /// Router discovery and stateless address configuration (RFC 4862).
+    fn router6(&mut self, ctx: &mut Ctx, iface: usize, from: Ipv6Addr, m: &Icmp6, hop_limit: u8) {
+        let i = &self.ifaces[iface];
+        match m {
+            Icmp6::RouterSolicitation { .. } if i.ra && hop_limit == 255 => self.advertise6(ctx, iface),
+            Icmp6::RouterAdvertisement { mac, lifetime, prefix } if i.slaac && hop_limit == 255 && prefix.prefix == 64 => {
+                let addr = Ipv6Cidr { addr: from_mac(prefix.addr, i.mac), prefix: 64 };
+                if i.addr6 != Some(addr) {
+                    ctx.log(Layer::L3, format!("SLAAC: {} のプレフィックス {prefix} と自分のMACから {addr} を設定", from));
+                    self.ifaces[iface].addr6 = Some(addr);
+                }
+                let (mac, lifetime) = (*mac, u64::from(*lifetime));
+                if lifetime > 0 {
+                    self.rt.ipv6.routers.insert(iface, (from, ctx.now + lifetime * SEC));
+                    self.rt.ipv6.neighbors.insert((iface, from), (mac, ctx.now));
+                } else {
+                    self.rt.ipv6.routers.remove(&iface);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn advertise6(&mut self, ctx: &mut Ctx, iface: usize) {
+        let i = &self.ifaces[iface];
+        let (Some(a), mac) = (i.addr6, i.mac) else { return };
+        let m = Icmp6::RouterAdvertisement { mac, lifetime: if self.forwarding { RA_LIFETIME } else { 0 }, prefix: a.network() };
+        let p = Ipv6Packet { hop_limit: 255, ..Ipv6Packet::new(link_local(mac), ALL_NODES, Ipv6Payload::Icmp(m)) };
+        self.emit(ctx, iface, multicast_mac(ALL_NODES), EtherPayload::Ipv6(p));
+    }
+
+    fn routers_tick(&mut self, ctx: &mut Ctx) {
+        let now = ctx.now;
+        self.rt.ipv6.routers.retain(|_, r| r.1 > now);
+        if now >= self.rt.ipv6.next_ra && self.ifaces.iter().any(|i| i.ra) {
+            self.rt.ipv6.next_ra = now + 60 * SEC;
+            for i in 0..self.ifaces.len() {
+                if self.ifaces[i].ra && self.ifaces[i].enabled {
+                    self.advertise6(ctx, i);
+                }
+            }
+        }
+        if now >= self.rt.ipv6.next_rs {
+            self.rt.ipv6.next_rs = now + 4 * SEC;
+            for n in 0..self.ifaces.len() {
+                let i = &self.ifaces[n];
+                let up = i.port.is_none_or(|p| ctx.port_up.get(p) == Some(&true));
+                if i.slaac && i.addr6.is_none() && i.enabled && up {
+                    let m = Ipv6Payload::Icmp(Icmp6::RouterSolicitation { mac: None });
+                    let p = Ipv6Packet { hop_limit: 255, ..Ipv6Packet::new(Ipv6Addr::UNSPECIFIED, ALL_ROUTERS, m) };
+                    self.emit(ctx, n, multicast_mac(ALL_ROUTERS), EtherPayload::Ipv6(p));
+                }
+            }
+        }
+    }
+
     /// Neighbor Discovery.
     fn neighbor6(&mut self, ctx: &mut Ctx, iface: usize, local: Ipv6Addr, p: Ipv6Packet) {
         match &p.payload {
             Ipv6Payload::Icmp(Icmp6::Solicitation { target, mac })
                 if p.hop_limit == 255
-                    && *target == local
-                    && (p.dst == local || p.dst == solicited_node(local))
+                    && (*target == local || *target == link_local(self.ifaces[iface].mac))
+                    && (p.dst == *target || p.dst == solicited_node(*target))
                     && !mac.is_multicast() =>
             {
                 self.learn6(ctx, iface, p.src, *mac);
                 let payload = Ipv6Payload::Icmp(Icmp6::Advertisement {
-                    target: local,
+                    target: *target,
                     mac: self.ifaces[iface].mac,
                     router: self.forwarding,
                 });
-                let answer = Ipv6Packet { hop_limit: 255, ..Ipv6Packet::new(local, p.src, payload) };
+                let answer = Ipv6Packet { hop_limit: 255, ..Ipv6Packet::new(*target, p.src, payload) };
                 if let Some(a) = self.nf_originate(ctx, iface, answer) {
                     self.emit(ctx, iface, *mac, EtherPayload::Ipv6(a.into_v6()));
                 }
@@ -741,6 +847,7 @@ impl IpNode {
     }
 
     pub(crate) fn tick6(&mut self, ctx: &mut Ctx) {
+        self.routers_tick(ctx);
         for mut skb in std::mem::take(&mut self.rt.ipv6.loopback) {
             (skb.iif, skb.oif) = (Some("lo".into()), None);
             if self.nf_hook(ctx, Hook::Prerouting, &mut skb) && self.nf_hook(ctx, Hook::Input, &mut skb) {
@@ -783,6 +890,9 @@ impl IpNode {
 
     pub fn show_routes6(&self) -> String {
         let mut s = String::new();
+        for (i, r) in &self.rt.ipv6.routers {
+            let _ = writeln!(s, "RA ::/0 via {} {}", r.0, self.ifaces[*i].name);
+        }
         for iface in self.ifaces.iter().filter(|i| i.enabled) {
             if let Some(a) = iface.addr6 {
                 let _ = writeln!(s, "C {} 直接接続 {}", a.network(), iface.name);

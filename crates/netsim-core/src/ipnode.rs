@@ -66,6 +66,15 @@ pub struct L3Iface {
     /// IP MTU of the interface (bytes, IP header included).
     #[serde(default = "default_mtu")]
     pub mtu: u16,
+    /// Take the IPv6 address from router advertisements.
+    #[serde(default)]
+    pub slaac: bool,
+    /// Announce our prefix to the hosts.
+    #[serde(default)]
+    pub ra: bool,
+    /// DHCP servers to pass requests on to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dhcp_relay: Vec<Ipv4Addr>,
 }
 
 fn default_mtu() -> u16 {
@@ -101,6 +110,9 @@ impl L3Iface {
             ospf_priority: 1,
             ospf_p2p: false,
             mtu: 1500,
+            slaac: false,
+            ra: false,
+            dhcp_relay: vec![],
         }
     }
     pub fn subif(parent: &str, port: usize, vlan: u16, mac: MacAddr) -> Self {
@@ -123,13 +135,41 @@ pub struct StaticRoute {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DhcpPool {
+    /// Interface the clients are behind; empty: only for relayed requests.
     pub iface: String,
+    /// Network of clients behind a relay agent.
+    pub subnet: Option<Ipv4Cidr>,
     pub start: Ipv4Addr,
     pub end: Ipv4Addr,
     pub gateway: Option<Ipv4Addr>,
     pub dns: Option<Ipv4Addr>,
     pub lease_secs: u32,
+    /// Fixed addresses: always the same one for a device.
+    pub reserved: Vec<(MacAddr, Ipv4Addr)>,
+    /// Not to be given out.
+    pub excluded: Vec<Ipv4Addr>,
+    /// Domain name (option 15).
+    pub domain: String,
+    /// Time server (option 42).
+    pub ntp: Option<Ipv4Addr>,
+    /// Server for phones (option 120) …
+    pub sip: Option<Ipv4Addr>,
+    /// … and for their settings or for network boot (option 66).
+    pub tftp: String,
+    /// Register the names of the clients in the DNS server.
+    pub register_dns: bool,
+}
+
+impl Default for DhcpPool {
+    fn default() -> Self {
+        let none = Ipv4Addr::UNSPECIFIED;
+        DhcpPool {
+            iface: String::new(), subnet: None, start: none, end: none, gateway: None, dns: None, lease_secs: 86400,
+            reserved: vec![], excluded: vec![], domain: String::new(), ntp: None, sip: None, tftp: String::new(), register_dns: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -260,6 +300,8 @@ pub struct IpRuntime {
     pub(crate) tftp: Vec<crate::tftp::Transfer>,
     pub(crate) scan: Option<crate::scan::Scan>,
     /// IPv4 reassembly buffers.
+    /// Just switched on: ask for an address at the first tick.
+    pub(crate) restarted: bool,
     pub(crate) frags: HashMap<crate::frag::FragKey, crate::frag::FragBuf>,
 }
 
@@ -537,6 +579,9 @@ impl IpNode {
         if frame.dst == crate::stp::STP_MAC || frame.dst == crate::stp::PVST_MAC {
             return; // BPDUs are for bridges: a host NIC ignores them silently
         }
+        if matches!(frame.payload, EtherPayload::Raw { ethertype: crate::guard::ETHERTYPE_LOOP | crate::guard::ETHERTYPE_EAPOL | crate::lldp::ETHERTYPE_LLDP, .. }) {
+            return;
+        }
         let rip_mc = frame.dst == crate::rip::RIP_MAC;
         if (ospf_mc && !(self.ospf.enabled && self.ifaces[ifx].ospf))
             || (rip_mc && !(self.rip.enabled && self.ifaces[ifx].rip))
@@ -544,7 +589,7 @@ impl IpNode {
             return; // multicast we did not join: NIC filters it silently
         }
         if let EtherPayload::Ipv6(p) = frame.payload {
-            if frame.dst == my_mac || p.accepts_multicast(frame.dst, self.ifaces[ifx].addr6) {
+            if frame.dst == my_mac || p.accepts_multicast(frame.dst, self.ifaces[ifx].addr6, my_mac) {
                 self.receive6(ctx, ifx, p, frame.src, PktType::of(frame.dst));
             }
             return;
@@ -2108,6 +2153,13 @@ impl IpNode {
 
     pub fn tick(&mut self, ctx: &mut Ctx) {
         let now = ctx.now;
+        if std::mem::take(&mut self.rt.restarted) {
+            for i in 0..self.ifaces.len() {
+                if self.ifaces[i].dhcp_client {
+                    self.dhcp_start(ctx, i);
+                }
+            }
+        }
         self.tick6(ctx);
         self.nf_tick(ctx);
         self.internet_tick(ctx);

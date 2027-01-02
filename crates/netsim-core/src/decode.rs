@@ -157,6 +157,16 @@ fn icmp6(b: &[u8]) -> Option<Icmp6> {
                 Icmp6::Advertisement { target, mac, router: word >> 31 == 1 }
             }
         }
+        133 => Icmp6::RouterSolicitation { mac: (r.u16() == Some(0x0101)).then(|| r.mac()).flatten() },
+        134 => {
+            r.take(8)?;
+            r.u16()?;
+            let mac = r.mac()?;
+            r.u16()?;
+            let len = r.u8()?;
+            r.take(13)?;
+            Icmp6::RouterAdvertisement { mac, lifetime: word as u16, prefix: crate::ipv6::Ipv6Cidr { addr: r.ip6()?, prefix: len } }
+        }
         1 => Icmp6::Unreachable { code, original: data },
         2 => Icmp6::PacketTooBig { mtu: word, original: data },
         3 => Icmp6::TimeExceeded { original: data },

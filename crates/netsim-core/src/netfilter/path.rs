@@ -11,7 +11,7 @@ use crate::ipsec::SecInfo;
 use crate::tunnel::TunnelKind;
 use crate::network::Network;
 use crate::stp::PortState;
-use crate::switch::PortMode;
+
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::net::IpAddr;
 
@@ -59,20 +59,6 @@ struct Arrival {
     sec: Option<SecInfo>,
 }
 
-fn vlan_in(mode: &PortMode, tag: Option<u16>) -> Option<u16> {
-    match mode {
-        PortMode::Access { vlan } => tag.is_none().then_some(*vlan),
-        PortMode::Trunk { native, .. } => Some(tag.unwrap_or(*native)).filter(|v| mode.carries(*v)),
-    }
-}
-
-fn tag_out(mode: &PortMode, vlan: u16) -> Option<Option<u16>> {
-    mode.carries(vlan).then_some(match mode {
-        PortMode::Trunk { native, .. } if *native != vlan => Some(vlan),
-        _ => None,
-    })
-}
-
 /// The interface of `node` among `here` that answers for `ip`.
 fn owner(node: &IpNode, ip: IpAddr, here: impl Fn(&L3Iface) -> bool) -> Option<&L3Iface> {
     let extra: Vec<usize> = node.extra_ips().filter(|x| ip == x.1).map(|x| x.0).collect();
@@ -87,7 +73,7 @@ fn ports_out(d: &Device, vlan: u16, except: Option<usize>) -> Vec<(usize, Option
     (0..d.ports.len())
         .filter(|p| d.ports[*p].kind == PortKind::Cable && d.logical_port(*p) == *p || d.ports[*p].kind == PortKind::Virtual && d.ports[*p].enabled)
         .filter(|p| Some(*p) != except && sw.port_state(*p, vlan) == PortState::Forwarding)
-        .filter_map(|p| tag_out(&sw.mode(p), vlan).map(|t| (p, t)))
+        .filter_map(|p| sw.member(p, vlan).map(|t| (p, t)))
         .collect()
 }
 
@@ -117,7 +103,7 @@ impl Network {
                 for r in &v.remotes {
                     let Some((id, ip)) = self.machine_at((*r).into()) else { continue };
                     let (Some(far), Some(sw)) = (ip.vxlans.iter().find(|x| x.vni == v.vni), &self.devices[&id].switch) else { continue };
-                    let Some(vlan) = vlan_in(&sw.mode(far.port), tag) else { continue };
+                    let Some(vlan) = sw.vlan_in(far.port, i.mac, tag).ok() else { continue };
                     let mut on = wire.clone();
                     on.push(format!("{} (VXLAN {})", self.devices[&id].name, v.vni));
                     if let Some(s) = owner(ip, next, |i| i.port.is_none() && i.vlan == Some(vlan)) {
@@ -146,7 +132,7 @@ impl Network {
             if d.dtype == DeviceType::Hub {
                 queue.extend((0..d.ports.len()).filter(|p| *p != pin).map(|p| (peer, p, tag, on.clone())));
             } else if let Some(sw) = d.switch.as_ref().filter(|_| matches!(d.ports[pin].kind, PortKind::Cable | PortKind::Virtual)) {
-                let Some(v) = vlan_in(&sw.mode(pin), tag) else { continue };
+                let Some(v) = sw.vlan_in(pin, i.mac, tag).ok() else { continue };
                 if sw.port_state(pin, v) != PortState::Forwarding {
                     continue;
                 }

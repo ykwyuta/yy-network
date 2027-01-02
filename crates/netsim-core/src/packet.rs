@@ -189,6 +189,11 @@ fn raw_ip(proto: u8, data: &[u8]) -> Option<(String, &'static str, Vec<String>)>
     }
 }
 
+/// Link protocols kept as bytes: (summary, layer title, details).
+fn raw_ether(ethertype: u16, data: &[u8]) -> Option<(String, &'static str, Vec<String>)> {
+    crate::guard::describe(ethertype, data).or_else(|| crate::lldp::describe(ethertype, data))
+}
+
 /// Tunnels in UDP: (summary, details).
 fn udp_tunnel(u: &UdpDatagram) -> Option<(String, Vec<String>)> {
     crate::tunnel::describe_vxlan(u)
@@ -223,7 +228,7 @@ impl EthernetFrame {
                 IpPayload::Udp(u) => u.dst_port == crate::wifi::CAPWAP_CONTROL || crate::ipsec::keepalive(u) || u.payload.len() == 32 && crate::wg::summary(&u.payload).is_some(),
                 _ => false,
             },
-            EtherPayload::Raw { ethertype, .. } => *ethertype == crate::lacp::ETHERTYPE_SLOW,
+            EtherPayload::Raw { ethertype, .. } => matches!(*ethertype, crate::lacp::ETHERTYPE_SLOW | crate::lldp::ETHERTYPE_LLDP | crate::guard::ETHERTYPE_LOOP),
             EtherPayload::Wifi(w) => w.is_keepalive(),
             _ => false,
         }
@@ -349,6 +354,7 @@ impl EthernetFrame {
             }
             EtherPayload::Wifi(w) => w.summary(),
             EtherPayload::Raw { ethertype: crate::lacp::ETHERTYPE_SLOW, data } => crate::lacp::summary(data).unwrap_or_default(),
+            EtherPayload::Raw { ethertype, data } if raw_ether(*ethertype, data).is_some() => raw_ether(*ethertype, data).unwrap().0,
             EtherPayload::Raw { ethertype, data } => {
                 format!("EtherType 0x{ethertype:04x} len={}", data.len())
             }
@@ -532,6 +538,10 @@ impl EthernetFrame {
             EtherPayload::Wifi(_) => {}
             EtherPayload::Raw { ethertype: crate::lacp::ETHERTYPE_SLOW, data } => {
                 out.push(("L2 LACP".into(), crate::lacp::describe(data).unwrap_or_default()))
+            }
+            EtherPayload::Raw { ethertype, data } if raw_ether(*ethertype, data).is_some() => {
+                let (_, title, lines) = raw_ether(*ethertype, data).unwrap();
+                out.push((title.into(), lines));
             }
             EtherPayload::Raw { data, .. } => {
                 out.push(("データ".into(), vec![format!("{} bytes", data.len())]))

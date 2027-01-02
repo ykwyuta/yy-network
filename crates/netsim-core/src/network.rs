@@ -316,6 +316,9 @@ impl Network {
         for d in self.devices.values_mut() {
             let id = d.id;
             let n = d.ports.len();
+            if d.ip.is_none() && d.dtype == DeviceType::Switch {
+                d.ip = Device::new(id, d.dtype, String::new(), d.pos).ip; // (from before they had one)
+            }
             if let Some(sw) = &mut d.switch {
                 if sw.bridge_mac == crate::addr::MacAddr::ZERO {
                     sw.bridge_mac = crate::addr::MacAddr::generate(id, 0);
@@ -360,35 +363,9 @@ impl Network {
         let (tls, psk) = (self.rt.tls.clone(), self.rt.psk.clone());
         self.rt = NetRuntime { bridge, tls, psk, revision: rev + 1, ..Default::default() };
         for d in self.devices.values_mut() {
-            for l in &mut d.lags {
-                l.rt.clear();
-            }
-            if let Some(sw) = &mut d.switch {
-                sw.mac_table.clear();
-                sw.stp_rt = Default::default();
-            }
-            if let Some(a) = &mut d.ap {
-                a.rt = Default::default();
-            }
-            if let Some(s) = &mut d.sta {
-                s.rt = Default::default();
-            }
-            if let Some(w) = &mut d.wlc {
-                w.rt = Default::default();
-            }
+            d.restart();
             if let Some(ip) = &mut d.ip {
-                ip.rt = Default::default();
-                for g in &mut ip.vrrp {
-                    g.rt = Default::default();
-                }
-                ip.netfilter.reset_runtime();
-                ip.linux.v6.reset_runtime();
-                ip.linux.sets.reset_runtime();
-                for i in &mut ip.ifaces {
-                    if i.dhcp_client {
-                        i.addr = None;
-                    }
-                }
+                ip.rt.restarted = false;
             }
         }
         for l in self.links.values_mut() {
@@ -468,7 +445,7 @@ impl Network {
         let Some(p) = d.ports.get(port) else { return };
         let dname = d.name.clone();
         let pname = p.name.clone();
-        if !p.enabled {
+        if !p.live() {
             self.rt.frames_dropped += 1;
             self.push_log(Some(dev), Layer::Phy, format!("{pname} は shutdown → 送信不可"), cause);
             return;
@@ -548,7 +525,7 @@ impl Network {
         let EtherPayload::Wifi(w) = &a.frame.payload else { return };
         let beacon = matches!(w.kind, WifiKind::Beacon { .. }) && a.frame.dst.is_multicast();
         let band = wifi::Band::of(a.channel);
-        let heard: Vec<(DeviceId, usize, f32)> = self.devices.values().filter(|d| d.id != dev).filter_map(|d| {
+        let heard: Vec<(DeviceId, usize, f32)> = self.devices.values().filter(|d| d.id != dev && !d.dead()).filter_map(|d| {
             let port = d.hears(&a.frame, a.channel)?;
             Some((d.id, port, self.signal(a.power, band, pos, d.pos))).filter(|x| x.2 >= wifi::SENSITIVITY)
         }).collect();
@@ -677,6 +654,7 @@ impl Network {
         cause: Option<u64>,
         f: impl FnOnce(&mut Device, &mut Ctx) -> R,
     ) -> Option<R> {
+        let cables: Vec<bool> = self.devices.get(&id)?.ports.iter().map(|p| p.link.is_some_and(|l| self.carrier(l))).collect();
         let dev = self.devices.get_mut(&id)?;
         let mut ctx = Ctx::new(self.rt.now);
         ctx.trace_cause = cause;
@@ -695,7 +673,8 @@ impl Network {
         ctx.phys_up = dev
             .ports
             .iter()
-            .map(|p| p.enabled && (p.kind == PortKind::Virtual || p.kind == PortKind::Radio && dev.wifi_connected() || p.link.and_then(|l| self.links.get(&l)).is_some_and(|l| l.up)))
+            .zip(cables)
+            .map(|(p, cable)| p.live() && (p.kind == PortKind::Virtual || p.kind == PortKind::Radio && dev.wifi_connected() || cable))
             .collect();
         ctx.port_up = dev.logical_up(&ctx.phys_up);
         let r = f(dev, &mut ctx);
@@ -754,6 +733,13 @@ impl Network {
             }
         }
         Some(r)
+    }
+
+    /// Is there light on the cable? (Both ends must be on.)
+    pub fn carrier(&self, link: LinkId) -> bool {
+        self.links.get(&link).is_some_and(|l| l.up && [l.a, l.b].iter().all(|(d, p)| {
+            self.devices.get(d).is_some_and(|d| !d.starved && (!d.off || d.wake_on_lan) && d.ports.get(*p).is_some_and(|p| p.live()))
+        }))
     }
 
     /// The network whose web login a station still has to pass.
@@ -825,6 +811,16 @@ impl Network {
                 return;
             }
         }
+        if self.devices[&dev].woken_by(&ev.frame) {
+            self.switch_power(dev, true);
+            self.push_log(Some(dev), Layer::L2, "Wake-on-LAN: 自分宛てのマジックパケット → 起動", Some(ev.trace_id));
+        }
+        if self.devices[&dev].dead() {
+            if let Some(t) = self.trace_get_mut(ev.trace_id) {
+                t.status = TraceStatus::Dropped("電源が入っていない".into());
+            }
+            return;
+        }
         if let Some(t) = self.trace_get_mut(ev.trace_id) {
             t.status = TraceStatus::Delivered;
         }
@@ -845,7 +841,8 @@ impl Network {
     }
 
     fn tick_all(&mut self) {
-        let ids: Vec<DeviceId> = self.devices.keys().copied().collect();
+        self.power();
+        let ids: Vec<DeviceId> = self.devices.values().filter(|d| !d.dead()).map(|d| d.id).collect();
         for id in ids {
             self.run_device(id, None, |d, ctx| d.tick(ctx));
         }

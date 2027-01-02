@@ -36,10 +36,17 @@ pub enum DeviceType {
     Laptop,
     Smartphone,
     RadiusServer,
+    IpPhone,
+    Pbx,
+    Printer,
+    Camera,
+    DirectoryServer,
+    MailServer,
+    MonitorServer,
 }
 
 impl DeviceType {
-    pub const ALL: [DeviceType; 20] = [
+    pub const ALL: [DeviceType; 27] = [
         DeviceType::Pc,
         DeviceType::Laptop,
         DeviceType::Smartphone,
@@ -53,6 +60,13 @@ impl DeviceType {
         DeviceType::AccessPoint,
         DeviceType::WirelessController,
         DeviceType::RadiusServer,
+        DeviceType::IpPhone,
+        DeviceType::Pbx,
+        DeviceType::Printer,
+        DeviceType::Camera,
+        DeviceType::DirectoryServer,
+        DeviceType::MailServer,
+        DeviceType::MonitorServer,
         DeviceType::LoadBalancer,
         DeviceType::Proxy,
         DeviceType::Waf,
@@ -84,6 +98,13 @@ impl DeviceType {
             DeviceType::Laptop => "ノートPC",
             DeviceType::Smartphone => "スマートフォン",
             DeviceType::RadiusServer => "認証サーバ (RADIUS)",
+            DeviceType::IpPhone => "IP電話",
+            DeviceType::Pbx => "IP-PBX",
+            DeviceType::Printer => "プリンタ",
+            DeviceType::Camera => "ネットワークカメラ",
+            DeviceType::DirectoryServer => "ドメインコントローラ",
+            DeviceType::MailServer => "メールサーバ",
+            DeviceType::MonitorServer => "監視サーバ",
         }
     }
     pub fn prefix(&self) -> &'static str {
@@ -108,6 +129,13 @@ impl DeviceType {
             DeviceType::Laptop => "NB",
             DeviceType::Smartphone => "SP",
             DeviceType::RadiusServer => "AUTH",
+            DeviceType::IpPhone => "TEL",
+            DeviceType::Pbx => "PBX",
+            DeviceType::Printer => "PRN",
+            DeviceType::Camera => "CAM",
+            DeviceType::DirectoryServer => "DC",
+            DeviceType::MailServer => "MAIL",
+            DeviceType::MonitorServer => "MON",
         }
     }
     pub fn layer(&self) -> &'static str {
@@ -136,6 +164,8 @@ impl DeviceType {
             DeviceType::WirelessController => (2, "eth"),
             DeviceType::Laptop => (2, "eth"),
             DeviceType::Smartphone => (1, "wlan"),
+            DeviceType::IpPhone => (2, "sw"),
+            DeviceType::Pbx | DeviceType::Printer | DeviceType::Camera | DeviceType::DirectoryServer | DeviceType::MailServer | DeviceType::MonitorServer => (1, "eth"),
         }
     }
     pub fn port_name(&self, i: usize) -> String {
@@ -145,6 +175,7 @@ impl DeviceType {
             DeviceType::VpnGateway => format!("{p}{}", i - 1),
             DeviceType::Smartphone => p.into(),
             DeviceType::Laptop if i == 1 => "wlan0".into(),
+            DeviceType::IpPhone => if i == 0 { p.into() } else { "pc".into() },
             DeviceType::Switch | DeviceType::L3Switch | DeviceType::Hub | DeviceType::Firewall => {
                 format!("{p}{}", i + 1)
             }
@@ -152,10 +183,10 @@ impl DeviceType {
         }
     }
     pub fn has_switch(&self) -> bool {
-        matches!(self, DeviceType::Switch | DeviceType::L3Switch | DeviceType::VpnGateway | DeviceType::AccessPoint | DeviceType::WirelessController)
+        matches!(self, DeviceType::Switch | DeviceType::L3Switch | DeviceType::VpnGateway | DeviceType::AccessPoint | DeviceType::WirelessController | DeviceType::IpPhone)
     }
     pub fn has_ip(&self) -> bool {
-        !matches!(self, DeviceType::Switch | DeviceType::Hub)
+        *self != DeviceType::Hub
     }
 }
 
@@ -189,8 +220,24 @@ pub struct Port {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "PortKind::is_default")]
     pub kind: PortKind,
+    /// Shut by the switch itself (err-disabled).
+    #[serde(skip)]
+    pub fault: Option<Fault>,
     #[serde(skip)]
     pub link: Option<LinkId>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fault {
+    pub why: String,
+    pub since: SimTime,
+}
+
+impl Port {
+    /// Neither switched off by hand nor shut by the switch itself.
+    pub fn live(&self) -> bool {
+        self.enabled && self.fault.is_none()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -219,6 +266,22 @@ pub struct Device {
     /// Wireless controller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wlc: Option<crate::wifi::Controller>,
+    /// Logs in at the switch (802.1X on the cable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dot1x: Option<crate::guard::Supplicant>,
+    #[serde(default)]
+    pub lldp: crate::lldp::Lldp,
+    #[serde(default)]
+    pub power: crate::lldp::Power,
+    /// Switched off.
+    #[serde(default)]
+    pub off: bool,
+    /// A magic packet switches it on again.
+    #[serde(default)]
+    pub wake_on_lan: bool,
+    /// Needs power from the cable and gets none.
+    #[serde(skip)]
+    pub starved: bool,
 }
 
 /// Collects everything a device produces while handling one event.
@@ -244,6 +307,8 @@ pub struct Ctx {
     pub(crate) iface_causes: Vec<(usize, Option<u64>)>,
     pub(crate) output_causes: Vec<(std::ops::Range<usize>, Option<u64>)>,
     pub logs: Vec<(Layer, String)>,
+    /// What an administrator should hear of: (syslog severity, tag, text).
+    pub(crate) notices: Vec<(u8, &'static str, String)>,
     pub bridge_out: Vec<BridgeOut>,
     pub(crate) bridge_device: Option<DeviceId>,
     pub(crate) bridge_ids: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
@@ -258,6 +323,12 @@ impl Ctx {
     pub fn log(&mut self, layer: Layer, text: impl Into<String>) {
         self.logs.push((layer, text.into()));
     }
+    /// Log something that is also worth a message to the administrator.
+    pub(crate) fn notice(&mut self, severity: u8, tag: &'static str, text: impl Into<String>) {
+        let text = text.into();
+        self.logs.push((Layer::Sys, format!("%{tag}: {text}")));
+        self.notices.push((severity, tag, text));
+    }
 }
 
 impl Device {
@@ -269,6 +340,7 @@ impl Device {
                 mac: MacAddr::generate(id, i as u32 + 1),
                 enabled: true,
                 kind: PortKind::Cable,
+                fault: None,
                 link: None,
             })
             .collect();
@@ -286,6 +358,11 @@ impl Device {
         let switch = dtype.has_switch().then(|| {
             let mut sw = Switch::new(n);
             sw.bridge_mac = MacAddr::generate(id, 0);
+            if dtype == DeviceType::IpPhone {
+                sw.stp.enabled = false;
+                sw.guard.passes_eapol = true;
+                sw.modes[0] = crate::switch::PortMode::Trunk { native: 1, allowed: vec![] };
+            }
             sw
         });
         let ip = dtype.has_ip().then(|| {
@@ -351,6 +428,12 @@ impl Device {
                     node.capwap = true;
                     node.services = Services { telnet: true, ..Default::default() };
                 }
+                DeviceType::Switch => node.ifaces.push(L3Iface::svi(1, MacAddr::generate(id, 0))),
+                DeviceType::IpPhone => {
+                    let mut i = L3Iface::svi(1, MacAddr::generate(id, 0));
+                    i.dhcp_client = true;
+                    node.ifaces.push(i);
+                }
                 DeviceType::Laptop | DeviceType::Smartphone => {
                     for (i, p) in ports.iter().enumerate() {
                         let mut x = L3Iface::physical(&p.name, i, p.mac);
@@ -375,6 +458,12 @@ impl Device {
             ap: (dtype == DeviceType::AccessPoint).then(Default::default),
             sta: radio.map(crate::wifi::Station::new),
             wlc: (dtype == DeviceType::WirelessController).then(Default::default),
+            dot1x: None,
+            lldp: crate::lldp::Lldp::new(dtype == DeviceType::IpPhone),
+            power: Default::default(),
+            off: false,
+            wake_on_lan: false,
+            starved: false,
         }
     }
 
@@ -405,7 +494,7 @@ impl Device {
         let i = self.ports.len();
         let name = self.dtype.port_name(i);
         let mac = MacAddr::generate(self.id, i as u32 + 1);
-        self.ports.push(Port { name: name.clone(), mac, enabled: true, kind: PortKind::Cable, link: None });
+        self.ports.push(Port { name: name.clone(), mac, enabled: true, kind: PortKind::Cable, fault: None, link: None });
         if let Some(sw) = &mut self.switch {
             sw.modes.push(Default::default());
             sw.stp.ports.push(Default::default());
@@ -424,7 +513,7 @@ impl Device {
         if ctx.port_up.len() == self.ports.len() {
             ctx.port_up.clone()
         } else {
-            self.ports.iter().map(|p| p.enabled && p.link.is_some()).collect()
+            self.ports.iter().map(|p| p.live() && p.link.is_some()).collect()
         }
     }
 
@@ -491,7 +580,7 @@ impl Device {
             return self.flush_ip(ctx);
         }
         let Some(p) = self.ports.get(port) else { return };
-        if !p.enabled {
+        if !p.live() {
             ctx.log(Layer::Phy, format!("{}: ポートが shutdown のため破棄", p.name));
             return;
         }
@@ -521,6 +610,9 @@ impl Device {
                 ctx.out.push((m.to, frame.clone()));
             }
         }
+        if self.lldp_receive(ctx, port, &frame) || !self.guard_receive(ctx, port, &frame) {
+            return self.flush_ip(ctx);
+        }
         self.roamed_away(ctx, port, &frame);
         let names = self.port_names();
         let up = self.switch_up(ctx);
@@ -547,6 +639,8 @@ impl Device {
         self.lag_tick(ctx);
         self.ips_tick(ctx.now);
         self.wifi_tick(ctx);
+        self.guard_tick(ctx);
+        self.lldp_tick(ctx);
         let names = self.port_names();
         let up = self.switch_up(ctx);
         let macs = self.port_macs();
@@ -557,6 +651,54 @@ impl Device {
             ip.tick(ctx);
         }
         self.flush_ip(ctx);
+    }
+
+    /// Forget everything that is not configuration.
+    pub(crate) fn restart(&mut self) {
+        for l in &mut self.lags {
+            l.rt.clear();
+        }
+        for p in &mut self.ports {
+            p.fault = None;
+        }
+        self.lldp = crate::lldp::Lldp::new(self.lldp.enabled);
+        if let Some(s) = &mut self.dot1x {
+            s.reset();
+        }
+        if let Some(sw) = &mut self.switch {
+            sw.mac_table.clear();
+            sw.stp_rt = Default::default();
+            sw.guard.rt = Default::default();
+        }
+        if let Some(a) = &mut self.ap {
+            a.rt = Default::default();
+        }
+        if let Some(s) = &mut self.sta {
+            s.rt = Default::default();
+        }
+        if let Some(w) = &mut self.wlc {
+            w.rt = Default::default();
+        }
+        let Some(ip) = &mut self.ip else { return };
+        ip.rt = Default::default();
+        for g in &mut ip.vrrp {
+            g.rt = Default::default();
+        }
+        ip.netfilter.reset_runtime();
+        ip.linux.v6.reset_runtime();
+        ip.linux.sets.reset_runtime();
+        for i in &mut ip.ifaces {
+            if i.dhcp_client {
+                i.addr = None;
+            }
+            if i.slaac {
+                i.addr6 = None;
+            }
+            if self.dtype == DeviceType::IpPhone {
+                (i.vlan, i.name) = (Some(1), "Vlan1".into());
+            }
+        }
+        ip.rt.restarted = true;
     }
 
     /// Route frames produced by the IP stack to physical ports (adding VLAN

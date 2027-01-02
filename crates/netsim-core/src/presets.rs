@@ -292,7 +292,7 @@ fn nat() -> Network {
             end: ip("192.168.1.199"),
             gateway: Some(ip("192.168.1.1")),
             dns: Some(ip("192.168.1.1")),
-            lease_secs: 86400,
+            lease_secs: 86400, ..Default::default()
         });
     }
     for pc in [pc1, pc2] {

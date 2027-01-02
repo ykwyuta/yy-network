@@ -146,6 +146,8 @@ pub struct RadiusRuntime {
     pub online: BTreeMap<String, Online>,
     /// Answers for the access point part of this device.
     pub(crate) inbox: Vec<(Ipv4Addr, Vec<u8>)>,
+    /// A switch asks for the users of its ports.
+    pub(crate) client: bool,
 }
 
 // --- packets ---------------------------------------------------------------------
@@ -374,9 +376,10 @@ impl RadiusClient {
             }),
             (NAS_IP, ip.primary_ip().unwrap_or(Ipv4Addr::UNSPECIFIED).octets().to_vec()),
             (NAS_ID, who.nas.as_bytes().to_vec()),
-            (CALLED, format!("{}:{}", dashed(who.bssid), who.ssid).into_bytes()),
+            (CALLED, if who.ssid.is_empty() { dashed(who.bssid) } else { format!("{}:{}", dashed(who.bssid), who.ssid) }.into_bytes()),
             (CALLING, dashed(who.sta).into_bytes()),
-            (PORT_TYPE, 19u32.to_be_bytes().to_vec()),
+            // (no network name: a cable)
+            (PORT_TYPE, if who.ssid.is_empty() { 15u32 } else { 19 }.to_be_bytes().to_vec()),
         ];
         let n = |t: u8, v: u32| (t, v.to_be_bytes().to_vec());
         match &question {
@@ -490,7 +493,7 @@ impl RadiusClient {
 
 impl IpNode {
     pub(crate) fn radius_input(&mut self, ctx: &mut Ctx, p: &Ipv4Packet, u: &UdpDatagram) -> bool {
-        if self.capwap && u.dst_port == CLIENT_PORT {
+        if (self.capwap || self.rt.radius.client) && u.dst_port == CLIENT_PORT {
             self.rt.radius.inbox.push((p.src, u.payload.clone()));
             return true;
         }

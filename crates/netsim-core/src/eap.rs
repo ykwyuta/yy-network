@@ -61,6 +61,10 @@ pub(crate) fn identity_request(id: u8) -> Vec<u8> {
     packet(REQUEST, id, &[IDENTITY])
 }
 
+pub(crate) fn is_identity_request(p: &[u8]) -> bool {
+    matches!(p, [REQUEST, _, _, _, IDENTITY, ..])
+}
+
 pub(crate) fn failure(id: u8) -> Vec<u8> {
     packet(FAILURE, id, &[])
 }

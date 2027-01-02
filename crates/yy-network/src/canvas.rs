@@ -718,6 +718,13 @@ pub fn device_color(t: DeviceType) -> Color32 {
         DeviceType::WirelessController => Color32::from_rgb(20, 110, 170),
         DeviceType::RadiusServer => Color32::from_rgb(130, 80, 150),
         DeviceType::Laptop | DeviceType::Smartphone => Color32::from_rgb(90, 140, 210),
+        DeviceType::IpPhone => Color32::from_rgb(50, 130, 130),
+        DeviceType::Pbx => Color32::from_rgb(30, 105, 110),
+        DeviceType::Printer => Color32::from_rgb(110, 115, 125),
+        DeviceType::Camera => Color32::from_rgb(85, 90, 105),
+        DeviceType::DirectoryServer => Color32::from_rgb(50, 90, 170),
+        DeviceType::MailServer => Color32::from_rgb(170, 100, 50),
+        DeviceType::MonitorServer => Color32::from_rgb(50, 120, 80),
     }
 }
 
@@ -892,7 +899,8 @@ fn draw_device(p: &egui::Painter, c: Pos2, r: f32, t: DeviceType, selected: bool
             }
             p.text(c + vec2(0.0, 0.05 * r), Align2::CENTER_CENTER, "WAN", FontId::proportional(0.45 * r), white);
         }
-        DeviceType::LoadBalancer | DeviceType::Proxy | DeviceType::Waf | DeviceType::Ips | DeviceType::VpnGateway | DeviceType::WirelessController | DeviceType::RadiusServer => {
+        DeviceType::LoadBalancer | DeviceType::Proxy | DeviceType::Waf | DeviceType::Ips | DeviceType::VpnGateway | DeviceType::WirelessController | DeviceType::RadiusServer
+        | DeviceType::Pbx | DeviceType::DirectoryServer | DeviceType::MailServer | DeviceType::MonitorServer => {
             let rect = Rect::from_center_size(c, vec2(1.9 * r, 1.4 * r));
             p.rect_filled(rect, 5.0, col);
             p.rect_stroke(rect, 5.0, outline, StrokeKind::Outside);
@@ -929,6 +937,33 @@ fn draw_device(p: &egui::Painter, c: Pos2, r: f32, t: DeviceType, selected: bool
                     for x in [0.3, 0.48] {
                         p.line_segment([o + vec2(x * r, 0.0), o + vec2(x * r, 0.18 * r)], thin);
                     }
+                }
+                // a switchboard
+                DeviceType::Pbx => {
+                    for x in [-0.45, 0.0, 0.45] {
+                        p.circle_stroke(o + vec2(x * r, 0.12 * r), 0.1 * r, thin);
+                        p.line_segment([o + vec2(x * r, 0.0), o + vec2(0.0, -0.28 * r)], thin);
+                    }
+                }
+                // a tree
+                DeviceType::DirectoryServer => {
+                    let dot = |x: f32, y: f32| p.rect_filled(Rect::from_center_size(o + vec2(x, y) * r, vec2(0.2, 0.16) * r), 1.0, white);
+                    for x in [-0.45, 0.0, 0.45] {
+                        p.line_segment([o + vec2(0.0, -0.25 * r), o + vec2(x * r, 0.2 * r)], thin);
+                        dot(x, 0.2);
+                    }
+                    dot(0.0, -0.25);
+                }
+                // an envelope
+                DeviceType::MailServer => {
+                    let e = Rect::from_center_size(o, vec2(1.0, 0.6) * r);
+                    p.rect_stroke(e, 1.0, thin, StrokeKind::Middle);
+                    p.add(Shape::line(vec![e.left_top(), e.center() + vec2(0.0, 0.08 * r), e.right_top()], thin));
+                }
+                // a curve
+                DeviceType::MonitorServer => {
+                    let s = [(-0.6, 0.15), (-0.3, 0.15), (-0.15, -0.3), (0.1, 0.3), (0.25, 0.0), (0.6, 0.0)];
+                    p.add(Shape::line(s.iter().map(|(x, y)| o + vec2(*x, *y) * r).collect(), thin));
                 }
                 // a padlock
                 DeviceType::VpnGateway => {
@@ -967,6 +1002,43 @@ fn draw_device(p: &egui::Painter, c: Pos2, r: f32, t: DeviceType, selected: bool
             p.rect_stroke(body, 0.18 * r, outline, StrokeKind::Outside);
             p.rect_filled(Rect::from_center_size(c - vec2(0.0, 0.06 * r), vec2(0.78 * r, 1.35 * r)), 2.0, Color32::from_rgb(200, 225, 250));
             p.circle_filled(c + vec2(0.0, 0.76 * r), 0.07 * r, white);
+        }
+        DeviceType::IpPhone => {
+            let body = Rect::from_center_size(c + vec2(0.0, 0.15 * r), vec2(1.7 * r, 1.3 * r));
+            p.rect_filled(body, 4.0, col);
+            p.rect_stroke(body, 4.0, outline, StrokeKind::Outside);
+            p.rect_filled(Rect::from_min_size(body.min + vec2(0.7, 0.2) * r, vec2(0.8, 0.4) * r), 2.0, Color32::from_rgb(200, 225, 250));
+            for (i, j) in (0..3).flat_map(|i| (0..2).map(move |j| (i, j))) {
+                p.circle_filled(body.min + vec2(0.82 + 0.28 * i as f32, 0.8 + 0.25 * j as f32) * r, 0.07 * r, white);
+            }
+            // the handset
+            let h = Stroke::new(0.18 * r, white);
+            p.line_segment([body.min + vec2(0.28, 0.3) * r, body.min + vec2(0.28, 1.0) * r], h);
+            for y in [0.25, 1.05] {
+                p.rect_filled(Rect::from_center_size(body.min + vec2(0.34, y) * r, vec2(0.34, 0.22) * r), 2.0, white);
+            }
+        }
+        DeviceType::Printer => {
+            let body = Rect::from_center_size(c + vec2(0.0, 0.1 * r), vec2(1.9 * r, 0.9 * r));
+            let paper = Color32::from_rgb(235, 240, 248);
+            p.rect_filled(Rect::from_center_size(c + vec2(0.0, -0.55 * r), vec2(1.1 * r, 0.7 * r)), 1.0, paper);
+            p.rect_filled(body, 4.0, col);
+            p.rect_stroke(body, 4.0, outline, StrokeKind::Outside);
+            let out = Rect::from_center_size(c + vec2(0.0, 0.55 * r), vec2(1.2 * r, 0.7 * r));
+            p.rect_filled(out, 1.0, paper);
+            for y in [0.25, 0.5] {
+                let y = out.top() + y * r;
+                p.line_segment([pos2(out.left() + 0.15 * r, y), pos2(out.right() - 0.15 * r, y)], Stroke::new(thin.width, col));
+            }
+            p.circle_filled(body.right_top() + vec2(-0.2, 0.2) * r, 0.08 * r, Color32::from_rgb(120, 240, 140));
+        }
+        DeviceType::Camera => {
+            let body = Rect::from_center_size(c - vec2(0.1 * r, 0.1 * r), vec2(1.6 * r, 0.9 * r));
+            p.line_segment([c + vec2(-0.3, 0.3) * r, c + vec2(-0.6, 0.85) * r], Stroke::new(0.18 * r, col));
+            p.rect_filled(body, 0.2 * r, col);
+            p.rect_stroke(body, 0.2 * r, outline, StrokeKind::Outside);
+            p.circle(body.center() + vec2(0.35 * r, 0.0), 0.3 * r, Color32::from_rgb(200, 225, 250), thin);
+            p.circle_filled(body.center() - vec2(0.5 * r, 0.2 * r), 0.07 * r, Color32::from_rgb(240, 90, 80));
         }
         DeviceType::PrivateEndpoint => {
             let rect = Rect::from_center_size(c, vec2(1.8 * r, 1.4 * r));

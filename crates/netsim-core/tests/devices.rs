@@ -820,7 +820,7 @@ fn campus(aps: usize) -> (Network, DeviceId, DeviceId, Vec<DeviceId>) {
     for (i, v) in [1, 10, 20].iter().enumerate() {
         addr(&mut n, core, i, &format!("10.0.{v}.1/24"));
         n.ip_mut(core).unwrap().dhcp_pools.push(DhcpPool {
-            iface: format!("Vlan{v}"), start: ip4(&format!("10.0.{v}.100")), end: ip4(&format!("10.0.{v}.150")), gateway: Some(ip4(&format!("10.0.{v}.1"))), dns: None, lease_secs: 3600,
+            iface: format!("Vlan{v}"), start: ip4(&format!("10.0.{v}.100")), end: ip4(&format!("10.0.{v}.150")), gateway: Some(ip4(&format!("10.0.{v}.1"))), dns: None, lease_secs: 3600, ..Default::default()
         });
     }
     let list = (0..aps).map(|k| {

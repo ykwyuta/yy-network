@@ -263,7 +263,7 @@ pub(crate) fn wireless() -> Network {
     for (i, v) in [1, 10, 20].into_iter().enumerate() {
         n.addr(core, i, &format!("10.0.{v}.1/24"));
         n.ip_mut(core).unwrap().dhcp_pools.push(DhcpPool {
-            iface: format!("Vlan{v}"), start: ip(&format!("10.0.{v}.100")), end: ip(&format!("10.0.{v}.199")), gateway: Some(ip(&format!("10.0.{v}.1"))), dns: None, lease_secs: 3600,
+            iface: format!("Vlan{v}"), start: ip(&format!("10.0.{v}.100")), end: ip(&format!("10.0.{v}.199")), gateway: Some(ip(&format!("10.0.{v}.1"))), dns: None, lease_secs: 3600, ..Default::default()
         });
     }
     let wlc = host(&mut n, WirelessController, "WLC1", (300.0, 110.0), "10.0.1.5/24", "10.0.1.1");
@@ -307,7 +307,7 @@ pub(crate) fn office() -> Network {
     for (i, v) in [1, 10, 20, 30, 40].into_iter().enumerate() {
         n.addr(core, i, &format!("10.0.{v}.1/24"));
         n.ip_mut(core).unwrap().dhcp_pools.push(DhcpPool {
-            iface: format!("Vlan{v}"), start: ip(&format!("10.0.{v}.100")), end: ip(&format!("10.0.{v}.199")), gateway: Some(ip(&format!("10.0.{v}.1"))), dns: None, lease_secs: 3600,
+            iface: format!("Vlan{v}"), start: ip(&format!("10.0.{v}.100")), end: ip(&format!("10.0.{v}.199")), gateway: Some(ip(&format!("10.0.{v}.1"))), dns: None, lease_secs: 3600, ..Default::default()
         });
     }
     // the way out

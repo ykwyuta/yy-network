@@ -721,7 +721,7 @@ impl Device {
                 let free = (0..self.ports.len()).find(|i| ours(&self.ports[*i], *i) && !ssids.iter().any(|s| s.port == *i));
                 ssids[n].port = free.unwrap_or_else(|| {
                     let i = self.ports.len();
-                    self.ports.push(Port { name: String::new(), mac: MacAddr::generate(self.id, i as u32 + 1), enabled: true, kind: PortKind::Virtual, link: None });
+                    self.ports.push(Port { name: String::new(), mac: MacAddr::generate(self.id, i as u32 + 1), enabled: true, kind: PortKind::Virtual, fault: None, link: None });
                     sw.modes.push(PortMode::default());
                     sw.stp.ports.push(Default::default());
                     i
@@ -2247,7 +2247,9 @@ impl Device {
             self.told(ctx, from, &data);
         }
         let Some(ip) = &mut self.ip else { return };
-        for (from, data) in std::mem::take(&mut ip.rt.radius.inbox) {
+        // (a switch reads its own answers)
+        let inbox = if self.ap.is_some() { std::mem::take(&mut ip.rt.radius.inbox) } else { vec![] };
+        for (from, data) in inbox {
             let Some(ap) = &mut self.ap else { break };
             let servers = ap.radius.clone();
             if let Some((sta, q, a)) = ap.rt.radius.receive(ctx, &servers, from, &data) {

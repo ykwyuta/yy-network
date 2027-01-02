@@ -65,6 +65,9 @@ pub struct Switch {
     pub stp: StpConfig,
     #[serde(skip)]
     pub stp_rt: StpRuntime,
+    /// What the ports check.
+    #[serde(default)]
+    pub guard: crate::guard::Guard,
 }
 
 fn default_stp() -> StpConfig {
@@ -80,6 +83,7 @@ impl Switch {
             bridge_mac: MacAddr::ZERO,
             stp: StpConfig::new(ports),
             stp_rt: StpRuntime::default(),
+            guard: Default::default(),
         }
     }
 
@@ -212,6 +216,14 @@ impl Switch {
 
     /// STP state of a port for a VLAN (Forwarding when STP is disabled).
     pub fn port_state(&self, p: usize, vlan: u16) -> PortState {
+        if self.guard.rt.inconsistent.contains_key(&p) {
+            return PortState::Blocking;
+        }
+        // (a VLAN given by 802.1X or for voice follows the one of the port)
+        let vlan = match self.modes.get(p) {
+            Some(PortMode::Access { vlan: v }) => *v,
+            _ => vlan,
+        };
         if !self.stp.enabled {
             return PortState::Forwarding;
         }
@@ -436,42 +448,10 @@ impl Switch {
         self.mst_merge(ctx, pv, start);
     }
 
-    /// Classify the VLAN of an incoming frame. Returns None when the frame
-    /// must be dropped at ingress.
-    fn ingress_vlan(&self, ctx: &mut Ctx, port: usize, port_name: &str, f: &EthernetFrame) -> Option<u16> {
-        match self.mode(port) {
-            PortMode::Access { vlan } => {
-                if let Some(tag) = f.vlan {
-                    ctx.log(
-                        Layer::L2,
-                        format!("{port_name}: アクセスポートにタグ付きフレーム(VLAN {tag})を受信 → 破棄"),
-                    );
-                    return None;
-                }
-                Some(vlan)
-            }
-            PortMode::Trunk { native, allowed } => {
-                let v = f.vlan.unwrap_or(native);
-                if !allowed.is_empty() && !allowed.contains(&v) {
-                    ctx.log(Layer::L2, format!("{port_name}: VLAN {v} はトランクで許可されていない → 破棄"));
-                    return None;
-                }
-                Some(v)
-            }
-        }
-    }
-
     /// Build the copy of `f` to send out of `port` for `vlan` (tagging as needed).
     fn egress(&self, port: usize, vlan: u16, f: &EthernetFrame) -> Option<EthernetFrame> {
-        let mode = self.mode(port);
-        if !mode.carries(vlan) {
-            return None;
-        }
         let mut out = f.clone();
-        out.vlan = match mode {
-            PortMode::Access { .. } => None,
-            PortMode::Trunk { native, .. } => (vlan != native).then_some(vlan),
-        };
+        out.vlan = self.member(port, vlan)?;
         Some(out)
     }
 
@@ -492,6 +472,9 @@ impl Switch {
         let port_names = pv.names;
         let pname = port_names.get(in_port).cloned().unwrap_or_default();
         if let EtherPayload::Bpdu(b) = &frame.payload {
+            if self.stp.enabled && !self.root_guard(ctx, in_port, &pname, b.root, if self.stp.pvst() { b.vlan.unwrap_or(1) } else { 0 }) {
+                return None;
+            }
             if self.stp.enabled && self.stp.mode == StpMode::Mstp {
                 self.mst_receive(ctx, pv, in_port, b.clone());
                 return None;
@@ -524,7 +507,13 @@ impl Switch {
                 return None;
             }
         }
-        let vlan = self.ingress_vlan(ctx, in_port, &pname, &frame)?;
+        let vlan = match self.vlan_in(in_port, frame.src, frame.vlan) {
+            Ok(v) => v,
+            Err(why) => {
+                ctx.log(Layer::L2, format!("{pname}: {why} → 破棄"));
+                return None;
+            }
+        };
         self.ensure_instance(ctx, pv, vlan);
         let st = self.port_state(in_port, vlan);
         if st.drops() {
@@ -593,6 +582,11 @@ impl Switch {
     ) {
         let port_names = pv.names;
         let port_up = pv.up;
+        if in_port.is_none_or(|p| self.guard.port(p).trusted) {
+            self.snoop(ctx, vlan, frame, port_names);
+        }
+        let isolated = in_port.is_some_and(|p| self.guard.port(p).isolated);
+        let apart = |s: &Self, p: usize| isolated && s.guard.port(p).isolated;
         let known = if frame.dst.is_multicast() {
             None
         } else {
@@ -601,6 +595,9 @@ impl Switch {
         match known {
             Some(p) if Some(p) == in_port => {
                 ctx.log(Layer::L2, format!("フィルタリング: 宛先 {} は受信ポートと同じ → 破棄", frame.dst));
+            }
+            Some(p) if apart(self, p) => {
+                ctx.log(Layer::L2, format!("分離ポート: {} への転送は許可されていない → 破棄", port_names.get(p).cloned().unwrap_or_default()));
             }
             Some(p) if self.port_state(p, vlan) != PortState::Forwarding => {
                 ctx.log(Layer::L2, format!("STP: 出力ポート {} が Forwarding でないため破棄", port_names.get(p).cloned().unwrap_or_default()));
@@ -623,6 +620,7 @@ impl Switch {
                 let mut sent = Vec::new();
                 for p in 0..self.modes.len() {
                     if Some(p) == in_port
+                        || apart(self, p)
                         || !port_up.get(p).copied().unwrap_or(false)
                         || self.port_state(p, vlan) != PortState::Forwarding
                     {

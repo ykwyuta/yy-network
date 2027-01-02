@@ -817,7 +817,7 @@ fn ip_config(
                     end: Ipv4Addr::from(base + 199),
                     gateway: None,
                     dns: None,
-                    lease_secs: 86400,
+                    lease_secs: 86400, ..Default::default()
                 });
             }
         });
