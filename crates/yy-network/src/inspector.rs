@@ -182,7 +182,9 @@ fn link(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: LinkId) {
         }
     });
     ui.checkbox(&mut link.up, "リンクアップ (外すとケーブル断をシミュレート)");
-    ui.label(RichText::new("ファイル → pcap書き出し で、このケーブル上のフレームだけを書き出せます").small().weak());
+    if ui.button("🔍 このケーブルのパケットを分析").clicked() {
+        app.edits.request = Some(crate::util::Request::Capture(netsim_core::analyze::Point::Link(id)));
+    }
     if ui.button("🗑 ケーブルを削除").clicked() {
         net.remove_link(id);
         app.selected = Selection::None;
@@ -202,6 +204,9 @@ fn device(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId) {
         ui.selectable_value(&mut app.inspector_tab, InspectorTab::Config, "設定");
         ui.selectable_value(&mut app.inspector_tab, InspectorTab::State, "状態(テーブル)");
         ui.selectable_value(&mut app.inspector_tab, InspectorTab::Actions, "操作 / ログ");
+        if ui.button("🔍 パケット分析").on_hover_text("この機器を通るパケットを調べます").clicked() {
+            app.edits.request = Some(crate::util::Request::Capture(netsim_core::analyze::Point::Device(id)));
+        }
         if net.devices[&id].ip.is_some() && ui.button("ターミナル").clicked() {
             app.terminal.open(id);
         }

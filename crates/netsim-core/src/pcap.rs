@@ -54,3 +54,27 @@ pub fn write_pcap<'a, W: Write>(
     }
     Ok(n)
 }
+
+/// Write frames with the names of their interfaces, and the secrets to read
+/// TLS with.
+pub(crate) fn write<'a, W: Write>(w: &mut W, interfaces: &[(u16, &str)], secrets: Option<&str>, packets: impl Iterator<Item = (usize, u64, &'a [u8])>) -> std::io::Result<usize> {
+    block(w, 0x0a0d0d0a, &[&0x1a2b3c4du32.to_le_bytes()[..], &[1, 0, 0, 0], &[0xff; 8]].concat())?;
+    for (linktype, name) in interfaces {
+        let name = name.as_bytes();
+        let mut body = [&linktype.to_le_bytes()[..], &[0; 2], &262144u32.to_le_bytes(), &2u16.to_le_bytes(), &(name.len() as u16).to_le_bytes(), name].concat();
+        body.resize(body.len().next_multiple_of(4) + 4, 0);
+        block(w, 1, &body)?;
+    }
+    if let Some(s) = secrets.filter(|s| !s.is_empty()) {
+        // decryption secrets block, in the format of SSLKEYLOGFILE
+        block(w, 10, &[&0x544c_534bu32.to_le_bytes()[..], &(s.len() as u32).to_le_bytes(), s.as_bytes()].concat())?;
+    }
+    let mut n = 0;
+    for (i, time, data) in packets {
+        let len = (data.len() as u32).to_le_bytes();
+        let head = [(i as u32).to_le_bytes(), ((time >> 32) as u32).to_le_bytes(), (time as u32).to_le_bytes(), len, len].concat();
+        block(w, 6, &[&head, data].concat())?;
+        n += 1;
+    }
+    Ok(n)
+}

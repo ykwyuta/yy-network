@@ -133,6 +133,8 @@ pub struct Edits {
 pub enum Request {
     /// The guide for a real PC in the domain of this device.
     Join(DeviceId),
+    /// Study the packets at this place.
+    Capture(netsim_core::analyze::Point),
     /// A command in the terminal of a device.
     Run(DeviceId, String),
 }

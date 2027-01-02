@@ -152,6 +152,9 @@ fn controls(app: &mut YyApp, ui: &mut egui::Ui) {
             ui.checkbox(&mut app.log_only_selected, "選択中の機器のみ");
         }
     }
+    if ui.button("🔍 分析").on_hover_text("Wireshark のように、項目・バイト・会話・再送などを調べます").clicked() {
+        app.capture.listen(&lock(&app.shared).net, netsim_core::analyze::Point::All);
+    }
     if ui.button("クリア").clicked() {
         lock(&app.shared).net.clear_trace();
         app.selected_trace = None;
@@ -281,6 +284,10 @@ fn packet_detail(app: &mut YyApp, ui: &mut egui::Ui) {
     };
     egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("pdetail").show(ui, |ui| {
         ui.label(RichText::new(format!("#{}  {}", t.id, t.frame.summary())).strong());
+        if t.link != 0 && ui.button("🔍 パケット分析で開く").clicked() {
+            let shared = app.shared.clone();
+            app.capture.study(&lock(&shared).net, t.id);
+        }
         ui.label(format!(
             "{} → {}   送信 {} s / 到着 {} s",
             source, destination,

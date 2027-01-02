@@ -23,6 +23,7 @@
 //! simulated NAT router.
 
 pub mod acl;
+pub mod analyze;
 pub(crate) mod ad;
 pub(crate) mod adrpc;
 pub(crate) mod gss;

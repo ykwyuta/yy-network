@@ -670,6 +670,10 @@ fn device_menu(app: &mut YyApp, ui: &egui::Ui, net: &mut netsim_core::Network) {
                     app.iptables.open(net, id);
                     close = true;
                 }
+                if ui.button("🔍 パケットを分析").clicked() {
+                    app.edits.request = Some(crate::util::Request::Capture(netsim_core::analyze::Point::Device(id)));
+                    close = true;
+                }
                 if ui.button("🔌 ここからケーブル接続").clicked() {
                     app.tool = Tool::Connect;
                     app.connect_from = Some(id);

@@ -215,6 +215,13 @@ pub struct NetRuntime {
     pub revision: u64,
 }
 
+impl NetRuntime {
+    /// The secrets of all TLS connections in the simulation.
+    pub fn keys(&self) -> std::sync::Arc<crate::analyze::KeyStore> {
+        self.tls.keys.clone()
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Network {
     pub devices: BTreeMap<DeviceId, Device>,

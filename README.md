@@ -64,6 +64,7 @@
   DNS キャッシュをリアルタイム表示。キャンバス上でも STP のポート状態 (緑 = Forwarding、
   黄 = Listening/Learning、橙のバー = Blocking/Discarding) と役割 (RP / DP / ALT / BK)、ルートブリッジ (ROOT)、
   OSPF の Full 隣接数を確認できます (PVST+ では「表示」メニューで表示する VLAN を選べます)。
+* **パケット分析**: Wireshark のように、仮想ネットワークを流れるパケットを集めて調べられます ([詳しく](#パケット分析))。
 * **pcapng 書き出し**: キャプチャを Wireshark で開けます (チェックサムも正しく計算しています)。無線のフレームも 802.11 として解析され、Wireshark に SSID のパスワードを登録すると WPA2-Personal の通信を復号できます。
 * **保存 / 読み込み**: トポロジと設定を JSON で保存。
 * **サンプル**: NAT + 外部公開 (+ DNS) / 社内 LAN 有線編 (ドメイン・共有・印刷・メール・IP 電話・監視) / 実機のドメイン参加 / 基本 LAN / ルーティング / VLAN / L3 スイッチ + ファイアウォール /
@@ -191,6 +192,29 @@ IP を持つすべての機器 (PC・サーバ・ルータ・L3 スイッチな�
 * **NFQUEUE**: 受信プログラムの代わりに `nfqueue 番号 accept | drop | off` で判定を決めます。
 * **`lo`**: `127.0.0.1`・`localhost`・`::1` は機器自身のサービスにつながり、`lo` としてルールを通ります。
 * ルールはネットワークの JSON に `iptables-save` 形式で保存されます。ipset、ポリシールーティング、sysctl、端末で作ったファイルも保存されます。
+
+## パケット分析
+
+メニューの「演習・診断」→「パケット分析」、機器やケーブルの「パケットを分析」、下のパケット一覧の「🔍 分析」から開きます。
+対象は仮想ネットワークの中だけで、この PC の実際の通信は見ません。
+
+* **場所を選ぶ**: 全体、機器、ポート、ケーブル、無線 (電波)。ポートを選ぶと、そこに届く前に失われたフレームは見えません (実物と同じです)。
+  全体を選んだときは、ケーブルごとに別の通信として数えるので、ルータを越えただけのパケットを再送と間違えません。
+* **項目とバイト**: パケットを選ぶと、項目の木と 16 進表示が連動します。項目を押すと、その値で絞り込めます。
+  分解できるもの: Ethernet・VLAN・ARP・IPv4/IPv6・ICMP・TCP・UDP・DNS/mDNS・DHCP・HTTP・TLS・STP・LLDP・LACP・IGMP・OSPF・BGP・RIP・VRRP・
+  GRE・VXLAN・ESP・IKE・WireGuard・802.11・EAPOL・EAP・RADIUS・NTP・SNMP・Syslog・SIP・RTP・TFTP・FTP・SMTP・IMAP・POP・SSH・LDAP・Kerberos・SMB2/3・DCE/RPC。
+  OSPF の Hello 以外と、IKE・SSH・RPC の中身などは、見出しまでです。
+* **表示フィルタ**: Wireshark と同じ書き方です (`ip.addr == 10.0.0.0/8 and tcp.port in {80, 443}`、`http.host contains "www"`、`dns.qry.name matches "^www"`、`eth.src[0:3] == 02:00:00` など)。
+  項目の名前も同じで、入力中に候補が出ます。間違いは理由と直し方を表示します。独自の項目は `sim.device` と `sim.cable` です。
+* **診断**: TCP の再送・重複 ACK・順番の入れ替わり・ゼロウィンドウ、HTTP や DNS のエラー、認証の失敗などを、重さの順にまとめます。
+* **会話・端末・プロトコル・応答時間・グラフ・やり取りの図**: どれもフィルタに合うパケットだけを集計します。
+* **ストリームを読む**: TCP / UDP のデータを順番どおりにつなげて表示します。分割された IP や、複数のセグメントに分かれたメッセージも組み立てます。
+* **TLS を復号して見る**: 仮想の機器が使った鍵で HTTPS・SMTPS・LDAPS などの中身を読みます (TLS 1.2 / 1.3)。実物でブラウザの `SSLKEYLOGFILE` を使うのと同じです。
+  EAP の中の TLS、SMB 3 の暗号化、IPsec、WireGuard、無線の暗号は復号しません。
+* **HTTP ファイル**: 運ばれたファイルを取り出して保存します。
+* **保存**: pcapng (復号中は鍵も一緒に入り、本物の Wireshark でもそのまま復号できます)、CSV、TLS の鍵。
+
+一度に残せるのは 30 万パケットまたは 192 MB までです。
 
 ## 仮想 Web サーバとターミナル
 
@@ -465,6 +489,7 @@ crates/
     netfilter/   iptables / ip6tables / ipset (conntrack, ルールの照合, コマンド解析, 1 台と経路全体のシミュレーション)
     network.rs   離散イベントシミュレータ (イベントキュー, リンク, トレース, ログ)
     bridge.rs internet.rs  実 TCP / UDP ソケット ⇄ 仮想ネットワークの中継
+    analyze/        パケット分析 (分解・フィルタ・TCP の追跡・TLS の復号・集計)
     pcap.rs presets.rs presets_equipment.rs
   yy-network/    GUI ライブラリ + Windows デスクトップアプリ (eframe/egui)。Web 版・Android 版も共通
     equipment.rs 専用機器の設定画面

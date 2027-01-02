@@ -9,7 +9,11 @@ use rustls::{crypto::CryptoProvider, ClientConfig, RootCertStore, ServerConfig};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Default)]
-pub(crate) struct LabTls(OnceLock<Result<Authority, String>>);
+pub(crate) struct LabTls {
+    authority: OnceLock<Result<Authority, String>>,
+    /// The secrets of every connection, for the packet analyser.
+    pub(crate) keys: Arc<crate::analyze::KeyStore>,
+}
 
 #[derive(Debug)]
 struct Authority {
@@ -19,8 +23,8 @@ struct Authority {
 
 impl LabTls {
     fn authority(&self) -> Result<&Authority, String> {
-        self.0
-            .get_or_init(|| Authority::new().map_err(|e| e.to_string()))
+        self.authority
+            .get_or_init(|| Authority::new(self.keys.clone()).map_err(|e| e.to_string()))
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -52,6 +56,7 @@ impl LabTls {
             )
             .map_err(|e| e.to_string())?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.key_log = self.keys.clone();
         Ok(Arc::new(config))
     }
 }
@@ -150,7 +155,7 @@ fn tls_provider() -> Arc<CryptoProvider> {
 }
 
 impl Authority {
-    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+    fn new(keys: Arc<crate::analyze::KeyStore>) -> Result<Self, Box<dyn std::error::Error>> {
         let mut params = CertificateParams::default();
         params
             .distinguished_name
@@ -165,6 +170,7 @@ impl Authority {
             .with_root_certificates(roots)
             .with_no_client_auth();
         client.alpn_protocols = vec![b"http/1.1".to_vec()];
+        client.key_log = keys;
         Ok(Self {
             issuer,
             client: Arc::new(client),
