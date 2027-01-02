@@ -35,10 +35,11 @@ pub enum DeviceType {
     WirelessController,
     Laptop,
     Smartphone,
+    RadiusServer,
 }
 
 impl DeviceType {
-    pub const ALL: [DeviceType; 19] = [
+    pub const ALL: [DeviceType; 20] = [
         DeviceType::Pc,
         DeviceType::Laptop,
         DeviceType::Smartphone,
@@ -51,6 +52,7 @@ impl DeviceType {
         DeviceType::Hub,
         DeviceType::AccessPoint,
         DeviceType::WirelessController,
+        DeviceType::RadiusServer,
         DeviceType::LoadBalancer,
         DeviceType::Proxy,
         DeviceType::Waf,
@@ -81,6 +83,7 @@ impl DeviceType {
             DeviceType::WirelessController => "無線コントローラ",
             DeviceType::Laptop => "ノートPC",
             DeviceType::Smartphone => "スマートフォン",
+            DeviceType::RadiusServer => "認証サーバ (RADIUS)",
         }
     }
     pub fn prefix(&self) -> &'static str {
@@ -104,6 +107,7 @@ impl DeviceType {
             DeviceType::WirelessController => "WLC",
             DeviceType::Laptop => "NB",
             DeviceType::Smartphone => "SP",
+            DeviceType::RadiusServer => "AUTH",
         }
     }
     pub fn layer(&self) -> &'static str {
@@ -124,7 +128,7 @@ impl DeviceType {
             DeviceType::Switch | DeviceType::L3Switch => (8, "Fa0/"),
             DeviceType::Hub => (4, "p"),
             DeviceType::Internet => (2, "wan"),
-            DeviceType::PrivateEndpoint | DeviceType::FileServer => (1, "eth"),
+            DeviceType::PrivateEndpoint | DeviceType::FileServer | DeviceType::RadiusServer => (1, "eth"),
             DeviceType::LoadBalancer | DeviceType::Proxy | DeviceType::Waf => (2, "eth"),
             DeviceType::Ips => (3, "eth"),
             DeviceType::VpnGateway => (6, "lan"),
@@ -362,6 +366,7 @@ impl Device {
                 _ => {
                     node.ifaces.push(L3Iface::physical(&ports[0].name, 0, ports[0].mac));
                     node.services = Services { telnet: true, ..Default::default() };
+                    node.radius.enabled = dtype == DeviceType::RadiusServer;
                 }
             }
             node

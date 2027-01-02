@@ -125,13 +125,28 @@ struct Arrival {
     to: (DeviceId, usize),
     frame: EthernetFrame,
     lost: bool,
+    /// For the air: how it was sent, in case it has to be sent again.
+    sent: Option<Sent>,
+}
+
+struct Sent {
+    from: DeviceId,
+    port: usize,
+    channel: u16,
+    power: f32,
+    signal: f32,
+    start: SimTime,
+    attempt: u8,
+    cause: Option<u64>,
 }
 
 /// A wireless transmission that keeps its channel busy.
 struct Sending {
+    from: DeviceId,
     channel: u16,
     pos: [f32; 2],
     power: f32,
+    start: SimTime,
     end: SimTime,
 }
 
@@ -161,6 +176,8 @@ pub struct NetRuntime {
     private_endpoints: HashMap<DeviceId, Arc<[BoundPrivateEndpoint]>>,
     pub frames_sent: u64,
     pub frames_dropped: u64,
+    /// Wireless receptions spoiled by a sender the other one cannot hear.
+    pub collisions: u64,
     overload_logged: SimTime,
     rng: u64,
     /// Incremented every time the topology/config changes (for the GUI).
@@ -172,6 +189,9 @@ pub struct Network {
     pub devices: BTreeMap<DeviceId, Device>,
     pub links: BTreeMap<LinkId, Link>,
     next_id: u32,
+    /// What is in the way of the radio waves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub walls: Vec<wifi::Wall>,
     #[serde(skip)]
     pub rt: NetRuntime,
 }
@@ -494,8 +514,7 @@ impl Network {
             return;
         }
         let lost = loss > 0.0 && {
-            self.rt.rng = self.rt.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            ((self.rt.rng >> 33) as f64 / (1u64 << 31) as f64) * 100.0 < loss
+            (self.random() as f64 / (1u64 << 31) as f64) * 100.0 < loss
         };
         let link = self.links.get_mut(&lid).unwrap();
         let start = now.max(link.busy_until[dir]);
@@ -516,7 +535,7 @@ impl Network {
         self.rt.seq += 1;
         let seq = self.rt.seq;
         self.terminal_capture(dev, port, true, &frame);
-        self.rt.events.insert(seq, Arrival { trace_id: id, to, frame, lost });
+        self.rt.events.insert(seq, Arrival { trace_id: id, to, frame, lost, sent: None });
         self.rt.queue.push(Reverse((t_end, seq)));
         self.rt.frames_sent += 1;
     }
@@ -531,7 +550,7 @@ impl Network {
         let band = wifi::Band::of(a.channel);
         let heard: Vec<(DeviceId, usize, f32)> = self.devices.values().filter(|d| d.id != dev).filter_map(|d| {
             let port = d.hears(&a.frame, a.channel)?;
-            Some((d.id, port, wifi::signal(a.power, band, pos, d.pos))).filter(|x| x.2 >= wifi::SENSITIVITY)
+            Some((d.id, port, self.signal(a.power, band, pos, d.pos))).filter(|x| x.2 >= wifi::SENSITIVITY)
         }).collect();
         if self.rt.events.len() >= MAX_QUEUE {
             self.rt.frames_dropped += 1;
@@ -546,21 +565,26 @@ impl Network {
         };
         let rate = if matches!(w.kind, WifiKind::Data { group: false, .. }) { wifi::rate(band, worst) } else { 6.0 };
         let time = 50 + (w.wire_len() as f64 * 8.0 / rate) as SimTime;
-        self.rt.air.retain(|s| s.end > now);
-        let busy = self.rt.air.iter().filter(|s| wifi::overlap(s.channel, a.channel) && wifi::signal(s.power, band, s.pos, pos) >= wifi::SENSITIVITY);
-        let start = busy.map(|s| s.end).max().unwrap_or(now);
+        // (the finished ones may have disturbed something that is still to arrive)
+        self.rt.air.retain(|s| s.end + 250 * MS > now);
+        let busy = self.rt.air.iter().filter(|s| wifi::overlap(s.channel, a.channel) && self.signal(s.power, band, s.pos, pos) >= wifi::SENSITIVITY);
+        let mut start = busy.map(|s| s.end).max().unwrap_or(now).max(now);
+        if a.attempt > 0 {
+            // wait a random time, longer after every collision
+            start += self.random() % (9 * (16 << a.attempt.min(6)));
+        }
         if start - now > 200 * MS {
             self.rt.frames_dropped += 1;
             self.push_log(Some(dev), Layer::Phy, format!("無線: チャネル {} が混雑 → 送信をあきらめた", a.channel), cause);
             return;
         }
         let t_end = start + time;
-        self.rt.air.push(Sending { channel: a.channel, pos, power: a.power, end: t_end });
+        self.rt.air.push(Sending { from: dev, channel: a.channel, pos, power: a.power, start, end: t_end });
         let mut shared = None;
         for (id, port, signal) in heard {
             let mut frame = a.frame.clone();
             if let EtherPayload::Wifi(w) = &mut frame.payload {
-                w.signal = signal;
+                (w.signal, w.channel) = (signal, a.channel);
             }
             let trace_id = shared.unwrap_or_else(|| {
                 let to = if beacon { (dev, a.port) } else { (id, port) };
@@ -572,10 +596,54 @@ impl Network {
             self.rt.in_flight.insert(trace_id);
             self.rt.seq += 1;
             let seq = self.rt.seq;
-            self.rt.events.insert(seq, Arrival { trace_id, to: (id, port), frame, lost: false });
+            self.rt.events.insert(seq, Arrival { trace_id, to: (id, port), frame, lost: false, sent: Some(Sent { from: dev, port: a.port, channel: a.channel, power: a.power, signal, start, attempt: a.attempt, cause }) });
             self.rt.queue.push(Reverse((t_end, seq)));
             self.rt.frames_sent += 1;
         }
+    }
+
+    fn random(&mut self) -> u64 {
+        self.rt.rng = self.rt.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.rt.rng >> 33
+    }
+
+    /// Received power in dBm, walls included.
+    pub fn signal(&self, power: f32, band: wifi::Band, a: [f32; 2], b: [f32; 2]) -> f32 {
+        wifi::signal(power, band, a, b) - self.walls.iter().filter(|w| w.between(a, b)).map(|w| w.material.loss(band)).sum::<f32>()
+    }
+
+    /// How far a signal reaches in a direction before it falls to `level`.
+    pub fn reach(&self, power: f32, band: wifi::Band, level: f32, from: [f32; 2], angle: f32) -> f32 {
+        let (dx, dy) = (angle.cos(), angle.sin());
+        let free = wifi::range(power, band, level);
+        // where the ray meets the walls: (distance, loss)
+        let mut hits: Vec<(f32, f32)> = self.walls.iter().filter_map(|w| {
+            let (ex, ey) = (w.b[0] - w.a[0], w.b[1] - w.a[1]);
+            let (ox, oy) = (w.a[0] - from[0], w.a[1] - from[1]);
+            let det = dx * ey - dy * ex;
+            let (t, u) = ((ox * ey - oy * ex) / det, (ox * dy - oy * dx) / det);
+            (det.abs() > 1e-6 && t > 0.0 && t < free && (0.0..=1.0).contains(&u)).then(|| (t, w.material.loss(band)))
+        }).collect();
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut lost, mut reach) = (0.0, free);
+        for (t, loss) in hits {
+            if t >= reach {
+                break;
+            }
+            lost += loss;
+            reach = wifi::range(power - lost, band, level).max(t);
+        }
+        reach
+    }
+
+    /// Did somebody whom the sender cannot hear disturb this transmission?
+    fn collided(&self, to: DeviceId, s: &Sent, end: SimTime) -> Option<DeviceId> {
+        let (band, pos) = (wifi::Band::of(s.channel), self.devices[&to].pos);
+        self.rt.air.iter().find(|o| {
+            o.from != s.from && o.from != to && o.start < end && o.end > s.start && wifi::overlap(o.channel, s.channel)
+                // (a much stronger signal gets through)
+                && self.signal(o.power, band, o.pos, pos) > (s.signal - 10.0).max(wifi::SENSITIVITY)
+        }).map(|o| o.from)
     }
 
     fn record_trace(&mut self, mut trace: TraceRecord) -> u64 {
@@ -688,6 +756,23 @@ impl Network {
         Some(r)
     }
 
+    /// The network whose web login a station still has to pass.
+    pub fn waiting_portal(&self, id: DeviceId) -> Option<&wifi::Ssid> {
+        let d = self.devices.get(&id).filter(|d| d.wifi_connected())?;
+        let s = d.sta.as_ref()?;
+        let mac = d.ports[s.port].mac;
+        self.devices.values().filter_map(|a| a.ap.as_ref()).find_map(|a| {
+            let c = a.rt.clients.get(&mac).filter(|c| c.up() && !a.allowed(mac))?;
+            a.ssids.get(c.ssid)
+        })
+    }
+
+    /// Send the form of the web login, as a browser would.
+    pub fn portal_login(&mut self, id: DeviceId, user: &str, password: &str) {
+        let form: String = url::form_urlencoded::Serializer::new(String::new()).append_pair("user", user).append_pair("password", password).finish();
+        self.terminal_command(id, &format!("curl -d {form} http://{}/login", crate::portal::ADDRESS));
+    }
+
     /// Run a closure against a device's IP stack (ping, http, dhcp…).
     pub fn run_ip<R>(&mut self, id: DeviceId, f: impl FnOnce(&mut IpNode, &mut Ctx) -> R) -> Option<R> {
         self.run_device(id, None, |d, ctx| d.with_ip(ctx, f)).flatten()
@@ -715,6 +800,30 @@ impl Network {
             }
             self.rt.frames_dropped += 1;
             return;
+        }
+        if let Some(s) = &ev.sent {
+            if let Some(other) = self.collided(dev, s, self.rt.now) {
+                let who = self.devices.get(&other).map_or(String::new(), |d| d.name.clone());
+                let again = !ev.frame.dst.is_multicast() && s.attempt < 7;
+                // (the record of a beacon is about all who hear it)
+                let beacon = ev.frame.dst.is_multicast() && matches!(&ev.frame.payload, EtherPayload::Wifi(w) if matches!(w.kind, WifiKind::Beacon { .. }));
+                if let Some(t) = self.trace_get_mut(ev.trace_id).filter(|_| !beacon) {
+                    t.status = TraceStatus::Dropped(format!("無線の衝突 ({who} と同時に送信){}", if again { " → 再送" } else { "" }));
+                }
+                self.rt.collisions += 1;
+                if !beacon {
+                    self.push_log(Some(dev), Layer::Phy, format!("無線: {} からの受信が {who} の電波と衝突{}", ev.frame.src, if again { " → 再送を待つ" } else { " → 消失" }), Some(ev.trace_id));
+                }
+                if again {
+                    let a = Air { port: s.port, channel: s.channel, power: s.power, frame: ev.frame, attempt: s.attempt + 1 };
+                    if self.devices.contains_key(&s.from) {
+                        self.transmit_air(s.from, a, s.cause);
+                    }
+                } else {
+                    self.rt.frames_dropped += 1;
+                }
+                return;
+            }
         }
         if let Some(t) = self.trace_get_mut(ev.trace_id) {
             t.status = TraceStatus::Delivered;
@@ -885,6 +994,7 @@ impl Network {
         let output = match words[..] {
             ["show", "etherchannel" | "lacp" | "lag", ..] => Some(d.show_lag()),
             ["show", "wifi" | "wlan" | "wireless" | "ap", ..] | ["iwconfig" | "iw", ..] => Some(d.show_wifi(self.rt.now)),
+            ["show", "radius" | "aaa", ..] => d.ip.as_ref().map(|ip| ip.show_radius(self.rt.now)),
             ["show", "spanning-tree", ..] => d.switch.as_ref().map(|s| s.show_stp(&d.port_names())),
             _ => None,
         };

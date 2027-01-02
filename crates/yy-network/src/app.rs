@@ -12,6 +12,7 @@ pub enum Tool {
     Select,
     Connect,
     Delete,
+    Wall,
     Place(DeviceType),
 }
 
@@ -37,6 +38,10 @@ pub enum InspectorTab {
 
 pub struct YyApp {
     pub shared: SharedRef,
+    /// Name and password for the web login of a guest network.
+    pub portal: (String, String),
+    /// Material of the next wall.
+    pub wall: netsim_core::wifi::Material,
     pub tool: Tool,
     pub connect_from: Option<DeviceId>,
     pub selected: Selection,
@@ -141,6 +146,8 @@ impl YyApp {
         YyApp {
             shared,
             tool: Tool::Select,
+            wall: Default::default(),
+            portal: Default::default(),
             connect_from: None,
             selected: Selection::None,
             selected_trace: None,
@@ -344,13 +351,14 @@ impl YyApp {
 
     /// Select / connect / delete / add device / fit / packets / settings.
     fn tools(&mut self, ui: &mut egui::Ui, labelled: bool) {
-        for (t, icon, name) in [(Tool::Select, "🖱", "選択"), (Tool::Connect, "🔌", "接続"), (Tool::Delete, "🗑", "削除")] {
+        for (t, icon, name) in [(Tool::Select, "🖱", "選択"), (Tool::Connect, "🔌", "接続"), (Tool::Delete, "🗑", "削除"), (Tool::Wall, "🧱", "壁")] {
             if Self::tool_button(ui, self.tool == t, icon, name, labelled).clicked() {
                 self.tool = t;
                 self.connect_from = None;
                 self.status = match t {
                     Tool::Connect => "ケーブル接続: 機器を2つ順にタップ".into(),
-                    Tool::Delete => "削除: 機器かケーブルをタップ".into(),
+                    Tool::Delete => "削除: 機器かケーブルか壁をタップ".into(),
+                    Tool::Wall => "壁: 端から端までドラッグ。無線の電波を弱めます".into(),
                     _ => "選択: タップで選択、選択中の機器はドラッグで移動、2本指で拡大縮小".into(),
                 };
             }
@@ -512,7 +520,7 @@ impl YyApp {
                     }
                 }
                 ui.separator();
-                if ui.button("パケットを pcap で書き出し (Wireshark)…").clicked() {
+                if ui.button("パケットを pcapng で書き出し (Wireshark)…").clicked() {
                     ui.close();
                     let s = lock(&self.shared);
                     let link = match self.selected {
@@ -523,7 +531,7 @@ impl YyApp {
                     let res = netsim_core::pcap::write_pcap(&mut buf, s.net.rt.trace.iter(), link);
                     drop(s);
                     self.status = match res {
-                        Ok(n) => match self.files.save("capture.pcap", ("pcap", "pcap"), &buf, None, true) {
+                        Ok(n) => match self.files.save("capture.pcapng", ("pcapng", "pcapng"), &buf, None, true) {
                             Some(Ok((to, _))) => format!("{n} フレームを {to} に書き出しました"),
                             Some(Err(e)) => format!("書き出し失敗: {e}"),
                             None => return,
@@ -714,7 +722,8 @@ impl YyApp {
         let tools = [
             (Tool::Select, "🖱 選択 / 移動", "機器をドラッグで移動、空白ドラッグで画面移動、ホイールで拡大縮小"),
             (Tool::Connect, "🔌 ケーブル接続", "機器を2つ順にクリックすると空きポート同士をケーブルで接続"),
-            (Tool::Delete, "🗑 削除", "クリックした機器/ケーブルを削除"),
+            (Tool::Delete, "🗑 削除", "クリックした機器/ケーブル/壁を削除"),
+            (Tool::Wall, "🧱 壁を描く", "ドラッグで壁を描くと、無線の電波が材質に応じて弱まります"),
         ];
         for (t, label, tip) in tools {
             if ui.selectable_label(self.tool == t, label).on_hover_text(tip).clicked() {

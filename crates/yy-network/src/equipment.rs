@@ -16,7 +16,11 @@ use netsim_core::tunnel::TunnelKind;
 use netsim_core::vrrp::{VrrpGroup, VrrpState};
 use netsim_core::waf::WafConfig;
 use netsim_core::wg::{WgPeer, WireGuard};
-use netsim_core::wifi::{self, Profile, Security, Ssid};
+use netsim_core::addr::MacAddr;
+use netsim_core::eap::{EapMethod, Login};
+use netsim_core::portal::PortalMode;
+use netsim_core::radius::{RadiusMac, RadiusTarget, RadiusUser};
+use netsim_core::wifi::{self, MacAuth, Profile, Security, Ssid};
 use netsim_core::SimTime;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::str::FromStr;
@@ -294,7 +298,29 @@ fn ips(ui: &mut egui::Ui, d: &mut Device) {
 // wireless
 // ---------------------------------------------------------------------------
 
-fn ssids(ui: &mut egui::Ui, list: &mut Vec<Ssid>, central: bool) {
+/// The RADIUS servers that access points ask.
+fn radius_servers(e: &mut Edits, ui: &mut egui::Ui, key: &str, list: &mut Vec<RadiusTarget>) {
+    ui.label("RADIUS サーバ (上から順に使う)");
+    let mut del = None;
+    for (i, t) in list.iter_mut().enumerate() {
+        ui.horizontal_wrapped(|ui| {
+            addr(e, ui, &format!("{key}rs{i}"), &mut t.server, "IP アドレス");
+            text(ui, "共有鍵", &mut t.secret, 110.0, "");
+            if ui.small_button("✖").clicked() {
+                del = Some(i);
+            }
+        });
+    }
+    if let Some(i) = del {
+        list.remove(i);
+        e.clear();
+    }
+    if list.len() < 4 && ui.button("＋ RADIUS サーバを追加").clicked() {
+        list.push(RadiusTarget { server: Ipv4Addr::UNSPECIFIED, secret: "radius-secret".into() });
+    }
+}
+
+fn ssids(e: &mut Edits, ui: &mut egui::Ui, key: &str, list: &mut Vec<Ssid>, central: bool, radius: bool) {
     let mut del = None;
     for (i, s) in list.iter_mut().enumerate() {
         ui.group(|ui| {
@@ -309,10 +335,17 @@ fn ssids(ui: &mut egui::Ui, list: &mut Vec<Ssid>, central: bool) {
             });
             ui.horizontal_wrapped(|ui| {
                 choose(ui, ("sec", i), &mut s.security, &Security::ALL, |x| x.name().into());
-                if s.security != Security::Open {
+                if s.security.password() {
                     text(ui, "パスワード", &mut s.passphrase, 110.0, "");
                 }
             });
+            if s.security.enterprise() {
+                hint(ui, "利用者ごとの名前とパスワード (または証明書) で認証します。RADIUS サーバが VLAN を返したときは、上の VLAN の代わりにそれを使います。");
+            }
+            let asks = s.security.enterprise() || s.mac_auth == MacAuth::Radius || s.portal.enabled && s.portal.mode == PortalMode::Radius;
+            if asks && !radius {
+                ui.colored_label(Color32::from_rgb(200, 50, 50), "RADIUS サーバが設定されていません");
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut s.isolation, "端末どうしの通信を禁止");
                 ui.checkbox(&mut s.hidden, "SSID を隠す");
@@ -320,11 +353,39 @@ fn ssids(ui: &mut egui::Ui, list: &mut Vec<Ssid>, central: bool) {
                     ui.checkbox(&mut s.central, "通信をコントローラに集める")
                         .on_hover_text("CAPWAP トンネルで運び、コントローラのスイッチで VLAN に出します。外すと AP で直接 VLAN に出します。");
                 }
+                if s.security.password() || s.security.enterprise() {
+                    ui.checkbox(&mut s.fast_roaming, "高速ローミング (802.11r)")
+                        .on_hover_text("最初の認証で作った鍵を AP どうしが使い回し、移動時の認証を 4 フレームに減らします。");
+                }
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("MAC アドレス認証");
+                choose(ui, ("mac", i), &mut s.mac_auth, &MacAuth::ALL, |x| x.name().into());
+                if s.mac_auth == MacAuth::List {
+                    many(e, ui, &format!("{key}macs{i}"), &mut s.macs, 220.0, "02:00:00:07:00:01 …");
+                }
+            });
+            ui.checkbox(&mut s.portal.enabled, "Web ログイン (来客用)")
+                .on_hover_text("ログインするまでは DNS と DHCP だけを通し、HTTP はログイン画面へ転送します。");
+            if s.portal.enabled {
+                let p = &mut s.portal;
+                ui.horizontal_wrapped(|ui| {
+                    choose(ui, ("portal", i), &mut p.mode, &PortalMode::ALL, |x| x.name().into());
+                    ui.add(egui::DragValue::new(&mut p.minutes).range(1..=1440).prefix("有効 ").suffix(" 分"));
+                });
+                if p.mode == PortalMode::Local {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("利用者");
+                        many(e, ui, &format!("{key}pu{i}"), &mut p.users, 220.0, "名前:パスワード …");
+                    });
+                }
+                ui.horizontal_wrapped(|ui| text(ui, "画面の見出し", &mut p.message, 200.0, ""));
+            }
         });
     }
     if let Some(i) = del {
         list.remove(i);
+        e.clear();
     }
     if list.len() < 16 && ui.button("＋ SSID を追加").clicked() {
         list.push(Ssid { name: format!("wifi-{}", list.len() + 1), ..Default::default() });
@@ -356,14 +417,16 @@ fn access_point(e: &mut Edits, ui: &mut egui::Ui, d: &mut Device) {
             });
         }
         hint(ui, "VLAN を分ける SSID を使うときは、有線側のポートと相手のスイッチを trunk にします。背景の点の間隔 (拡大率 100%) が約 4 m です。離れるほど遅くなり、やがて切れます。");
-        ssids(ui, &mut ap.ssids, false);
+        radius_servers(e, ui, &format!("ap{id}"), &mut ap.radius);
+        let radius = !ap.radius.is_empty();
+        ssids(e, ui, &format!("ap{id}"), &mut ap.ssids, false, radius);
         });
     });
 }
 
 fn controller(e: &mut Edits, ui: &mut egui::Ui, d: &mut Device) {
     let addr = d.ip.as_ref().and_then(|ip| ip.primary_ip());
-    let _ = e;
+    let key = format!("wlc{}", d.id);
     let Some(w) = &mut d.wlc else { return };
     section(ui, "無線コントローラ", true, |ui| {
         match addr {
@@ -372,16 +435,21 @@ fn controller(e: &mut Edits, ui: &mut egui::Ui, d: &mut Device) {
         }
         ui.checkbox(&mut w.auto_channel, "AP どうしが干渉しないようにチャネルを割り当てる");
         ui.add(egui::DragValue::new(&mut w.power_dbm).range(1..=23).prefix("出力 ").suffix(" dBm"));
-        ssids(ui, &mut w.ssids, true);
+        radius_servers(e, ui, &key, &mut w.radius);
+        let radius = !w.radius.is_empty();
+        ssids(e, ui, &key, &mut w.ssids, true, radius);
     });
 }
 
 fn station(ui: &mut egui::Ui, d: &mut Device) {
     let Some(s) = &mut d.sta else { return };
     section(ui, "Wi-Fi", true, |ui| {
-        ui.checkbox(&mut s.enabled, "Wi-Fi を使う");
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut s.enabled, "Wi-Fi を使う");
+            ui.checkbox(&mut s.wpa3, "WPA3 に対応").on_hover_text("外すと、古い端末として WPA2 とオープンだけを使います。");
+        });
         let (label, color) = if s.rt.phase == wifi::Phase::Connected {
-            (format!("{} に接続中", s.rt.ssid), Color32::from_rgb(30, 130, 60))
+            (format!("{} に接続中 ({}, 接続に {:.1} ms{})", s.rt.ssid, s.rt.akm.name(), s.rt.took as f64 / 1000.0, if s.rt.quick { ", 認証を省略" } else { "" }), Color32::from_rgb(30, 130, 60))
         } else {
             (s.rt.phase.name().into(), Color32::from_rgb(170, 90, 20))
         };
@@ -394,12 +462,34 @@ fn station(ui: &mut egui::Ui, d: &mut Device) {
         ui.label("知っているネットワーク (上が優先)");
         let mut del = None;
         for (i, p) in s.profiles.iter_mut().enumerate() {
+            // what this network asks for, if it is in reach
+            let security = s.rt.seen.values().find(|x| x.ssid == p.ssid).map(|x| x.security);
+            let enterprise = security.map_or(!p.login.user.is_empty(), |x| x.enterprise());
             ui.horizontal_wrapped(|ui| {
                 text(ui, "SSID", &mut p.ssid, 100.0, "");
-                text(ui, "パスワード", &mut p.passphrase, 100.0, "なし");
+                if !enterprise && security.is_none_or(|x| x.password()) {
+                    text(ui, "パスワード", &mut p.passphrase, 100.0, "なし");
+                }
                 if ui.small_button("✖").clicked() {
                     del = Some(i);
                 }
+            });
+            if !enterprise {
+                continue;
+            }
+            let Login { method, user, password, verify } = &mut p.login;
+            ui.indent(("login", i), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    choose(ui, ("eap", i), method, &[EapMethod::Peap, EapMethod::Tls], |m| match m {
+                        EapMethod::Peap => "PEAP (名前とパスワード)".into(),
+                        EapMethod::Tls => "EAP-TLS (証明書)".into(),
+                    });
+                    text(ui, "ユーザー名", user, 90.0, "");
+                    if *method == EapMethod::Peap {
+                        text(ui, "パスワード", password, 90.0, "");
+                    }
+                });
+                ui.checkbox(verify, "サーバの証明書を確かめる").on_hover_text("外すと、偽の AP と偽の RADIUS サーバにもログインしようとします。");
             });
         }
         if let Some(i) = del {
@@ -417,7 +507,7 @@ fn station(ui: &mut egui::Ui, d: &mut Device) {
         for (ssid, sec, signal) in seen {
             let known = s.profiles.iter().any(|p| p.ssid == ssid);
             if ui.add_enabled(!known, egui::Button::new(format!("{ssid}  {signal:.0} dBm  {}", sec.name()))).clicked() {
-                s.profiles.insert(0, Profile { ssid, passphrase: String::new() });
+                s.profiles.insert(0, Profile { ssid, ..Default::default() });
             }
         }
         hint(ui, "実行中にこの機器をドラッグすると、電波の強さが変わり、別の AP へローミングします。");
@@ -433,7 +523,8 @@ fn station(ui: &mut egui::Ui, d: &mut Device) {
 pub fn ip_config(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, dtype: DeviceType, wg: &[WgChoice], main: bool) {
     use DeviceType::*;
     type Part = fn(&mut Edits, &mut egui::Ui, &mut IpNode, DeviceId, &[WgChoice]);
-    let parts: [(&str, Part, bool, bool); 6] = [
+    let parts: [(&str, Part, bool, bool); 7] = [
+        ("認証サーバ (RADIUS)", radius, dtype == DeviceType::RadiusServer, ip.radius.enabled),
         ("ロードバランサ / リバースプロキシ / WAF", lb, matches!(dtype, LoadBalancer | Waf), !ip.lb.is_empty()),
         ("フォワードプロキシ", proxy, dtype == Proxy, ip.proxy.enabled),
         ("ファイルサーバ (FTP / TFTP)", files, dtype == FileServer, ip.services.tftp || !ip.services.ftp_users.is_empty()),
@@ -468,6 +559,73 @@ pub fn ip_config(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId
             }
         }
     });
+}
+
+fn radius(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[WgChoice]) {
+    let r = &mut ip.radius;
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut r.enabled, "有効");
+        text(ui, "共有鍵", &mut r.secret, 120.0, "");
+    });
+    hint(ui, "AP (または無線コントローラ) に、この機器の IP アドレスと同じ共有鍵を設定します。");
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut r.peap, "PEAP");
+        ui.checkbox(&mut r.tls, "EAP-TLS");
+        ui.checkbox(&mut r.trusted, "端末が信頼する証明書").on_hover_text("外すと自己署名の証明書になり、証明書を確かめる端末は接続をやめます。");
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("再認証の間隔");
+        ui.add(egui::DragValue::new(&mut r.session_secs).range(0..=86400).suffix(" 秒")).on_hover_text("0 は再認証なし");
+    });
+    let vlan = |ui: &mut egui::Ui, v: &mut Option<u16>| {
+        let mut on = v.is_some();
+        if ui.checkbox(&mut on, "VLAN").changed() {
+            *v = on.then_some(10);
+        }
+        if let Some(v) = v {
+            ui.add(egui::DragValue::new(v).range(1..=4094));
+        }
+    };
+    ui.strong("利用者");
+    let mut del = None;
+    for (i, u) in r.users.iter_mut().enumerate() {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut u.enabled, "");
+            text(ui, "名前", &mut u.name, 80.0, "");
+            text(ui, "パスワード", &mut u.password, 90.0, "");
+            vlan(ui, &mut u.vlan);
+            if ui.small_button("✖").clicked() {
+                del = Some(i);
+            }
+        });
+    }
+    if let Some(i) = del {
+        r.users.remove(i);
+    }
+    if ui.button("＋ 利用者を追加").clicked() {
+        r.users.push(RadiusUser { name: format!("user{}", r.users.len() + 1), password: "password".into(), ..Default::default() });
+    }
+    ui.strong("MAC アドレスで許可する機器");
+    let mut del = None;
+    for (i, m) in r.macs.iter_mut().enumerate() {
+        ui.horizontal_wrapped(|ui| {
+            let cur = m.mac.to_string();
+            e.field::<MacAddr>(ui, &format!("rm{id}-{i}"), cur, 130.0, "MAC アドレス", |v| m.mac = v.unwrap_or(m.mac));
+            text(ui, "メモ", &mut m.note, 80.0, "");
+            vlan(ui, &mut m.vlan);
+            if ui.small_button("✖").clicked() {
+                del = Some(i);
+            }
+        });
+    }
+    if let Some(i) = del {
+        r.macs.remove(i);
+        e.clear();
+    }
+    if ui.button("＋ 機器を追加").clicked() {
+        r.macs.push(RadiusMac { mac: MacAddr::ZERO, vlan: None, note: String::new() });
+    }
+    hint(ui, "端末の MAC アドレスは、その端末の設定の「ポート」に表示されています。だれが使っているかと認証の記録は「状態」タブで確認できます。");
 }
 
 fn vrrp(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[WgChoice]) {
@@ -864,6 +1022,9 @@ pub fn tables(d: &Device, now: SimTime) -> Vec<(&'static str, String)> {
         v.push(("IDS / IPS", format!("検査したパケット {} / 遮断 {} / 遮断中の送信元 {}\n", i.rt.inspected, i.rt.dropped, i.rt.blocked.len())));
     }
     let Some(ip) = &d.ip else { return v };
+    if ip.radius.enabled {
+        v.push(("RADIUS", ip.show_radius(now)));
+    }
     if !ip.vrrp.is_empty() {
         v.push(("VRRP", ip.show_vrrp()));
     }

@@ -35,7 +35,7 @@ pub enum EtherPayload {
     /// IEEE 802.1D BPDU (802.3 length + LLC encapsulation).
     Bpdu(crate::stp::Bpdu),
     /// 802.11: what is in the air instead of Ethernet.
-    Wifi(Box<crate::wifi::WifiFrame>),
+    Wifi(Box<crate::dot11::WifiFrame>),
     Raw { ethertype: u16, data: Vec<u8> },
 }
 
@@ -193,6 +193,7 @@ fn raw_ip(proto: u8, data: &[u8]) -> Option<(String, &'static str, Vec<String>)>
 fn udp_tunnel(u: &UdpDatagram) -> Option<(String, Vec<String>)> {
     crate::tunnel::describe_vxlan(u)
         .or_else(|| crate::wifi::describe_capwap(u))
+        .or_else(|| crate::radius::describe(u))
         .or_else(|| crate::ipsec::describe_udp(u))
         .or_else(|| crate::wg::summary(&u.payload).map(|s| (s, vec![])))
 }
@@ -268,7 +269,7 @@ impl EthernetFrame {
             EtherPayload::Ipv6(ip) => ip.total_len(),
             EtherPayload::Bpdu(bpdu) => bpdu.encode().len() + if bpdu.vlan.is_some() { 8 } else { 3 },
             EtherPayload::Raw { data, .. } => data.len(),
-            EtherPayload::Wifi(w) => w.wire_len(),
+            EtherPayload::Wifi(w) => return w.wire_len(),
         };
         (header + payload).max(60)
     }
@@ -371,7 +372,11 @@ impl EthernetFrame {
             EtherPayload::Ipv6(_) => 0x86dd,
             EtherPayload::Bpdu(_) => 0,
             EtherPayload::Raw { ethertype, .. } => *ethertype,
-            EtherPayload::Wifi(_) => crate::wifi::ETHERTYPE_WIFI,
+            EtherPayload::Wifi(w) => {
+                l2.extend(w.describe());
+                l2.push(format!("フレーム長: {} bytes", self.wire_len()));
+                return vec![("L2 IEEE 802.11".into(), l2)];
+            }
         };
         let title = if let EtherPayload::Bpdu(b) = &self.payload {
             if b.vlan.is_some() {
@@ -524,7 +529,7 @@ impl EthernetFrame {
                     }
                 }
             }
-            EtherPayload::Wifi(w) => out.push(("L2 IEEE 802.11".into(), w.describe())),
+            EtherPayload::Wifi(_) => {}
             EtherPayload::Raw { ethertype: crate::lacp::ETHERTYPE_SLOW, data } => {
                 out.push(("L2 LACP".into(), crate::lacp::describe(data).unwrap_or_default()))
             }
@@ -540,6 +545,18 @@ impl EthernetFrame {
     // -----------------------------------------------------------------------
 
     pub fn encode(&self) -> Vec<u8> {
+        let mut b = self.encode_unpadded();
+        if !matches!(self.payload, EtherPayload::Wifi(_)) {
+            b.resize(b.len().max(60), 0);
+        }
+        b
+    }
+
+    /// Without the padding Ethernet needs.
+    pub(crate) fn encode_unpadded(&self) -> Vec<u8> {
+        if let EtherPayload::Wifi(w) = &self.payload {
+            return w.encode(self.dst, self.src);
+        }
         let mut b = Vec::with_capacity(64);
         b.extend_from_slice(&self.dst.0);
         b.extend_from_slice(&self.src.0);
@@ -580,17 +597,11 @@ impl EthernetFrame {
                 b.extend_from_slice(&0x86ddu16.to_be_bytes());
                 b.extend_from_slice(&ip.encode());
             }
-            EtherPayload::Wifi(w) => {
-                b.extend_from_slice(&crate::wifi::ETHERTYPE_WIFI.to_be_bytes());
-                b.extend_from_slice(&w.encode());
-            }
+            EtherPayload::Wifi(_) => unreachable!("handled above"),
             EtherPayload::Raw { ethertype, data } => {
                 b.extend_from_slice(&ethertype.to_be_bytes());
                 b.extend_from_slice(data);
             }
-        }
-        while b.len() < 60 {
-            b.push(0);
         }
         b
     }

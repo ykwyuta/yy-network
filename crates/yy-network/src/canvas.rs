@@ -50,7 +50,8 @@ fn wider_than_tall(net: &netsim_core::Network) -> bool {
 fn fit_view(app: &mut YyApp, rect: Rect) {
     let s = lock(&app.shared);
     let rot = app.rotate_view;
-    let mut it = s.net.devices.values().map(|d| if rot { pos2(d.pos[1], d.pos[0]) } else { pos2(d.pos[0], d.pos[1]) });
+    let walls = s.net.walls.iter().flat_map(|w| [w.a, w.b]);
+    let mut it = s.net.devices.values().map(|d| d.pos).chain(walls).map(|p| if rot { pos2(p[1], p[0]) } else { pos2(p[0], p[1]) });
     let Some(first) = it.next() else {
         app.zoom = 1.0;
         app.pan = vec2(0.0, 0.0);
@@ -236,6 +237,9 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             CanvasDrag { origin, pan, zoom, device, moved: false }
         });
     }
+    if app.tool == Tool::Wall && ui.input(|i| i.multi_touch().is_some()) {
+        app.canvas_drag = None; // zooming, not drawing
+    }
     let mut dragged = false;
     if let (Some(drag), Some(at)) = (&mut app.canvas_drag, release.or(cursor)) {
         // Preserve the grab point, including a complete drag delivered in
@@ -249,6 +253,20 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
                     let d = view.turn(delta) / drag.zoom;
                     dev.pos = [start[0] + d.x, start[1] + d.y];
                     app.selected = Selection::Device(id);
+                }
+            } else if app.tool == Tool::Wall {
+                if release.is_some() {
+                    // on the grid, and straight if it nearly is
+                    let snap = |p: Pos2| clicked_world(p).map(|v| (v / 10.0).round() * 10.0);
+                    let (a, mut b) = (snap(drag.origin), snap(at));
+                    for k in 0..2 {
+                        if (a[k] - b[k]).abs() <= 10.0 && (a[1 - k] - b[1 - k]).abs() > 30.0 {
+                            b[k] = a[k];
+                        }
+                    }
+                    if a != b {
+                        net.walls.push(netsim_core::wifi::Wall { a, b, material: app.wall });
+                    }
                 }
             } else {
                 app.pan = drag.pan + delta;
@@ -307,9 +325,16 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
                 } else if let Some(l) = hovered_link {
                     net.remove_link(l);
                     app.selected = Selection::None;
+                } else if let Some(p) = pointer {
+                    let near = |w: &netsim_core::wifi::Wall| dist_to_segment(p, to_screen(w.a), to_screen(w.b));
+                    let hit = (0..net.walls.len()).min_by(|a, b| near(&net.walls[*a]).total_cmp(&near(&net.walls[*b]))).filter(|i| near(&net.walls[*i]) < if touch { 20.0 } else { 8.0 });
+                    if let Some(i) = hit {
+                        net.walls.remove(i);
+                    }
                 }
                 app.edits.clear();
             }
+            Tool::Wall => {}
             Tool::Select => {
                 if let Some(pk) = hovered_packet {
                     app.selected_trace = Some(pk);
@@ -431,6 +456,10 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         }
     }
 
+    // the wall that is being drawn
+    if let (Tool::Wall, Some(drag), Some(p)) = (app.tool, app.canvas_drag.as_ref().filter(|d| d.moved), cursor) {
+        painter.line_segment([drag.origin, p], Stroke::new(5.0 * zoom.max(0.5), wall_color(app.wall).gamma_multiply(0.6)));
+    }
     // connect rubber band
     if let (Tool::Connect, Some(a), Some(p)) = (app.tool, app.connect_from, pointer) {
         if let Some(d) = net.devices.get(&a) {
@@ -559,7 +588,8 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             None => format!("接続元の機器を{click}"),
             Some(a) => format!("{} の接続先を{click}", net.devices.get(&a).map(|d| d.name.as_str()).unwrap_or("?")),
         }),
-        Tool::Delete => Some(format!("削除する機器/ケーブルを{click}")),
+        Tool::Delete => Some(format!("削除する機器/ケーブル/壁を{click}")),
+        Tool::Wall => Some(format!("ドラッグで壁を描く ({cancel})")),
         Tool::Select => None,
     };
     if let Some(h) = hint {
@@ -578,7 +608,31 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     if !s.running {
         painter.text(rect.right_top() + vec2(-12.0, 10.0), Align2::RIGHT_TOP, "⏸ 一時停止中", FontId::proportional(15.0), Color32::from_rgb(200, 80, 40));
     }
+    if app.tool == Tool::Wall {
+        egui::Area::new(egui::Id::unique("wall-material")).fixed_pos(rect.left_top() + vec2(10.0, 32.0)).constrain_to(rect).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.set_max_width(rect.width() - 40.0);
+                    for m in netsim_core::wifi::Material::ALL {
+                        let loss = m.loss(netsim_core::wifi::Band::Ghz5);
+                        ui.selectable_value(&mut app.wall, m, egui::RichText::new(format!("{} -{loss:.0}dB", m.name())).color(wall_color(m)));
+                    }
+                });
+            });
+        });
+    }
     device_menu(app, ui, &mut s.net);
+}
+
+fn wall_color(m: netsim_core::wifi::Material) -> Color32 {
+    use netsim_core::wifi::Material::*;
+    match m {
+        Glass => Color32::from_rgb(70, 160, 200),
+        Board => Color32::from_rgb(170, 150, 110),
+        Brick => Color32::from_rgb(180, 90, 60),
+        Concrete => Color32::from_rgb(110, 110, 120),
+        Metal => Color32::from_rgb(60, 70, 100),
+    }
 }
 
 /// The menu a long press on a device opens.
@@ -658,6 +712,7 @@ pub fn device_color(t: DeviceType) -> Color32 {
         DeviceType::VpnGateway => Color32::from_rgb(90, 80, 170),
         DeviceType::AccessPoint => Color32::from_rgb(30, 150, 210),
         DeviceType::WirelessController => Color32::from_rgb(20, 110, 170),
+        DeviceType::RadiusServer => Color32::from_rgb(130, 80, 150),
         DeviceType::Laptop | DeviceType::Smartphone => Color32::from_rgb(90, 140, 210),
     }
 }
@@ -689,6 +744,9 @@ fn draw_wireless(p: &egui::Painter, net: &netsim_core::Network, selected: Select
         Selection::Device(id) => net.devices.get(&id),
         _ => None,
     };
+    for w in &net.walls {
+        p.line_segment([to_screen(w.a), to_screen(w.b)], Stroke::new(5.0 * zoom.max(0.5), wall_color(w.material)));
+    }
     // the reach is of interest while placing access points and stations
     let all = chosen.is_some_and(|d| d.sta.is_some() || d.wlc.is_some());
     for d in net.devices.values() {
@@ -698,10 +756,26 @@ fn draw_wireless(p: &egui::Painter, net: &netsim_core::Network, selected: Select
         }
         for r in ap.radios.iter().filter(|r| r.enabled) {
             let blue = if r.band == wifi::Band::Ghz2 { Color32::from_rgb(30, 150, 210) } else { Color32::from_rgb(120, 90, 200) };
-            let radius = wifi::range(f32::from(r.power_dbm), r.band, wifi::JOIN) * zoom;
             let c = to_screen(d.pos);
-            p.circle(c, radius, blue.gamma_multiply(0.06), Stroke::new(1.2, blue.gamma_multiply(0.6)));
-            p.text(c + vec2(0.0, radius), Align2::CENTER_BOTTOM, r.band.name(), FontId::proportional(10.0 * ts), blue);
+            const RAYS: u32 = 240;
+            let edge: Vec<Pos2> = (0..RAYS).map(|k| {
+                let a = std::f32::consts::TAU * k as f32 / RAYS as f32;
+                let reach = net.reach(f32::from(r.power_dbm), r.band, wifi::JOIN, d.pos, a);
+                to_screen([d.pos[0] + reach * a.cos(), d.pos[1] + reach * a.sin()])
+            }).collect();
+            // (walls make it ragged: a fan around the access point)
+            let mut fan = egui::Mesh::default();
+            fan.colored_vertex(c, blue.gamma_multiply(0.08));
+            for e in &edge {
+                fan.colored_vertex(*e, blue.gamma_multiply(0.08));
+            }
+            for k in 0..RAYS {
+                fan.add_triangle(0, k + 1, (k + 1) % RAYS + 1);
+            }
+            p.add(Shape::mesh(fan));
+            let low = edge.iter().copied().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or(c);
+            p.add(Shape::closed_line(edge, Stroke::new(1.2, blue.gamma_multiply(0.6))));
+            p.text(low, Align2::CENTER_BOTTOM, r.band.name(), FontId::proportional(10.0 * ts), blue);
         }
     }
     for d in net.devices.values() {
@@ -788,7 +862,7 @@ fn draw_device(p: &egui::Painter, c: Pos2, r: f32, t: DeviceType, selected: bool
             }
             p.text(c + vec2(0.0, 0.05 * r), Align2::CENTER_CENTER, "WAN", FontId::proportional(0.45 * r), white);
         }
-        DeviceType::LoadBalancer | DeviceType::Proxy | DeviceType::Waf | DeviceType::Ips | DeviceType::VpnGateway | DeviceType::WirelessController => {
+        DeviceType::LoadBalancer | DeviceType::Proxy | DeviceType::Waf | DeviceType::Ips | DeviceType::VpnGateway | DeviceType::WirelessController | DeviceType::RadiusServer => {
             let rect = Rect::from_center_size(c, vec2(1.9 * r, 1.4 * r));
             p.rect_filled(rect, 5.0, col);
             p.rect_stroke(rect, 5.0, outline, StrokeKind::Outside);
@@ -817,6 +891,14 @@ fn draw_device(p: &egui::Painter, c: Pos2, r: f32, t: DeviceType, selected: bool
                     p.line_segment([o - vec2(1.4 * w, 0.0), o + vec2(1.4 * w, 0.0)], thin);
                     p.circle(o, 0.24 * r, col, thin);
                     p.line_segment([o + vec2(0.17, 0.17) * r, o + vec2(0.34, 0.34) * r], thin);
+                }
+                // a key
+                DeviceType::RadiusServer => {
+                    p.circle_stroke(o - vec2(0.3 * r, 0.0), 0.17 * r, thin);
+                    p.line_segment([o - vec2(0.13 * r, 0.0), o + vec2(0.5 * r, 0.0)], thin);
+                    for x in [0.3, 0.48] {
+                        p.line_segment([o + vec2(x * r, 0.0), o + vec2(x * r, 0.18 * r)], thin);
+                    }
                 }
                 // a padlock
                 DeviceType::VpnGateway => {
@@ -960,6 +1042,35 @@ mod tests {
         assert_eq!(lock(&shared).net.devices[&id].pos, [185.0, 180.0]);
         assert_eq!(app.selected, Selection::Device(id));
         assert_eq!(app.pan, egui::Vec2::ZERO);
+    }
+
+    #[test]
+    fn walls_are_drawn_and_deleted() {
+        let shared = Arc::new(Mutex::new(Shared { net: netsim_core::Network::new(), running: false, speed: 1.0, skip_idle: true, bridge_on: false }));
+        let ctx = egui::Context::default();
+        let mut app = YyApp::with_context(&ctx, shared.clone());
+        let panel = |app: &mut YyApp, events| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0))), events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| show(app, ui));
+            });
+            output.textures_delta.clear();
+        };
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        panel(&mut app, vec![]);
+        (app.tool, app.wall) = (Tool::Wall, netsim_core::wifi::Material::Brick);
+        let (a, b) = (pos2(203.0, 201.0), pos2(208.0, 398.0));
+        panel(&mut app, vec![egui::Event::PointerMoved(a), button(a, true)]);
+        panel(&mut app, vec![egui::Event::PointerMoved(b)]);
+        panel(&mut app, vec![button(b, false)]);
+        let walls = lock(&shared).net.walls.clone();
+        assert_eq!(walls, [netsim_core::wifi::Wall { a: [200.0, 200.0], b: [200.0, 400.0], material: netsim_core::wifi::Material::Brick }]);
+        assert_eq!(app.pan, egui::Vec2::ZERO);
+        app.tool = Tool::Delete;
+        let p = pos2(202.0, 300.0);
+        panel(&mut app, vec![egui::Event::PointerMoved(p), button(p, true)]);
+        panel(&mut app, vec![button(p, false)]);
+        assert!(lock(&shared).net.walls.is_empty());
     }
 
     #[test]

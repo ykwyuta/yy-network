@@ -23,6 +23,8 @@ enum Pending {
     Ping(DeviceId, String, u16),
     Trace(DeviceId, String),
     Http(DeviceId, String, u16, bool),
+    /// Web login of a guest network.
+    Portal(DeviceId, String, String),
     CopyCa,
     Lookup(DeviceId, String, &'static str),
     ClearArp(DeviceId),
@@ -221,6 +223,10 @@ fn device(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId) {
                 if let Err(e) = net.web_get(d, &format!("https://{host}:{port}/")) {
                     app.status = e;
                 }
+            }
+            Pending::Portal(d, user, password) => {
+                net.portal_login(d, &user, &password);
+                app.terminal.open(d);
             }
             Pending::CopyCa => match net.https_ca_pem() {
                 Ok(pem) => {
@@ -1189,6 +1195,25 @@ fn state(ui: &mut egui::Ui, net: &mut Network, id: DeviceId, pending: &mut Vec<P
 }
 
 fn actions(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, pending: &mut Vec<Pending>) {
+    if let Some(s) = net.waiting_portal(id) {
+        let (message, mode) = (s.portal.message.clone(), s.portal.mode);
+        ui.group(|ui| {
+            ui.label(RichText::new(format!("🔑 {} — Web ログインが必要です", message)).strong());
+            let form = mode != netsim_core::portal::PortalMode::Accept;
+            if form {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("ユーザー名");
+                    ui.add(egui::TextEdit::singleline(&mut app.portal.0).desired_width(90.0));
+                    ui.label("パスワード");
+                    ui.add(egui::TextEdit::singleline(&mut app.portal.1).desired_width(90.0));
+                });
+            }
+            if ui.button(if form { "ログイン" } else { "利用規約に同意して接続" }).clicked() {
+                pending.push(Pending::Portal(id, app.portal.0.trim().into(), app.portal.1.trim().into()));
+            }
+            ui.label(RichText::new("ブラウザの代わりに curl でログイン画面へ送ります。結果はターミナルに表示されます。").small().weak());
+        });
+    }
     let d = &net.devices[&id];
     if let Some(ip) = &d.ip {
         ui.label(RichText::new("ping / traceroute (ICMP)").strong());

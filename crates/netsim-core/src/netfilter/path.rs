@@ -129,15 +129,15 @@ impl Network {
             }
             let link = p.link.and_then(|l| self.links.get(&l));
             let cable = link.filter(|l| l.up && p.enabled).and_then(|l| l.other(dev, port));
-            let peers = if p.kind.cabled() { cable.into_iter().collect() } else { self.wireless_peers(dev, port) };
+            let peers = if p.kind.cabled() { cable.into_iter().map(|(d, p)| (d, p, tag)).collect() } else { self.wireless_peers(dev, port, tag) };
             if peers.is_empty() {
-                let why = if p.kind == PortKind::Radio { "AP に接続していない" } else { "リンクダウン" };
+                let why = if p.kind == PortKind::Radio { "AP に接続していないか、Web ログインがまだ" } else { "リンクダウン" };
                 if p.kind != PortKind::Virtual {
                     dead.get_or_insert_with(|| format!("{} の {} は{why}", self.devices[&dev].name, p.name));
                 }
                 continue;
             }
-            for (peer, pin) in peers {
+            for (peer, pin, tag) in peers {
             let Some(d) = self.devices.get(&peer).filter(|d| d.ports.get(pin).is_some_and(|p| p.enabled)) else { continue };
             let pin = d.logical_port(pin);
             let arrived = |iif: &str, physin: Option<String>, wire: Vec<String>| Arrival { device: peer, iif: Some(iif.into()), mac: i.mac, physin, wire, sec: None };

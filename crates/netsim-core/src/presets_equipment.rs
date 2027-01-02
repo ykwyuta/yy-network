@@ -16,7 +16,11 @@ use crate::tunnel::TunnelKind;
 use crate::vrrp::VrrpGroup;
 use crate::waf::WafConfig;
 use crate::wg::{WgPeer, WireGuard};
-use crate::wifi::{Profile, Security, Ssid};
+use crate::eap::{EapMethod, Login};
+use crate::nat::NatSide;
+use crate::portal::{Portal, PortalMode};
+use crate::radius::{RadiusMac, RadiusTarget, RadiusUser};
+use crate::wifi::{MacAuth, Material, Profile, Security, Ssid, Wall};
 use DeviceType::*;
 
 fn host(n: &mut Network, t: DeviceType, name: &str, at: (f32, f32), a: &str, gw: &str) -> DeviceId {
@@ -285,8 +289,101 @@ pub(crate) fn wireless() -> Network {
         (Smartphone, "来客スマホ", 680.0, "guest", "welcome123"),
     ] {
         let d = n.dev(t, name, x, 430.0);
-        n.devices.get_mut(&d).unwrap().sta.as_mut().unwrap().profiles = vec![Profile { ssid: ssid.into(), passphrase: pass.into() }];
+        n.devices.get_mut(&d).unwrap().sta.as_mut().unwrap().profiles = vec![Profile { ssid: ssid.into(), passphrase: pass.into(), ..Default::default() }];
     }
+    rapid(&mut n);
+    n
+}
+
+/// The network of a company on one floor: departments with their own VLAN,
+/// users known to a RADIUS server, guests, and walls.
+pub(crate) fn office() -> Network {
+    let mut n = Network::new();
+    let core = n.dev(L3Switch, "CORE", 480.0, 110.0);
+    for v in [10u16, 20, 30, 40] {
+        let mac = crate::MacAddr::generate(core, 0);
+        n.ip_mut(core).unwrap().ifaces.push(L3Iface::svi(v, mac));
+    }
+    for (i, v) in [1, 10, 20, 30, 40].into_iter().enumerate() {
+        n.addr(core, i, &format!("10.0.{v}.1/24"));
+        n.ip_mut(core).unwrap().dhcp_pools.push(DhcpPool {
+            iface: format!("Vlan{v}"), start: ip(&format!("10.0.{v}.100")), end: ip(&format!("10.0.{v}.199")), gateway: Some(ip(&format!("10.0.{v}.1"))), dns: None, lease_secs: 3600,
+        });
+    }
+    // the way out
+    let gw = n.dev(Router, "GW1", 300.0, 110.0);
+    n.addr(gw, 0, "203.0.113.1/24");
+    n.addr(gw, 1, "10.0.1.254/24");
+    n.link(gw, 1, core, 5);
+    let r = n.ip_mut(gw).unwrap();
+    r.ifaces[0].nat = NatSide::Outside;
+    r.ifaces[1].nat = NatSide::Inside;
+    r.routes.push(StaticRoute { dest: cidr("10.0.0.0/16"), next_hop: ip("10.0.1.1") });
+    n.ip_mut(core).unwrap().set_default_gateway(Some(ip("10.0.1.254")));
+    let www = host(&mut n, Server, "社外サイト", (130.0, 110.0), "203.0.113.80/24", "");
+    n.link(www, 0, gw, 0);
+    // guests may only go there
+    let c = n.ip_mut(core).unwrap();
+    let rules = crate::netfilter::parse::script(&c.firewall(), "iptables -A FORWARD -s 10.0.30.0/24 -d 10.0.0.0/8 -j DROP\niptables -A FORWARD -s 10.0.40.0/24 -d 10.0.20.0/24 -j DROP\n");
+    c.set_firewall(rules.host);
+    let sv = host(&mut n, Server, "業務サーバ", (640.0, 60.0), "10.0.1.80/24", "10.0.1.1");
+    n.link(sv, 0, core, 7);
+    let printer = n.dev(Laptop, "無線プリンタ", 800.0, 440.0);
+    let mac = n.devices[&printer].ports[1].mac;
+    for (k, a) in ["10.0.1.11", "10.0.1.12"].into_iter().enumerate() {
+        let d = host(&mut n, RadiusServer, &format!("AUTH{}", k + 1), (780.0 + 100.0 * k as f32, 110.0), &format!("{a}/24"), "10.0.1.1");
+        n.link(d, 0, core, 3 + k);
+        let user = |name: &str, password: &str, vlan| RadiusUser { name: name.into(), password: password.into(), vlan, ..Default::default() };
+        let conf = &mut n.ip_mut(d).unwrap().radius;
+        conf.users = vec![user("tanaka", "eigyo-2024", Some(10)), user("suzuki", "kaihatsu-2024", Some(20))];
+        conf.macs = vec![RadiusMac { mac, vlan: Some(40), note: "プリンタ".into() }];
+    }
+    let desk = n.dev(Pc, "受付PC", 130.0, 440.0);
+    n.ip_mut(desk).unwrap().ifaces[0].dhcp_client = true;
+    n.link(desk, 0, core, 2);
+    n.devices.get_mut(&core).unwrap().switch.as_mut().unwrap().modes[2] = PortMode::Access { vlan: 10 };
+    let ssids = vec![
+        Ssid { name: "corp".into(), security: Security::Wpa2Enterprise, vlan: 10, fast_roaming: true, ..Default::default() },
+        Ssid { name: "iot".into(), passphrase: "kiki-dake".into(), vlan: 40, mac_auth: MacAuth::Radius, ..Default::default() },
+        Ssid {
+            name: "guest".into(), security: Security::Open, vlan: 30, isolation: true,
+            portal: Portal { enabled: true, mode: PortalMode::Local, users: vec!["guest:welcome".into()], ..Default::default() },
+            ..Default::default()
+        },
+    ];
+    for (k, x) in [300.0, 660.0].into_iter().enumerate() {
+        let ap = n.dev(AccessPoint, &format!("AP{}", k + 1), x, 270.0);
+        n.link(ap, 0, core, k);
+        trunk(&mut n, core, k);
+        trunk(&mut n, ap, 0);
+        let a = n.devices.get_mut(&ap).unwrap().ap.as_mut().unwrap();
+        a.ssids.clone_from(&ssids);
+        a.radius = ["10.0.1.11", "10.0.1.12"].map(|s| RadiusTarget { server: ip(s), secret: "radius-secret".into() }).into();
+    }
+    let login = |method, user: &str, password: &str| Login { method, user: user.into(), password: password.into(), verify: true };
+    let mut joins = vec![(printer, Profile { ssid: "iot".into(), passphrase: "kiki-dake".into(), ..Default::default() })];
+    for (t, name, x, y, ssid, login) in [
+        (Laptop, "営業 田中のPC", 250.0, 440.0, "corp", login(EapMethod::Peap, "tanaka", "eigyo-2024")),
+        (Laptop, "開発 鈴木のPC", 400.0, 400.0, "corp", login(EapMethod::Tls, "suzuki", "")),
+        (Smartphone, "来客スマホ", 620.0, 440.0, "guest", Login::default()),
+    ] {
+        joins.push((n.dev(t, name, x, y), Profile { ssid: ssid.into(), login, ..Default::default() }));
+    }
+    for (d, p) in joins {
+        n.devices.get_mut(&d).unwrap().sta.as_mut().unwrap().profiles = vec![p];
+    }
+    let wall = |a: [f32; 2], b: [f32; 2], material| Wall { a, b, material };
+    use Material::*;
+    n.walls = vec![
+        wall([70.0, 200.0], [890.0, 200.0], Concrete),
+        wall([890.0, 200.0], [890.0, 520.0], Concrete),
+        wall([890.0, 520.0], [70.0, 520.0], Glass),
+        wall([70.0, 520.0], [70.0, 200.0], Concrete),
+        // (with a door)
+        wall([500.0, 200.0], [500.0, 330.0], Brick),
+        wall([500.0, 390.0], [500.0, 520.0], Brick),
+        wall([500.0, 360.0], [690.0, 360.0], Board),
+    ];
     rapid(&mut n);
     n
 }

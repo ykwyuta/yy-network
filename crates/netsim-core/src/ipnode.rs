@@ -252,6 +252,9 @@ pub struct IpRuntime {
     pub tunnel: crate::tunnel::TunnelRuntime,
     /// CAPWAP messages for the wireless part: (from, port, data).
     pub(crate) capwap: Vec<(Ipv4Addr, u16, Vec<u8>)>,
+    pub radius: crate::radius::RadiusRuntime,
+    /// Messages between access points: (from, data).
+    pub(crate) ap_peers: Vec<(MacAddr, Vec<u8>)>,
     pub wg: crate::wg::WgRuntime,
     pub(crate) ipsec: crate::ipsec::IpsecRuntime,
     pub(crate) tftp: Vec<crate::tftp::Transfer>,
@@ -300,6 +303,9 @@ pub struct IpNode {
     /// The device speaks CAPWAP.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) capwap: bool,
+    /// RADIUS server.
+    #[serde(default, skip_serializing_if = "crate::radius::RadiusServer::is_default")]
+    pub radius: crate::radius::RadiusServer,
     /// Forward proxy.
     #[serde(default, skip_serializing_if = "crate::proxy::ProxyConfig::is_default")]
     pub proxy: crate::proxy::ProxyConfig,
@@ -451,6 +457,9 @@ impl IpNode {
         ];
         let mut v: Vec<(u8, u16)> = tcp.into_iter().filter(|x| x.0).map(|x| (PROTO_TCP, x.1)).collect();
         v.extend([(s.echo, 7), (s.dns, 53), (s.tftp, 69)].into_iter().filter(|x| x.0).map(|x| (PROTO_UDP, x.1)));
+        if self.radius.enabled {
+            v.extend([(PROTO_UDP, crate::radius::AUTH_PORT), (PROTO_UDP, crate::radius::ACCT_PORT)]);
+        }
         v.extend(self.rt.ftp.ports().map(|p| (PROTO_TCP, p)));
         v.extend(self.proxy_ports());
         if self.ipsec.iter().any(|c| c.enabled) {
@@ -558,6 +567,11 @@ impl IpNode {
             EtherPayload::Ipv4(p) => self.handle_ip(ctx, ifx, p, frame.src, pkttype),
             EtherPayload::Bpdu(_) => ctx.log(Layer::L2, "STP BPDU はスイッチ用 → ホスト/ルータは無視".to_string()),
             EtherPayload::Wifi(_) | EtherPayload::Raw { ethertype: crate::wifi::ETHERTYPE_UPDATE, .. } => {}
+            EtherPayload::Raw { ethertype: crate::wifi::ETHERTYPE_AP, data } => {
+                if self.capwap {
+                    self.rt.ap_peers.push((frame.src, data));
+                }
+            }
             EtherPayload::Raw { ethertype, .. } => {
                 ctx.log(Layer::L2, format!("未対応のEtherType 0x{ethertype:04x} → 破棄"))
             }
@@ -1066,7 +1080,7 @@ impl IpNode {
                 if self.rip_input(ctx, ifx, &p, u) {
                     return;
                 }
-                if !bcast && (self.tftp_input(ctx, &p, u) || self.ipsec_udp(ctx, ifx, &p, u) || self.wg_input(ctx, &p, u) || self.vxlan_input(ctx, &p, u) || self.capwap_input(&p, u)) {
+                if !bcast && (self.tftp_input(ctx, &p, u) || self.ipsec_udp(ctx, ifx, &p, u) || self.wg_input(ctx, &p, u) || self.vxlan_input(ctx, &p, u) || self.capwap_input(&p, u) || self.radius_input(ctx, &p, u)) {
                     return;
                 }
                 if !bcast && self.dns_udp_input(ctx, &p, u) {

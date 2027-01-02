@@ -802,7 +802,10 @@ fn vxlan_stretches_a_network() {
 // ---------------------------------------------------------------------------
 
 use netsim_core::ipnode::{DhcpPool, L3Iface};
-use netsim_core::wifi::{Phase, Profile, Security, Ssid};
+use netsim_core::eap::{EapMethod, Login};
+use netsim_core::portal::{Portal, PortalMode};
+use netsim_core::radius::{RadiusMac, RadiusTarget, RadiusUser};
+use netsim_core::wifi::{Band, MacAuth, Material, Phase, Profile, Security, Ssid, Wall};
 
 /// L3SW (10.0.1.1 in VLAN 1, 10.0.10.1, 10.0.20.1, DHCP everywhere) with a
 /// server and `n` access points on trunks, 28 m apart.
@@ -837,7 +840,7 @@ fn campus(aps: usize) -> (Network, DeviceId, DeviceId, Vec<DeviceId>) {
 
 fn phone(n: &mut Network, x: f32, ssid: &str, pass: &str) -> DeviceId {
     let p = n.add_device(DeviceType::Smartphone, [x, 20.0]);
-    n.devices.get_mut(&p).unwrap().sta.as_mut().unwrap().profiles = vec![Profile { ssid: ssid.into(), passphrase: pass.into() }];
+    n.devices.get_mut(&p).unwrap().sta.as_mut().unwrap().profiles = vec![Profile { ssid: ssid.into(), passphrase: pass.into(), ..Default::default() }];
     p
 }
 
@@ -978,6 +981,266 @@ fn controller_runs_the_access_points() {
     }
 }
 
+/// RADIUS server with users at 10.0.1.20.
+fn radius(n: &mut Network, core: DeviceId, port: usize, a: &str) -> DeviceId {
+    let r = host(n, DeviceType::RadiusServer, &format!("AUTH{port}"), a, "10.0.1.1");
+    n.connect((r, 0), (core, port)).unwrap();
+    let user = |name: &str, vlan| RadiusUser { name: name.into(), password: format!("{name}-pw"), vlan, ..Default::default() };
+    n.ip_mut(r).unwrap().radius.users = vec![user("alice", Some(10)), user("bob", Some(20)), user("carol", None)];
+    r
+}
+
+fn ap_of(n: &mut Network, a: DeviceId) -> &mut netsim_core::wifi::AccessPoint {
+    n.devices.get_mut(&a).unwrap().ap.as_mut().unwrap()
+}
+
+fn login(n: &mut Network, x: f32, method: EapMethod, user: &str, password: &str) -> DeviceId {
+    let p = phone(n, x, "corp", "");
+    n.devices.get_mut(&p).unwrap().sta.as_mut().unwrap().profiles[0].login = Login { method, user: user.into(), password: password.into(), verify: true };
+    p
+}
+
+fn corp(n: &mut Network, aps: &[DeviceId], s: Ssid, servers: &[&str]) {
+    for a in aps {
+        let ap = ap_of(n, *a);
+        ap.ssids = vec![Ssid { name: "corp".into(), ..s.clone() }];
+        ap.radius = servers.iter().map(|s| RadiusTarget { server: ip4(s), secret: "radius-secret".into() }).collect();
+    }
+}
+
+fn logged(n: &Network, d: DeviceId, text: &str) -> usize {
+    n.devices[&d].ip.as_ref().unwrap().rt.radius.log.iter().filter(|l| l.1.contains(text)).count()
+}
+
+#[test]
+fn users_log_in_and_get_their_vlan() {
+    for central in [false, true] {
+        let (mut n, core, sv, aps) = campus(1);
+        let r = radius(&mut n, core, 6, "10.0.1.20/24");
+        let net = Ssid { security: Security::Wpa2Enterprise, vlan: 1, central, ..Default::default() };
+        // (the first server does not exist)
+        corp(&mut n, &aps, net.clone(), &["10.0.1.99", "10.0.1.20"]);
+        let mut wlc = None;
+        if central {
+            let w = add(&mut n, DeviceType::WirelessController, "WLC");
+            addr(&mut n, w, 0, "10.0.1.5/24");
+            n.connect((w, 0), (core, 5)).unwrap();
+            for (d, p) in [(core, 5), (w, 0)] {
+                n.devices.get_mut(&d).unwrap().switch.as_mut().unwrap().modes[p] = PortMode::Trunk { native: 1, allowed: vec![] };
+            }
+            let c = n.devices.get_mut(&w).unwrap().wlc.as_mut().unwrap();
+            c.ssids = vec![Ssid { name: "corp".into(), ..net }];
+            c.radius = vec![RadiusTarget { server: ip4("10.0.1.20"), secret: "radius-secret".into() }];
+            ap_of(&mut n, aps[0]).controller = Some(ip4("10.0.1.5"));
+            wlc = Some(w);
+        }
+        let alice = login(&mut n, 50.0, EapMethod::Peap, "alice", "alice-pw");
+        let bob = login(&mut n, 60.0, EapMethod::Tls, "bob", "");
+        let carol = login(&mut n, 70.0, EapMethod::Peap, "carol", "carol-pw");
+        let wrong = login(&mut n, 80.0, EapMethod::Peap, "alice", "guess");
+        let nobody = login(&mut n, 90.0, EapMethod::Tls, "mallory", "");
+        run(&mut n, 70_000);
+        let all = format!("{}{}{}", wifi(&n, aps[0]), sh(&mut n, r, "show radius"), wlc.map_or(String::new(), |w| wifi(&n, w)));
+        for (d, net) in [(alice, "10.0.10."), (bob, "10.0.20."), (carol, "10.0.1.")] {
+            assert!(my_ip(&n, d).starts_with(net), "central={central} {}\n{all}", wifi(&n, d));
+            assert!(pings(&mut n, d, "10.0.1.10"), "{}", wifi(&n, d));
+            let a = my_ip(&n, d);
+            assert!(path(&n, sv, &a).works, "{}", path(&n, sv, &a).summary);
+            assert!(path(&n, d, "10.0.1.10").works);
+        }
+        assert!(wifi(&n, wrong).contains("パスワードが違う"), "{}", wifi(&n, wrong));
+        assert!(!n.devices[&wrong].wifi_connected() && !n.devices[&nobody].wifi_connected(), "{all}");
+        let b = my_ip(&n, bob);
+        assert!(pings(&mut n, alice, &b), "routed between the VLANs");
+        assert_eq!(n.ip_mut(r).unwrap().rt.radius.online.len(), 3, "{all}");
+        // switching off ends the session
+        n.devices.get_mut(&bob).unwrap().sta.as_mut().unwrap().enabled = false;
+        run(&mut n, 1000);
+        assert_eq!(logged(&n, r, "利用終了 bob"), 1);
+        assert!(n.rt.trace.iter().any(|t| t.frame.summary().contains("RADIUS")));
+    }
+}
+
+#[test]
+fn stations_do_not_trust_a_false_radius_server() {
+    let (mut n, core, _, aps) = campus(1);
+    let r = radius(&mut n, core, 6, "10.0.1.20/24");
+    n.ip_mut(r).unwrap().radius.trusted = false;
+    corp(&mut n, &aps, Ssid { security: Security::Wpa3Enterprise, vlan: 10, ..Default::default() }, &["10.0.1.20"]);
+    let p = login(&mut n, 50.0, EapMethod::Peap, "alice", "alice-pw");
+    run(&mut n, 50_000);
+    assert!(!n.devices[&p].wifi_connected() && wifi(&n, p).contains("証明書"), "{}", wifi(&n, p));
+    n.devices.get_mut(&p).unwrap().sta.as_mut().unwrap().profiles[0].login.verify = false;
+    run(&mut n, 20_000);
+    assert!(pings(&mut n, p, "10.0.1.10"), "{}", wifi(&n, p));
+    // another secret: the server does not answer
+    ap_of(&mut n, aps[0]).radius[0].secret = "typo".into();
+    n.devices.get_mut(&p).unwrap().sta.as_mut().unwrap().enabled = false;
+    run(&mut n, 1000);
+    n.devices.get_mut(&p).unwrap().sta.as_mut().unwrap().enabled = true;
+    run(&mut n, 15_000);
+    assert!(!n.devices[&p].wifi_connected() && logged(&n, r, "共有鍵の不一致") > 0, "{}", wifi(&n, aps[0]));
+}
+
+#[test]
+fn old_and_new_devices_share_a_network() {
+    use netsim_core::dot11crypt::Akm;
+    let (mut n, _, _, aps) = campus(1);
+    corp(&mut n, &aps, Ssid { security: Security::Wpa2Wpa3, passphrase: "both-of-them".into(), vlan: 10, ..Default::default() }, &[]);
+    let new = phone(&mut n, 50.0, "corp", "both-of-them");
+    let old = phone(&mut n, 60.0, "corp", "both-of-them");
+    n.devices.get_mut(&old).unwrap().sta.as_mut().unwrap().wpa3 = false;
+    run(&mut n, 50_000);
+    let akm = |n: &Network, d: DeviceId| n.devices[&d].sta.as_ref().unwrap().rt.akm;
+    assert_eq!((akm(&n, new), akm(&n, old)), (Akm::Sae, Akm::Psk));
+    let a = my_ip(&n, new);
+    assert!(pings(&mut n, old, &a), "{}", wifi(&n, old));
+    ap_of(&mut n, aps[0]).ssids[0].security = Security::Wpa3;
+    run(&mut n, 10_000);
+    assert!(wifi(&n, old).contains("対応していない"), "{}", wifi(&n, old));
+    assert!(n.devices[&new].wifi_connected() && !n.devices[&old].wifi_connected(), "{}", wifi(&n, new));
+    ap_of(&mut n, aps[0]).ssids[0].security = Security::Owe;
+    run(&mut n, 10_000);
+    assert!(akm(&n, new) == Akm::Owe && pings(&mut n, new, "10.0.1.10"), "{}", wifi(&n, new));
+}
+
+#[test]
+fn fast_roaming_needs_no_new_login() {
+    for (security, fast) in [(Security::Wpa2Enterprise, true), (Security::Wpa3Enterprise, false), (Security::Wpa2, true), (Security::Wpa3, true)] {
+        let (mut n, core, sv, aps) = campus(2);
+        let r = radius(&mut n, core, 6, "10.0.1.20/24");
+        corp(&mut n, &aps, Ssid { security, fast_roaming: fast, passphrase: "password1".into(), vlan: 1, ..Default::default() }, &["10.0.1.20"]);
+        let p = login(&mut n, 20.0, EapMethod::Peap, "alice", "alice-pw");
+        n.devices.get_mut(&p).unwrap().sta.as_mut().unwrap().profiles[0].passphrase = "password1".into();
+        run(&mut n, 50_000);
+        let ip = my_ip(&n, p);
+        let state = |n: &Network| {
+            let s = &n.devices[&p].sta.as_ref().unwrap().rt;
+            (s.bssid, s.quick, s.took)
+        };
+        let (first, _, full) = state(&n);
+        let go = |n: &mut Network, x: f32| {
+            n.devices.get_mut(&p).unwrap().pos[0] = x;
+            run(n, 4000);
+            state(n)
+        };
+        let (second, quick, took) = go(&mut n, 280.0);
+        let text = format!("{security:?} {}\n{}", wifi(&n, p), wifi(&n, aps[1]));
+        assert!(first != second && quick == fast, "{text}");
+        if fast {
+            assert!(took < 15 * MS, "{took} {full} {text}");
+        }
+        assert!(pings(&mut n, sv, &ip), "{text}");
+        assert_eq!(my_ip(&n, p), ip);
+        // and back: the first access point remembers us in any case
+        let (third, quick, _) = go(&mut n, 0.0);
+        assert!(third == first && quick, "{security:?} {}", wifi(&n, p));
+        assert!(pings(&mut n, sv, &ip));
+        if security.enterprise() {
+            assert_eq!(logged(&n, r, "許可"), if fast { 1 } else { 2 }, "{}", sh(&mut n, r, "show radius"));
+        }
+    }
+}
+
+#[test]
+fn guests_log_in_on_a_web_page() {
+    let (mut n, core, _, aps) = campus(2);
+    radius(&mut n, core, 6, "10.0.1.20/24");
+    let portal = Portal { enabled: true, mode: PortalMode::Local, users: vec!["guest:tea".into()], minutes: 1, ..Default::default() };
+    corp(&mut n, &aps, Ssid { security: Security::Open, vlan: 20, portal, ..Default::default() }, &["10.0.1.20"]);
+    let p = phone(&mut n, 20.0, "corp", "");
+    run(&mut n, 50_000);
+    assert!(my_ip(&n, p).starts_with("10.0.20."), "{}", wifi(&n, p));
+    assert!(!pings(&mut n, p, "10.0.1.10"));
+    assert!(!path(&n, p, "10.0.1.10").works);
+    let first = sh(&mut n, p, "curl -i http://10.0.1.10/");
+    assert!(first.contains("302") && first.contains("http://192.0.2.1/login"), "{first}");
+    assert!(sh(&mut n, p, "curl http://192.0.2.1/login").contains("name=password"));
+    assert!(sh(&mut n, p, "curl -d user=guest&password=coffee http://192.0.2.1/login").contains("違います"));
+    assert!(!pings(&mut n, p, "10.0.1.10"));
+    assert!(sh(&mut n, p, "curl -d user=guest&password=tea http://192.0.2.1/login").contains("ログインしました"));
+    assert!(pings(&mut n, p, "10.0.1.10"), "{}", wifi(&n, aps[0]));
+    assert!(path(&n, p, "10.0.1.10").works);
+    assert!(sh(&mut n, p, "curl http://10.0.1.10/").contains("SV"));
+    // the next access point knows
+    n.devices.get_mut(&p).unwrap().pos[0] = 280.0;
+    run(&mut n, 5000);
+    assert!(pings(&mut n, p, "10.0.1.10"), "{}", wifi(&n, aps[1]));
+    run(&mut n, 60_000);
+    assert!(!pings(&mut n, p, "10.0.1.10"), "time is up");
+    for a in &aps {
+        ap_of(&mut n, *a).ssids[0].portal.mode = PortalMode::Radius;
+    }
+    run(&mut n, 8000);
+    assert!(sh(&mut n, p, "curl -d user=carol&password=carol-pw http://192.0.2.1/login").contains("ログインしました"), "{}", wifi(&n, aps[1]));
+    assert!(pings(&mut n, p, "10.0.1.10"));
+}
+
+#[test]
+fn only_known_devices_may_connect() {
+    let (mut n, core, _, aps) = campus(1);
+    let r = radius(&mut n, core, 6, "10.0.1.20/24");
+    let p = phone(&mut n, 20.0, "corp", "password1");
+    let q = phone(&mut n, 30.0, "corp", "password1");
+    let mac = n.devices[&p].ports[0].mac;
+    let net = Ssid { passphrase: "password1".into(), vlan: 1, mac_auth: MacAuth::List, macs: vec![mac], ..Default::default() };
+    corp(&mut n, &aps, net, &["10.0.1.20"]);
+    run(&mut n, 50_000);
+    assert!(n.devices[&p].wifi_connected() && !n.devices[&q].wifi_connected(), "{}", wifi(&n, aps[0]));
+    assert!(wifi(&n, q).contains("許可されていない"), "{}", wifi(&n, q));
+    ap_of(&mut n, aps[0]).ssids[0].mac_auth = MacAuth::Radius;
+    let other = n.devices[&q].ports[0].mac;
+    n.ip_mut(r).unwrap().radius.macs = vec![RadiusMac { mac: other, vlan: Some(20), note: "printer".into() }];
+    run(&mut n, 20_000);
+    assert!(!n.devices[&p].wifi_connected() && my_ip(&n, q).starts_with("10.0.20."), "{}\n{}", wifi(&n, aps[0]), wifi(&n, q));
+}
+
+#[test]
+fn isolation_holds_between_access_points() {
+    let (mut n, _, _, aps) = campus(2);
+    let a = phone(&mut n, 0.0, "guest", "");
+    let b = phone(&mut n, 280.0, "guest", "");
+    run(&mut n, 50_000);
+    let to = my_ip(&n, b);
+    assert!(to.starts_with("10.0.20.") && pings(&mut n, b, "10.0.1.10"));
+    assert!(!pings(&mut n, a, &to));
+    for x in aps {
+        ap_of(&mut n, x).ssids[1].isolation = false;
+    }
+    run(&mut n, 10_000);
+    assert!(pings(&mut n, a, &to), "{}", wifi(&n, a));
+}
+
+#[test]
+fn walls_and_hidden_stations() {
+    let (mut n, _, _, aps) = campus(1);
+    let (ap, left) = (n.devices[&aps[0]].pos, [-150.0, 0.0]);
+    let level = |n: &Network| n.signal(17.0, Band::Ghz5, left, ap);
+    let free = level(&n);
+    n.walls.push(Wall { a: [-100.0, -400.0], b: [-100.0, 400.0], material: Material::Concrete });
+    assert_eq!(level(&n), free - 20.0);
+    // the wall does not reach this far
+    assert_eq!(n.signal(17.0, Band::Ghz5, [-150.0, 900.0], [0.0, 900.0]), n.signal(17.0, Band::Ghz5, [0.0, 0.0], [150.0, 0.0]));
+    assert_eq!(Network::from_json(&n.to_json()).unwrap().walls.len(), 1);
+    // two that hear the access point, but not each other
+    n.walls = vec![Wall { a: [0.0, 10.0], b: [0.0, 400.0], material: Material::Metal }, Wall { a: [1.0, 10.0], b: [1.0, 400.0], material: Material::Metal }];
+    let a = phone(&mut n, -120.0, "office", "secret-123");
+    let b = phone(&mut n, 120.0, "office", "secret-123");
+    for d in [a, b] {
+        n.devices.get_mut(&d).unwrap().pos[1] = 80.0;
+    }
+    run(&mut n, 50_000);
+    assert!(n.devices[&a].wifi_connected() && n.devices[&b].wifi_connected());
+    let before = n.rt.collisions;
+    for _ in 0..20 {
+        n.terminal_command(a, "ping 10.0.1.10");
+        n.terminal_command(b, "ping 10.0.1.10");
+        run(&mut n, 1000);
+    }
+    assert!(n.rt.collisions > before, "both talk at the same time");
+    assert!(pings(&mut n, a, "10.0.1.10") && pings(&mut n, b, "10.0.1.10"), "sent again");
+}
+
 /// A preset after `secs`, as it comes from a file.
 fn preset(name: &str, secs: u64) -> Network {
     let mut n = Network::from_json(&netsim_core::presets::build(name).to_json()).unwrap();
@@ -1004,6 +1267,37 @@ fn presets_work() {
     cut(&mut n, r1, false);
     run(&mut n, 5000);
     reaches(&mut n, "PC1", "10.0.0.80");
+
+    let mut n = preset("office", 20);
+    for (d, net) in [("営業 田中のPC", "10.0.10."), ("開発 鈴木のPC", "10.0.20."), ("無線プリンタ", "10.0.40."), ("来客スマホ", "10.0.30."), ("受付PC", "10.0.10.")] {
+        let id = n.device_by_name(d).unwrap();
+        assert!(my_ip(&n, id).starts_with(net), "{d} {}", if n.devices[&id].sta.is_some() { wifi(&n, id) } else { my_ip(&n, id) });
+    }
+    reaches(&mut n, "営業 田中のPC", "10.0.1.80");
+    reaches(&mut n, "開発 鈴木のPC", "203.0.113.80");
+    let guest = n.device_by_name("来客スマホ").unwrap();
+    assert!(n.waiting_portal(guest).is_some() && !pings(&mut n, guest, "203.0.113.80"));
+    assert!(on(&mut n, "来客スマホ", "curl -d user=guest&password=welcome http://192.0.2.1/login").contains("ログインしました"));
+    assert!(n.waiting_portal(guest).is_none());
+    reaches(&mut n, "来客スマホ", "203.0.113.80");
+    assert!(!pings(&mut n, guest, "10.0.1.80"));
+    // the first RADIUS server fails
+    let auth = n.device_by_name("AUTH1").unwrap();
+    cut(&mut n, auth, false);
+    let tanaka = n.device_by_name("営業 田中のPC").unwrap();
+    for on in [false, true] {
+        n.devices.get_mut(&tanaka).unwrap().sta.as_mut().unwrap().enabled = on;
+        run(&mut n, 8000);
+    }
+    reaches(&mut n, "営業 田中のPC", "10.0.1.80");
+    // what the picture shows is what the radio does
+    let ap = n.devices[&n.device_by_name("AP1").unwrap()].pos;
+    for k in 0..36 {
+        let a = k as f32 / 36.0 * std::f32::consts::TAU;
+        let r = n.reach(17.0, Band::Ghz5, -75.0, ap, a);
+        let at = |r: f32| n.signal(17.0, Band::Ghz5, ap, [ap[0] + r * a.cos(), ap[1] + r * a.sin()]);
+        assert!(at(r * 0.99) >= -75.1 && at(r * 1.01) <= -74.9, "{k}: {r} {} {}", at(r * 0.99), at(r * 1.01));
+    }
 
     let mut n = preset("lb", 40);
     let got: std::collections::BTreeSet<String> = (0..3).map(|_| who(&on(&mut n, "PC1", "curl http://10.0.0.100/"))).collect();
