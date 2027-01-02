@@ -7,6 +7,7 @@ mod canvas;
 mod equipment;
 pub mod files;
 mod inspector;
+mod join;
 mod iptables;
 mod lab;
 mod labels;
@@ -74,9 +75,18 @@ pub fn lock(s: &SharedRef) -> std::sync::MutexGuard<'_, Shared> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The time of the real world in milliseconds since 1970.
+fn unix_ms() -> i64 {
+    #[cfg(target_arch = "wasm32")]
+    return js_sys::Date::now() as i64;
+    #[cfg(not(target_arch = "wasm32"))]
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
 /// Advance the simulation by `dt` real seconds.
 pub fn step_sim(s: &mut Shared, dt: f64) {
     let dt = dt.clamp(0.0, 0.25);
+    s.net.set_real_time(unix_ms());
     if s.running {
         let busy = s.net.pending_events() > 0;
         let speed = if busy || !s.skip_idle { s.speed } else { s.speed.max(1.0) };
@@ -117,6 +127,7 @@ pub fn spawn_sim_thread(shared: SharedRef) {
                 // a lagging simulation catches up over later slices instead
                 // of blocking the GUI (at most 250 ms behind)
                 let sim_time = s.net.rt.now;
+                s.net.set_real_time(unix_ms());
                 if sim_time < previous_time || !s.running {
                     target = sim_time;
                 }

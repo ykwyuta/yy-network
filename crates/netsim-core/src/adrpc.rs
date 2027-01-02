@@ -832,7 +832,7 @@ impl IpNode {
                         need(r.take(12))?;
                     }
                     match back {
-                        Some(b) => _ = w.ptr(move |w| _ = put_back(w, Some(b))),
+                        Some(b) => _ = w.ptr(move |w| put_back(w, Some(b))),
                         None => _ = w.null(),
                     }
                     w.end();
@@ -1247,7 +1247,7 @@ impl IpNode {
                 let (y, m, d, h, min, s) = crate::manage::civil(t);
                 w.ptr(move |w| {
                     let day = (t.div_euclid(86400) + 4).rem_euclid(7) as u32;
-                    for v in [t as u32, 0, h as u32, min as u32, s as u32, 0, 0, 310, d as u32, m as u32, y as u32, day] {
+                    for v in [t as u32, 0, h, min, s, 0, 0, 310, d, m, y as u32, day] {
                         w.u32(v);
                     }
                 });

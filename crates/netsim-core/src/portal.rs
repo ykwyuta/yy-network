@@ -162,7 +162,7 @@ impl PortalRuntime {
         let EtherPayload::Ipv4(p) = &f.payload else { return out };
         let IpPayload::Tcp(t) = &p.payload else { return out };
         let k = key(p, t);
-        if !self.conns.contains_key(&(sta, k)) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.conns.entry((sta, k)) {
             if !t.flags.has(TcpFlags::SYN) || t.flags.has(TcpFlags::ACK) || t.dst_port != 80 {
                 if let Some(r) = crate::tcp::reset_for(t) {
                     let c = Conn { tcp: TcpConn::accept(k, iss, t, now, 1400).0, input: vec![], gateway: f.dst };
@@ -173,7 +173,7 @@ impl PortalRuntime {
             let (tcp, answer) = TcpConn::accept(k, iss, t, now, 1400);
             let c = Conn { tcp, input: vec![], gateway: f.dst };
             Self::wrap(&mut out, sta, &c, vec![answer]);
-            self.conns.insert((sta, k), c);
+            e.insert(c);
             return out;
         }
         let c = self.conns.get_mut(&(sta, k)).unwrap();

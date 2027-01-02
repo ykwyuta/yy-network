@@ -66,7 +66,7 @@
   OSPF の Full 隣接数を確認できます (PVST+ では「表示」メニューで表示する VLAN を選べます)。
 * **pcapng 書き出し**: キャプチャを Wireshark で開けます (チェックサムも正しく計算しています)。無線のフレームも 802.11 として解析され、Wireshark に SSID のパスワードを登録すると WPA2-Personal の通信を復号できます。
 * **保存 / 読み込み**: トポロジと設定を JSON で保存。
-* **サンプル**: NAT + 外部公開 (+ DNS) / 社内 LAN 有線編 (ドメイン・共有・印刷・メール・IP 電話・監視) / 基本 LAN / ルーティング / VLAN / L3 スイッチ + ファイアウォール /
+* **サンプル**: NAT + 外部公開 (+ DNS) / 社内 LAN 有線編 (ドメイン・共有・印刷・メール・IP 電話・監視) / 実機のドメイン参加 / 基本 LAN / ルーティング / VLAN / L3 スイッチ + ファイアウォール /
   ハブとスイッチの比較 / STP (ループのあるスイッチ網) / Rapid-PVST+ (VLAN ごとの負荷分散) /
   MSTP / OSPF (4 台のルータのリング) / OSPF マルチエリア (DR/BDR・ABR・外部経路) /
   OSPF 仮想リンク / RIPv2 / BGP-4 / iptables (LAN・DMZ・WAN を分ける Linux ルータ) / Web (HTTP・HTTPS・ターミナル) /
@@ -265,6 +265,21 @@ try {
 }
 ```
 
+### 実機の Windows PC を仮想のドメインに参加させる
+
+本物の Windows PC (Pro / Enterprise / Education) を WireGuard で仮想ネットワークにつなぎ、仮想のドメインコントローラで管理できます。
+
+1. サンプル **「実機のドメイン参加」** を開きます。自分で作った構成でも使えます (WireGuard のある機器とドメインコントローラが必要です)。
+2. **「演習・診断」→「実機の PC をドメインに参加させる」** を開きます。ドメインコントローラの設定画面のボタンからも開けます。
+3. 画面の手順に沿って進みます。構成の確認と自動修正、PC 用の接続ファイル (`.conf`) の作成、外部接続、PC で入力するコマンドがそろっていて、済んだ手順には ✔ が付きます。
+
+参加した PC では、仮想ドメインの利用者でサインインでき、グループポリシー (ネットワークドライブ、ログオン時の知らせ、プロキシ、時刻の相手) と共有フォルダが使えます。
+
+* ふだん使う PC ではなく、試験用の PC か仮想マシンを使ってください。元に戻すコマンドも画面に出ます。
+* 接続ファイルには秘密鍵が入っています。ツールには保存されないので、作ったときに PC へ移してください。
+* 仮想ネットワークのアドレスは、実際の LAN と重ならないようにします (重なると画面に警告が出ます)。
+* **本物の Windows PC ではまだ確認していません。** 実際の WireGuard 越しに、Samba (`net ads join`、winbind、`rpcclient`)、adcli、impacket、`kinit`、`ldapsearch`、`nsupdate` で確認したものです。
+
 ### 仮想ネットワークから外部に接続する
 
 1. 外向きのデフォルトルートが「インターネット(外部)」機器へ届くようにします。「NAT + 外部公開」には PC から R1、R1 から Internet への経路が設定済みです。
@@ -443,7 +458,8 @@ crates/
     eap.rs radius.rs portal.rs  802.1X の認証 (PEAP, EAP-TLS)、RADIUS、Web ログイン
     guard.rs lldp.rs mcast.rs  有線ポートの保護、LLDP と PoE、マルチキャスト
     leases.rs manage.rs  DHCP のサーバ・クライアント・リレー、NTP / Syslog / SNMP / mDNS
-    desk.rs krb5.rs policy.rs smb.rs smb3.rs  ドメイン (LDAP, Kerberos, グループポリシー)、ファイル共有
+    desk.rs krb5.rs policy.rs smb.rs smb3.rs  ログオン、Kerberos、グループポリシー、ファイル共有
+    ad.rs ldap.rs rpc.rs adrpc.rs ndr.rs gss.rs  ドメインコントローラ (ディレクトリ, MS-RPC, 署名と暗号化)
     printing.rs mail.rs ssh.rs sftp.rs usm.rs voice.rs  印刷、メール、SSH、SNMPv3、IP 電話
     tftp.rs scan.rs  TFTP、ポートスキャン
     netfilter/   iptables / ip6tables / ipset (conntrack, ルールの照合, コマンド解析, 1 台と経路全体のシミュレーション)
@@ -453,6 +469,7 @@ crates/
   yy-network/    GUI ライブラリ + Windows デスクトップアプリ (eframe/egui)。Web 版・Android 版も共通
     equipment.rs 専用機器の設定画面
     office.rs    ポートの保護・電話・業務サービスの設定画面
+    join.rs      実機の PC をドメインに参加させる案内
     iptables.rs  iptables の画面 (フロー図, 到達表, ルール編集, スクリプト)
     files.rs     ファイルを開く・保存 (デスクトップ: ダイアログ / Web: ファイル選択とダウンロード / Android: アプリのフォルダ)
   yy-network-android/  Android の入口 (android_main)
@@ -472,7 +489,7 @@ android/         Android の Gradle プロジェクト (NativeActivity) とビ�
 * ロードバランサとサーバの間は HTTP だけです (HTTPS の再暗号化はしません)。WAF と IPS の検査は代表的な攻撃の文字列を見つけるもので、実製品のルールを網羅したものではありません。IPS は暗号化された通信の中を検査できません。
 * 無線の電波は距離と壁による減衰だけを計算し、反射や人の動きは考慮しません。減衰量は代表的な値です。速度は信号強度から決まる目安で、ビームフォーミング、複数端末への同時送信 (OFDMA / MU-MIMO)、RTS / CTS、6 GHz 帯は対象外です。
 * 無線の認証: グループ鍵の定期更新、RADIUS からの強制切断 (CoA)、WPA3-Enterprise の 192 ビットモード、グループ宛て管理フレームの保護 (BIP) は未対応です。EAP-TLS の証明書は利用者名から自動で発行され、失効は RADIUS サーバ側で利用者を無効にして行います。
-* ドメインで再現しているのは LDAP、NTLM、Kerberos (AES) と、このアプリの機器どうしの参加・グループポリシーです。Windows の参加手順 (Netlogon などの RPC) と本物の GPO 形式は再現していないため、実際の Windows PC は参加できません。共有フォルダが NTLM の利用者を確かめる通信には、独自の拡張を使います。
+* ドメインコントローラは 1 台だけで、複製や信頼関係はありません。DNS の安全な動的更新 (GSS-TSIG)、NTLMv1、RC4 の Kerberos には対応しません。実機の Windows PC の参加は Samba などのツールで確かめたもので、本物の Windows では未確認です。仮想の共有フォルダが、参加していないドメインの NTLM の利用者を確かめる通信には、独自の拡張を使います。
 * マルチキャストの中継は、つながったネットワークの間だけです (PIM はありません)。IPv4 だけが対象です。
 * JSON には設定のほか、メールボックス、DHCP の貸し出し、印刷待ち、集めたログも保存します。通信中の接続、ARP や MAC アドレスの表、パケット一覧は保存しません。
 * コントローラと AP の通信は CAPWAP と同じポートを使う独自の形式で、暗号化 (DTLS) していません。802.11r で AP どうしが鍵を渡すメッセージも独自の形式です (規格でもメーカーごとに異なる部分です)。

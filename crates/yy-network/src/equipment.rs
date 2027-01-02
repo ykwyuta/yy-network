@@ -61,6 +61,186 @@ pub(crate) fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).small().weak());
 }
 
+/// Width of the names in front of settings.
+fn names_width(ui: &egui::Ui) -> f32 {
+    (ui.text_style_height(&egui::TextStyle::Body) * 9.5).min(ui.available_width() * 0.45)
+}
+
+/// One setting: its name, with the names of a form below each other, and the value.
+pub(crate) fn row<R>(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let size = egui::vec2(names_width(ui), ui.spacing().interact_size.y);
+    ui.horizontal_wrapped(|ui| {
+        ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(size.x);
+            ui.label(label);
+        });
+        body(ui)
+    })
+    .inner
+}
+
+/// A text in a form.
+pub(crate) fn entry(ui: &mut egui::Ui, label: &str, v: &mut String, width: f32, hint: &str) {
+    row(ui, label, |ui| ui.add(egui::TextEdit::singleline(v).desired_width(width).hint_text(hint)));
+}
+
+/// Pages of a long form. Returns the one in front.
+pub(crate) fn tabs(ui: &mut egui::Ui, key: &str, names: &[String]) -> usize {
+    let id = egui::Id::unique(("tabs", key));
+    let mut at = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(names.len() - 1);
+    ui.horizontal_wrapped(|ui| {
+        for (i, n) in names.iter().enumerate() {
+            ui.selectable_value(&mut at, i, n);
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, at));
+    ui.separator();
+    at
+}
+
+/// A list of things to pick one from and edit it below. Returns the picked
+/// one, and whether another one is wanted.
+pub(crate) fn pick(ui: &mut egui::Ui, key: &str, names: &[(String, Option<Color32>)], add: &str) -> (Option<usize>, bool) {
+    let id = egui::Id::unique(("picked", key));
+    let mut at = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+    let mut more = false;
+    ui.horizontal_wrapped(|ui| {
+        for (i, (n, color)) in names.iter().enumerate() {
+            let mut t = RichText::new(if n.is_empty() { "(名前なし)" } else { n });
+            if let Some(c) = color {
+                t = t.color(*c);
+            }
+            ui.selectable_value(&mut at, i, t);
+        }
+        if ui.button(format!("＋ {add}")).clicked() {
+            at = names.len();
+            more = true;
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, at));
+    ((!more && !names.is_empty()).then(|| at.min(names.len().saturating_sub(1))), more)
+}
+
+pub(crate) fn delete_button(ui: &mut egui::Ui, what: &str) -> bool {
+    ui.button(RichText::new(format!("🗑 {what}")).color(Color32::from_rgb(200, 50, 50))).clicked()
+}
+
+/// What a device offers to others.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Offer {
+    Domain,
+    Time,
+    Logs,
+    Monitor,
+    Mail,
+    Pbx,
+}
+
+/// What the other devices of the network have, to pick from.
+#[derive(Default)]
+pub struct Around {
+    pub wg: Vec<WgChoice>,
+    pub(crate) servers: Vec<(Offer, String, Ipv4Addr)>,
+    /// The directory server, its domain and who is in it (groups first).
+    pub(crate) domains: Vec<(Ipv4Addr, String, Vec<String>)>,
+    /// "//server/share"
+    pub(crate) shares: Vec<String>,
+}
+
+pub fn around(net: &Network) -> Around {
+    let mut a = Around { wg: wg_choices(net), ..Default::default() };
+    for d in net.devices.values() {
+        let Some(ip) = &d.ip else { continue };
+        let Some(at) = ip.primary_ip() else { continue };
+        let (o, m) = (&ip.office, &ip.manage);
+        let offers = [(o.directory, Offer::Domain), (m.ntp_server, Offer::Time), (m.syslog_server, Offer::Logs), (!m.watch.is_empty(), Offer::Monitor), (o.mail, Offer::Mail), (ip.voice.pbx, Offer::Pbx)];
+        a.servers.extend(offers.into_iter().filter(|x| x.0).map(|x| (x.1, d.name.clone(), at)));
+        if o.directory {
+            a.domains.push((at, o.domain.clone(), people(&o.accounts)));
+        }
+        if o.smb {
+            let host = net.devices.values().filter_map(|x| x.ip.as_ref()).flat_map(|x| &x.dns_records).find(|r| r.value == at.to_string()).map_or(at.to_string(), |r| r.name.clone());
+            a.shares.extend(o.shares.iter().map(|s| format!("//{host}/{}", s.name)));
+        }
+    }
+    a.servers.sort_by(|x, y| x.1.cmp(&y.1));
+    a.shares.sort();
+    a
+}
+
+/// Groups and names.
+pub(crate) fn people(list: &[netsim_core::desk::Account]) -> Vec<String> {
+    let mut v: Vec<String> = list.iter().flat_map(|a| a.groups.clone()).collect();
+    v.sort();
+    v.dedup();
+    v.extend(list.iter().map(|a| a.name.clone()));
+    v
+}
+
+/// The address of a server: typed, or one of this network.
+pub(crate) fn server(e: &mut Edits, ui: &mut egui::Ui, key: &str, label: &str, v: &mut Option<Ipv4Addr>, hint: &str, a: &Around, what: Offer) {
+    row(ui, label, |ui| {
+        e.field::<Ipv4Addr>(ui, key, v.map(|a| a.to_string()).unwrap_or_default(), 110.0, hint, |x| *v = x);
+        let all: Vec<_> = a.servers.iter().filter(|s| s.0 == what).collect();
+        if !all.is_empty() {
+            ui.menu_button("選ぶ ▾", |ui| {
+                for (_, name, at) in all {
+                    if ui.button(format!("{name}  {at}")).clicked() {
+                        *v = Some(*at);
+                        ui.close();
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Names separated by spaces, with the known ones to pick from.
+pub(crate) fn names(e: &mut Edits, ui: &mut egui::Ui, key: &str, v: &mut Vec<String>, known: &[String], hint: &str) {
+    // (Japanese names of groups have no spaces; "Domain Admins" has one)
+    let mut del = None;
+    for (i, n) in v.iter().enumerate() {
+        if ui.button(format!("{n} ✖")).on_hover_text("外す").clicked() {
+            del = Some(i);
+        }
+    }
+    if let Some(i) = del {
+        v.remove(i);
+    }
+    if v.is_empty() {
+        ui.label(RichText::new(hint).weak());
+    }
+    ui.menu_button("＋", |ui| {
+        for n in known.iter().filter(|n| !v.contains(n)).cloned().collect::<Vec<_>>() {
+            if ui.button(&n).clicked() {
+                v.push(n);
+                ui.close();
+            }
+        }
+        ui.horizontal(|ui| {
+            let b = e.draft(key);
+            let r = ui.add(egui::TextEdit::singleline(b).desired_width(110.0).hint_text("ほかの名前"));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.button("追加").clicked() || enter) && !b.trim().is_empty() {
+                v.push(std::mem::take(b).trim().to_string());
+                ui.close();
+            }
+        });
+    });
+}
+
+/// Text to take elsewhere.
+pub(crate) fn code(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::new().fill(ui.visuals().extreme_bg_color).stroke(ui.visuals().widgets.noninteractive.bg_stroke).inner_margin(6).corner_radius(4).show(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            if ui.button("📋").on_hover_text("コピー").clicked() {
+                ui.ctx().copy_text(text.to_string());
+            }
+            ui.add(egui::Label::new(RichText::new(text).monospace()).wrap());
+        });
+    });
+}
+
 pub(crate) fn section(ui: &mut egui::Ui, title: &str, open: bool, body: impl FnOnce(&mut egui::Ui)) {
     egui::CollapsingHeader::new(RichText::new(title).strong()).default_open(open).show(ui, body);
 }
@@ -529,7 +709,7 @@ fn station(ui: &mut egui::Ui, d: &mut Device) {
 
 /// What the device exists for comes first (`main`); later what is in use, and the others (any device
 /// can do everything) under one heading.
-pub fn ip_config(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, dtype: DeviceType, wg: &[WgChoice], main: bool) {
+pub fn ip_config(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, dtype: DeviceType, around: &Around, main: bool) {
     use DeviceType::*;
     let mut parts: Vec<(&str, crate::office::Part, bool, bool)> = vec![
         ("認証サーバ (RADIUS)", radius, dtype == DeviceType::RadiusServer, ip.radius.enabled),
@@ -545,13 +725,13 @@ pub fn ip_config(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId
     for (title, part, own, used) in &parts {
         let first = *own && !router;
         if first == main && (*own || *used) {
-            section(ui, title, first || *used, |ui| part(e, ui, ip, id, wg));
+            section(ui, title, first || *used, |ui| part(e, ui, ip, id, around));
         }
     }
     if main {
         return;
     }
-    section(ui, "その他の機能", false, |ui| {
+    section(ui, "その他の機能 (この機器に足せる役割)", false, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label("この機器が使うプロキシ");
             let cur = ip.http_proxy.clone().unwrap_or_default();
@@ -564,13 +744,13 @@ pub fn ip_config(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId
         hint(ui, "ループバックの IP は、DSR 方式のロードバランサの後ろのサーバに VIP を持たせるときに使います (ARP には答えません)。");
         for (title, part, own, used) in &parts {
             if !*own && !*used {
-                section(ui, title, false, |ui| part(e, ui, ip, id, wg));
+                section(ui, title, false, |ui| part(e, ui, ip, id, around));
             }
         }
     });
 }
 
-fn radius(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[WgChoice]) {
+fn radius(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &Around) {
     let r = &mut ip.radius;
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut r.enabled, "有効");
@@ -637,7 +817,7 @@ fn radius(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[
     hint(ui, "端末の MAC アドレスは、その端末の設定の「Wi-Fi」に表示され、押すとコピーできます。だれが使っているかと認証の記録は「状態」タブで確認できます。");
 }
 
-fn vrrp(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[WgChoice]) {
+fn vrrp(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &Around) {
     hint(ui, "2台以上のルータで1つの仮想 IP を持ち、端末はそれをゲートウェイにします。優先度の最も高いルータがマスターになり、止まると次のルータが引き継ぎます。");
     let names: Vec<String> = ip.ifaces.iter().map(|i| i.name.clone()).collect();
     let mut del = None;
@@ -711,7 +891,7 @@ fn waf(e: &mut Edits, ui: &mut egui::Ui, w: &mut WafConfig, key: &str) {
     });
 }
 
-fn lb(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[WgChoice]) {
+fn lb(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &Around) {
     hint(ui, "仮想サーバへの接続を、生きているサーバに振り分けます。サーバ1台ならリバースプロキシや WAF として使えます。");
     let up: Vec<Vec<Option<bool>>> = ip.rt.lb.members.iter().map(|v| v.iter().map(|m| m.up).collect()).collect();
     let mut del = None;
@@ -825,7 +1005,7 @@ fn lb(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[WgCh
     });
 }
 
-fn proxy(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[WgChoice]) {
+fn proxy(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &Around) {
     let p = &mut ip.proxy;
     ui.horizontal(|ui| {
         ui.checkbox(&mut p.enabled, "有効");
@@ -846,7 +1026,7 @@ fn proxy(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[W
     hint(ui, "端末側は「その他の機能」の「この機器が使うプロキシ」か、curl -x で指定します。");
 }
 
-fn files(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[WgChoice]) {
+fn files(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &Around) {
     let s = &mut ip.services;
     ui.checkbox(&mut s.ftp, "FTP サーバ (TCP 21)");
     ui.checkbox(&mut s.tftp, "TFTP サーバ (UDP 69)");
@@ -858,7 +1038,7 @@ fn files(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[W
     hint(ui, "ほかの機器の端末から: curl -u taro:pass -T memo.txt ftp://アドレス/ 、 tftp アドレス get readme.txt");
 }
 
-fn tunnels(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, wg: &[WgChoice]) {
+fn tunnels(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, around: &Around) {
     hint(ui, "トンネルは IP インターフェースとして一覧に加わります。そちらでアドレスを付け、相手のネットワークへの経路をトンネルの相手に向けます。");
     let mut del = None;
     for t in &mut ip.tunnels {
@@ -883,7 +1063,7 @@ fn tunnels(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, wg: 
                     });
                 }
                 TunnelKind::IpIp => {}
-                TunnelKind::WireGuard(w) => wireguard(e, ui, w, &k, id, wg),
+                TunnelKind::WireGuard(w) => wireguard(e, ui, w, &k, id, &around.wg),
             }
         });
     }
@@ -960,7 +1140,7 @@ fn wireguard(e: &mut Edits, ui: &mut egui::Ui, w: &mut WireGuard, k: &str, id: D
     });
 }
 
-fn ipsec(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[WgChoice]) {
+fn ipsec(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &Around) {
     hint(ui, "IKEv2 で鍵を交換し、両側のネットワークの間の通信を ESP で暗号化します。事前共有鍵とネットワークを両端で対にしてください。");
     let up: Vec<bool> = (0..ip.ipsec.len()).map(|c| ip.ipsec_up(c)).collect();
     let mut del = None;

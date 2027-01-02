@@ -777,7 +777,7 @@ fn keys_copies_and_measurements_with_users() {
     assert!(!out.contains("Permission"), "{out}");
     let out = sh(&mut n, pc, "ssh admin@10.1.0.2 show ssh");
     assert!(logged(&n, "公開鍵でログイン"), "{out}\n{}", dump(&n));
-    let data = netsim_core::blob::pack(&(0..200_000u32).map(|i| (i * 31 >> 3) as u8).collect::<Vec<_>>());
+    let data = netsim_core::blob::pack(&(0..200_000u32).map(|i| ((i * 31) >> 3) as u8).collect::<Vec<_>>());
     n.ip_mut(pc).unwrap().linux.files.insert("x.bin".into(), data.clone());
     let out = sh(&mut n, pc, "scp x.bin admin@10.1.0.2:up/");
     assert!(out.contains("200000 バイト"), "{out}\n{}", dump(&n));

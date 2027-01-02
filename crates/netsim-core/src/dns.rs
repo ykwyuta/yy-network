@@ -679,7 +679,7 @@ impl DnsMessage {
                     _ => RData::Other(t, data.to_vec()),
                 };
                 let class = u16::from_be_bytes([b[j + 2], b[j + 3]]);
-                secs[k].push(Rr { name, ttl, data: rd, class: if class >= 254 && class <= 255 { class } else { 1 } });
+                secs[k].push(Rr { name, ttl, data: rd, class: if (254..=255).contains(&class) { class } else { 1 } });
                 i = s + len;
             }
         }

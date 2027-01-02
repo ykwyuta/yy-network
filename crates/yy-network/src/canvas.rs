@@ -3,7 +3,7 @@ use crate::app::{Selection, Tool, YyApp};
 use crate::lock;
 use crate::util;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind};
-use netsim_core::device::{Device, DeviceId, DeviceType};
+use netsim_core::device::{Device, DeviceId, DeviceType, PortKind};
 use netsim_core::network::TraceStatus;
 use netsim_core::ospf::NbrState;
 use netsim_core::stp::PortState;
@@ -439,7 +439,7 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
             let up = dev.ports[port].enabled && l.up;
             let mut col = if up { Color32::from_rgb(40, 180, 80) } else { Color32::from_rgb(220, 60, 60) };
             let mut role = "";
-            if let (true, Some(sw)) = (up, dev.switch.as_ref().filter(|s| s.stp.enabled)) {
+            if let (true, Some(sw)) = (up && matches!(dev.ports[port].kind, PortKind::Cable | PortKind::Virtual), dev.switch.as_ref().filter(|s| s.stp.enabled)) {
                 if let Some(sp) = sw.stp_instance(app.stp_vlan).and_then(|i| i.ports.get(port)) {
                     col = match sp.state {
                         PortState::Forwarding => Color32::from_rgb(40, 180, 80),

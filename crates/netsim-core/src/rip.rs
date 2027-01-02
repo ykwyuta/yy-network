@@ -106,7 +106,7 @@ impl RipMessage {
     }
 
     pub fn decode(b: &[u8]) -> Option<Self> {
-        if b.len() < 4 || !matches!(b[0], 1 | 2) || b[1] != 2 || (b.len() - 4) % 20 != 0 {
+        if b.len() < 4 || !matches!(b[0], 1 | 2) || b[1] != 2 || !(b.len() - 4).is_multiple_of(20) {
             return None;
         }
         let ip = |o: usize| Ipv4Addr::new(b[o], b[o + 1], b[o + 2], b[o + 3]);

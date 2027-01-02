@@ -283,7 +283,7 @@ fn config(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, p
             })
             .collect()
     };
-    let wg = crate::equipment::wg_choices(net);
+    let around = crate::equipment::around(net);
     let d = net.devices.get_mut(&id).unwrap();
     let dtype = d.dtype;
     let edits = &mut app.edits;
@@ -294,6 +294,10 @@ fn config(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, p
         }
     });
 
+    // what the device is there for
+    if let Some(ip) = &mut d.ip {
+        crate::equipment::ip_config(edits, ui, ip, id, dtype, &around, true);
+    }
     egui::CollapsingHeader::new(RichText::new("ポート (L1/L2)").strong()).default_open(true).show(ui, |ui| {
         egui::Grid::new("ports").striped(true).num_columns(5).show(ui, |ui| {
             ui.label("ポート");
@@ -426,9 +430,8 @@ fn config(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, p
     let port_macs: Vec<_> = d.ports.iter().map(|p| p.mac).collect();
     let base_mac = netsim_core::MacAddr::generate(id, 0);
     if let Some(ip) = &mut d.ip {
-        crate::equipment::ip_config(&mut app.edits, ui, ip, id, dtype, &wg, true);
-        ip_config(app, ui, ip, id, dtype, &port_names, &port_macs, base_mac, pending);
-        crate::equipment::ip_config(&mut app.edits, ui, ip, id, dtype, &wg, false);
+        ip_config(app, ui, ip, id, dtype, &port_names, &port_macs, base_mac, pending, &around);
+        crate::equipment::ip_config(&mut app.edits, ui, ip, id, dtype, &around, false);
     }
     ui.add_space(8.0);
     if ui.button(RichText::new("🗑 この機器を削除").color(Color32::from_rgb(200, 50, 50))).clicked() {
@@ -469,6 +472,7 @@ fn ip_config(
     port_macs: &[netsim_core::MacAddr],
     base_mac: netsim_core::MacAddr,
     pending: &mut Vec<Pending>,
+    around: &crate::equipment::Around,
 ) {
     let edits = &mut app.edits;
     let is_router = matches!(dtype, DeviceType::Router | DeviceType::Firewall | DeviceType::L3Switch | DeviceType::VpnGateway | DeviceType::Internet);
@@ -745,7 +749,7 @@ fn ip_config(
             }
         }
         ui.checkbox(&mut ip.services.telnet, "Telnetコンソール (TCP 23)");
-        crate::office::ssh(&mut app.edits, ui, ip, id);
+        crate::office::ssh(&mut app.edits, ui, ip, id, around);
         ui.checkbox(&mut ip.services.echo, "Echoサーバ (TCP/UDP 7)");
         ui.checkbox(&mut ip.services.ftp, "FTPサーバ (TCP 21)")
             .on_hover_text("ほかの機器の端末から curl ftp://アドレス/readme.txt で取得できます");
@@ -1069,7 +1073,7 @@ fn dns_config(app: &mut YyApp, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId)
         if !ip.services.dns {
             return;
         }
-        ui.checkbox(&mut ip.dns_updates, "DHCP サーバからの登録を受け付ける (動的DNS)");
+        ui.checkbox(&mut ip.dns_updates, "名前の登録を受け付ける (DHCP サーバ・ドメインの PC)");
         ui.horizontal(|ui| {
             ui.label("権威ゾーン");
             let cur = ip.dns_zones.join(" ");
@@ -1303,7 +1307,7 @@ fn actions(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, 
                 pending.push(Pending::Lookup(id, target.clone(), if is_ip { "PTR" } else { app.lookup_type }));
             }
             egui::ComboBox::from_id_salt(("qtype", id)).width(64.0).selected_text(app.lookup_type).show_ui(ui, |ui| {
-                for t in ["A", "AAAA", "CNAME", "MX", "NS", "TXT", "PTR", "DNSKEY", "AXFR"] {
+                for t in ["A", "AAAA", "CNAME", "MX", "NS", "TXT", "SRV", "PTR", "DNSKEY", "AXFR"] {
                     ui.selectable_value(&mut app.lookup_type, t, t);
                 }
             });
@@ -1367,4 +1371,28 @@ fn actions(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, 
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_settings_of_every_device_can_be_drawn() {
+        for preset in ["company", "domain", "office"] {
+            let shared = crate::new_shared(preset);
+            let ctx = egui::Context::default();
+            let mut app = YyApp::with_context(&ctx, shared.clone());
+            let before = lock(&shared).net.to_json();
+            let all: Vec<DeviceId> = lock(&shared).net.devices.keys().copied().collect();
+            for id in all {
+                app.selected = Selection::Device(id);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(412.0, 4000.0))), ..Default::default() }, |ui| show(&mut app, ui));
+                assert!(!out.shapes.is_empty());
+                out.textures_delta.clear();
+            }
+            // looking changes nothing
+            assert!(before == lock(&shared).net.to_json(), "{preset}");
+        }
+    }
 }

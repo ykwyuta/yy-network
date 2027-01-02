@@ -1,6 +1,7 @@
 use eframe::egui::{self, Color32};
 use netsim_core::network::Layer;
 use netsim_core::packet::ProtoClass;
+use netsim_core::device::DeviceId;
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -125,11 +126,25 @@ pub fn layer_color(l: Layer) -> Color32 {
 #[derive(Default)]
 pub struct Edits {
     bufs: HashMap<String, String>,
+    /// What a button among the settings wants from the application.
+    pub request: Option<Request>,
+}
+
+pub enum Request {
+    /// The guide for a real PC in the domain of this device.
+    Join(DeviceId),
+    /// A command in the terminal of a device.
+    Run(DeviceId, String),
 }
 
 impl Edits {
     pub fn clear(&mut self) {
         self.bufs.clear();
+    }
+
+    /// Text that is being typed and belongs to nothing yet.
+    pub fn draft(&mut self, key: &str) -> &mut String {
+        self.bufs.entry(format!("draft {key}")).or_default()
     }
 
     /// A single-line edit for a parseable value. `current` is the value's
