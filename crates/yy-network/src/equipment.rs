@@ -343,6 +343,8 @@ fn access_point(e: &mut Edits, ui: &mut egui::Ui, d: &mut Device) {
         if ap.controller.is_some() {
             hint(ui, "SSID・チャネル・出力はコントローラの設定が使われます。");
         }
+        let own = ap.controller.is_none();
+        ui.add_enabled_ui(own, |ui| {
         for r in &mut ap.radios {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut r.enabled, r.band.name());
@@ -353,8 +355,9 @@ fn access_point(e: &mut Edits, ui: &mut egui::Ui, d: &mut Device) {
                 ui.add(egui::DragValue::new(&mut r.power_dbm).range(1..=23).prefix("出力 ").suffix(" dBm"));
             });
         }
-        hint(ui, "VLAN を分ける SSID を使うときは、有線側のポートと相手のスイッチを trunk にします。図の 10 マスが約 10 m です。離れるほど遅くなり、やがて切れます。");
+        hint(ui, "VLAN を分ける SSID を使うときは、有線側のポートと相手のスイッチを trunk にします。背景の点の間隔 (拡大率 100%) が約 4 m です。離れるほど遅くなり、やがて切れます。");
         ssids(ui, &mut ap.ssids, false);
+        });
     });
 }
 
@@ -425,9 +428,9 @@ fn station(ui: &mut egui::Ui, d: &mut Device) {
 // IP side
 // ---------------------------------------------------------------------------
 
-/// Sections a device exists for are shown directly, the others (any device
+/// What the device exists for comes first (`main`); later what is in use, and the others (any device
 /// can do everything) under one heading.
-pub fn ip_config(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, dtype: DeviceType, wg: &[WgChoice]) {
+pub fn ip_config(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, dtype: DeviceType, wg: &[WgChoice], main: bool) {
     use DeviceType::*;
     type Part = fn(&mut Edits, &mut egui::Ui, &mut IpNode, DeviceId, &[WgChoice]);
     let parts: [(&str, Part, bool, bool); 6] = [
@@ -438,10 +441,15 @@ pub fn ip_config(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId
         ("IPsec", ipsec, dtype == VpnGateway, !ip.ipsec.is_empty()),
         ("ゲートウェイの冗長化 (VRRP)", vrrp, matches!(dtype, Router | L3Switch | Firewall), !ip.vrrp.is_empty()),
     ];
+    let router = matches!(dtype, Router | L3Switch | Firewall);
     for (title, part, own, used) in &parts {
-        if *own || *used {
-            section(ui, title, *used || !matches!(dtype, Router | L3Switch | Firewall), |ui| part(e, ui, ip, id, wg));
+        let first = *own && !router;
+        if first == main && (*own || *used) {
+            section(ui, title, first || *used, |ui| part(e, ui, ip, id, wg));
         }
+    }
+    if main {
+        return;
     }
     section(ui, "その他の機能", false, |ui| {
         ui.horizontal_wrapped(|ui| {

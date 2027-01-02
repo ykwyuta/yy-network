@@ -248,6 +248,13 @@ pub struct Seen {
     pub last: SimTime,
 }
 
+impl Seen {
+    /// 5 GHz is faster at the same strength.
+    fn score(&self) -> f32 {
+        self.signal + if self.channel > 14 { 8.0 } else { 0.0 }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
     #[default]
@@ -806,7 +813,8 @@ impl Device {
                     self.client_up(ctx, sta);
                 }
             }
-            WifiKind::Deauth { .. } => {
+            // (not when it has already come back on the other band)
+            WifiKind::Deauth { .. } if ap.rt.clients.get(&sta).is_some_and(|c| (c.radio, c.ssid) == (r, n)) => {
                 ap.rt.clients.remove(&sta);
                 ctx.log(Layer::L2, format!("無線: 端末 {sta} が離れた"));
             }
@@ -867,10 +875,9 @@ impl Station {
 
     /// The best access point among the known networks.
     fn best(&self, now: SimTime) -> Option<(MacAddr, usize)> {
-        let score = |s: &Seen| s.signal + if s.channel > 14 { 8.0 } else { 0.0 };
         let ok = |m: &MacAddr, s: &Seen| now - s.last < 3 * SEC && s.signal > JOIN && self.rt.avoid.get(m).is_none_or(|t| now >= *t);
         self.profiles.iter().enumerate().find_map(|(i, p)| {
-            self.rt.seen.iter().filter(|(m, s)| s.ssid == p.ssid && ok(m, s)).max_by(|a, b| score(a.1).total_cmp(&score(b.1))).map(|(m, _)| (*m, i))
+            self.rt.seen.iter().filter(|(m, s)| s.ssid == p.ssid && ok(m, s)).max_by(|a, b| a.1.score().total_cmp(&b.1.score())).map(|(m, _)| (*m, i))
         })
     }
 }
@@ -974,10 +981,11 @@ impl Device {
                 if !now.is_multiple_of(SEC) {
                     return;
                 }
-                let signal = s.rt.seen[&s.rt.bssid].signal;
-                let better = s.best(now).filter(|(m, p)| *m != s.rt.bssid && s.profiles[*p].ssid == s.rt.ssid && s.rt.seen[m].signal > signal + 8.0);
+                let (signal, score) = (s.rt.seen[&s.rt.bssid].signal, s.rt.seen[&s.rt.bssid].score());
+                let better = s.best(now).filter(|(m, p)| *m != s.rt.bssid && s.profiles[*p].ssid == s.rt.ssid && s.rt.seen[m].score() > score + 8.0);
                 if let Some((m, p)) = better.filter(|_| signal < -62.0) {
                     ctx.log(Layer::L2, format!("無線: もっと強い AP がある ({signal:.0} → {:.0} dBm) → ローミング", s.rt.seen[&m].signal));
+                    self.sta_send(ctx, WifiKind::Deauth { reason: "別の AP へ移動".into() }, false);
                     self.sta_join(ctx, m, p);
                 } else if now.is_multiple_of(5 * SEC) {
                     // an empty frame keeps the connection

@@ -487,7 +487,7 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
                     }
                     let txt = match (i.addr, i.dhcp_client) {
                         (Some(a), _) => a.to_string(),
-                        (None, true) => "DHCP…".into(),
+                        (None, true) if i.enabled => "DHCP…".into(),
                         _ => continue,
                     };
                     painter.text(
@@ -720,7 +720,8 @@ fn equipment_badges(d: &Device) -> Vec<(String, Color32)> {
     use netsim_core::packet::ProtoClass;
     use netsim_core::tunnel::TunnelKind;
     let mut v = vec![];
-    if let Some(s) = d.sta.as_ref().filter(|s| s.enabled) {
+    let wired = d.ports.iter().any(|p| p.link.is_some());
+    if let Some(s) = d.sta.as_ref().filter(|s| s.enabled && (!wired || d.wifi_connected())) {
         match s.rt.seen.get(&s.rt.bssid).filter(|_| d.wifi_connected()) {
             Some(x) => v.push((format!("{:.0}dBm", x.signal), signal_color(x.signal))),
             None => v.push(("圏外".into(), Color32::GRAY)),

@@ -406,8 +406,9 @@ fn config(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, p
     let port_macs: Vec<_> = d.ports.iter().map(|p| p.mac).collect();
     let base_mac = netsim_core::MacAddr::generate(id, 0);
     if let Some(ip) = &mut d.ip {
+        crate::equipment::ip_config(&mut app.edits, ui, ip, id, dtype, &wg, true);
         ip_config(app, ui, ip, id, dtype, &port_names, &port_macs, base_mac, pending);
-        crate::equipment::ip_config(&mut app.edits, ui, ip, id, dtype, &wg);
+        crate::equipment::ip_config(&mut app.edits, ui, ip, id, dtype, &wg, false);
     }
     ui.add_space(8.0);
     if ui.button(RichText::new("🗑 この機器を削除").color(Color32::from_rgb(200, 50, 50))).clicked() {

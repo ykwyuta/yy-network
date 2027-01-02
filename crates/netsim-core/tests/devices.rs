@@ -1037,4 +1037,8 @@ fn presets_work() {
     for d in ["社員PC", "社員スマホ", "来客スマホ"] {
         reaches(&mut n, d, "10.0.1.80");
     }
+    // everybody is at the nearest access point
+    let (ap, guest) = (n.device_by_name("AP2").unwrap(), n.device_by_name("来客スマホ").unwrap());
+    let at = n.devices[&guest].sta.as_ref().unwrap().rt.bssid;
+    assert!(n.devices[&ap].ap.as_ref().unwrap().owns(ap, at), "{}", wifi(&n, guest));
 }

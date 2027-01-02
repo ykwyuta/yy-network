@@ -200,6 +200,8 @@ pub(crate) fn vpn() -> Network {
     let key = |who: &str| to_base64(&sha256(&[b"yy-network sample ", who.as_bytes()]));
     let laptop = host(&mut n, Laptop, "出張先のPC", (480.0, 60.0), "192.0.2.20/24", "192.0.2.1");
     n.link(laptop, 0, isp, 2);
+    n.devices.get_mut(&laptop).unwrap().sta.as_mut().unwrap().enabled = false;
+    n.ip_mut(laptop).unwrap().ifaces[1].enabled = false;
     let (office, road) = (WireGuard { private_key: key("office"), ..Default::default() }, WireGuard { private_key: key("road"), ..Default::default() });
     let (office_key, road_key) = (office.public_key(), road.public_key());
     let peer = |name: &str, public_key: String, endpoint, allowed: &[&str]| WgPeer {
