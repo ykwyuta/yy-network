@@ -39,7 +39,9 @@
 | L4 | TCP (3 ウェイハンドシェイク、シーケンス/確認応答番号、MSS、スロースタート、輻輳回避と高速再送、RTO、受信ウィンドウ、Path MTU Discovery、FIN による切断、RST)、UDP |
 | L7 | **DNS** (RFC 1035 形式, 名前圧縮対応): A / AAAA / NS / CNAME / SOA / PTR / MX / TXT、権威ゾーン (ゾーン内の不存在には NXDOMAIN + SOA、子ゾーンへの**委任 = リファーラル + グルー**、ゾーン内 CNAME の追跡)、**キャッシュサーバ** (フォワーダ方式 または **ルートヒントからの反復問い合わせ**、TTL 付きキャッシュと否定キャッシュ)、逆引き (in-addr.arpa / ip6.arpa)、UDP 応答の切り詰めに対する TCP フォールバック、許可クライアントへの AXFR、DNSSEC 署名と直接の信頼アンカーによる検証、DHCP による DNS サーバ配布。ping / traceroute / HTTP / Telnet コンソールで**ホスト名が使えます** |
 | L2/L3 | **冗長化**: LACP / 静的リンク集約 (ハッシュ方式の選択、断線時の切り替え)、VRRPv3 (仮想 MAC、優先度、プリエンプト、インターフェース監視) |
-| L2 | **無線 LAN**: 距離による電波強度と速度、チャネルの自動選択と共有、ビーコン、WPA2 の 4 ウェイハンドシェイク / WPA3 SAE / オープン、SSID ごとの VLAN、端末間の通信禁止、非公開 SSID、ローミング、コントローラによる AP の一括管理と集中転送 |
+| L2 | **無線 LAN**: IEEE 802.11 の実フレーム形式と CCMP 暗号、距離と壁の材質による電波強度と速度、チャネルの自動選択と共有、隠れ端末との衝突と再送、ビーコン、SSID ごとの VLAN、非公開 SSID、ローミング、コントローラによる AP の一括管理と集中転送 |
+| L2 | **無線 LAN の認証**: オープン、OWE、WPA2 / WPA3-Personal (4 ウェイハンドシェイク、SAE) と混在モード、WPA2 / WPA3-Enterprise (802.1X: PEAP-MSCHAPv2、EAP-TLS)、MAC アドレス認証、管理フレームの保護 (PMF)、高速ローミング (802.11r)、認証済みの鍵の再利用 (PMKSA)、AP をまたぐ端末間通信の禁止、来客用の Web ログイン |
+| L7 | **RADIUS サーバ**: 利用者ごと・機器ごとの VLAN 割り当て、利用記録 (Accounting)、再認証の間隔、2 台目への自動切り替え |
 | L3 | **VPN・トンネル**: GRE、IPIP、IPsec (IKEv2 + ESP、トンネル / トランスポート、NAT-T、DPD、鍵の更新)、WireGuard、VXLAN。中身は実際に暗号化されます |
 | L4/L7 | **ロードバランサ**: L4 NAT / DSR / L7 HTTP、ラウンドロビン・最小接続・送信元ハッシュ・重み、TCP / HTTP 死活監視、送信元 IP / Cookie による固定、ホスト名・パスによる振り分け、HTTPS 終端、X-Forwarded-For、キャッシュ |
 | L7 | **プロキシ**: フォワードプロキシ (CONNECT、サイト制限、利用者認証、キャッシュ)、リバースプロキシ |
@@ -58,13 +60,13 @@
   DNS キャッシュをリアルタイム表示。キャンバス上でも STP のポート状態 (緑 = Forwarding、
   黄 = Listening/Learning、橙のバー = Blocking/Discarding) と役割 (RP / DP / ALT / BK)、ルートブリッジ (ROOT)、
   OSPF の Full 隣接数を確認できます (PVST+ では「表示」メニューで表示する VLAN を選べます)。
-* **pcap 書き出し**: キャプチャを Wireshark で開けます (チェックサムも正しく計算しています)。
+* **pcapng 書き出し**: キャプチャを Wireshark で開けます (チェックサムも正しく計算しています)。無線のフレームも 802.11 として解析され、Wireshark に SSID のパスワードを登録すると WPA2-Personal の通信を復号できます。
 * **保存 / 読み込み**: トポロジと設定を JSON で保存。
 * **サンプル**: NAT + 外部公開 (+ DNS) / 基本 LAN / ルーティング / VLAN / L3 スイッチ + ファイアウォール /
   ハブとスイッチの比較 / STP (ループのあるスイッチ網) / Rapid-PVST+ (VLAN ごとの負荷分散) /
   MSTP / OSPF (4 台のルータのリング) / OSPF マルチエリア (DR/BDR・ABR・外部経路) /
   OSPF 仮想リンク / RIPv2 / BGP-4 / iptables (LAN・DMZ・WAN を分ける Linux ルータ) / Web (HTTP・HTTPS・ターミナル) /
-  冗長化 (VRRP・LACP) / ロードバランサ / セキュリティ (IPS・WAF・IDS) / プロキシとファイルサーバ / VPN / VXLAN / 無線 LAN。
+  冗長化 (VRRP・LACP) / ロードバランサ / セキュリティ (IPS・WAF・IDS) / プロキシとファイルサーバ / VPN / VXLAN / 無線 LAN / 社内 LAN (802.1X・来客用 Web ログイン・壁のあるフロア)。
 
 ### STP / OSPF / DNS を試す
 
@@ -111,12 +113,25 @@
 | VPN ゲートウェイ | 拠点間の ping が ESP で運ばれる。ノート PC が WireGuard で社内に入る | VPN |
 | L3 スイッチ (VXLAN) | 離れた 2 か所が 1 つの L2 ネットワークになる | VXLAN |
 | アクセスポイント、無線コントローラ、ノート PC、スマートフォン | 実行中に端末をドラッグすると電波の強さが変わり、別の AP へ移る。端末か AP を選ぶと電波の届く範囲が表示される | 無線LAN |
+| 認証サーバ (RADIUS) | 社員の PC が名前とパスワード、または証明書で接続し、部署の VLAN に入る。AUTH1 のケーブルを切っても AUTH2 で認証できる | 社内LAN |
 
-端末の確認用コマンド: `show lb` `show proxy` `show alerts` `show vrrp` `show etherchannel` `show tunnel` `show ipsec` `show wg` `show vxlan` `show wifi`
+端末の確認用コマンド: `show lb` `show proxy` `show alerts` `show vrrp` `show etherchannel` `show tunnel` `show ipsec` `show wg` `show vxlan` `show wifi` `show radius`
 
 `nmap` は仮想ネットワーク内のアドレスだけを調べます。実際のネットワークには送りません。
 
 ![無線LAN](docs/wifi.png)
+
+### 社内 LAN を試す
+
+サンプル「社内LAN」は、2 台の AP があるフロアです。
+
+* **社員 (corp)**: WPA2-Enterprise。田中さんは名前とパスワード (PEAP) で VLAN 10、鈴木さんは証明書 (EAP-TLS) で VLAN 20 に入ります。RADIUS サーバの「状態」タブで、だれがいつ接続したかを確認できます。
+* **機器 (iot)**: プリンタを MAC アドレスで確認して VLAN 40 に入れます。
+* **来客 (guest)**: スマホを選び「操作 / ログ」タブでログインします (名前 `guest`、パスワード `welcome`)。ターミナルなら `curl -d "user=guest&password=welcome" http://192.0.2.1/login` です。ログイン後は社外サイトだけに届きます。
+* **ローミング**: ノート PC を隣の部屋へドラッグすると、もう一方の AP に 802.11r で移ります。接続にかかった時間は PC の「Wi-Fi」に表示されます。
+* **壁**: 「壁を描く」で材質を選び、ドラッグで追加します。AP を選ぶと、壁を考慮した電波の範囲が表示されます。
+
+![社内LAN](docs/office.png)
 
 ## iptables
 
@@ -402,7 +417,9 @@ crates/
     lacp.rs vrrp.rs  リンク集約とゲートウェイの冗長化
     lb.rs proxy.rs waf.rs ips.rs  ロードバランサ、プロキシ、WAF、IDS/IPS とミラーポート
     tunnel.rs ipsec.rs wg.rs crypt.rs  GRE/IPIP/VXLAN、IKEv2 + ESP、WireGuard、暗号
-    wifi.rs      無線 LAN (電波, AP, 端末, コントローラ)
+    wifi.rs      無線 LAN (電波, 壁, AP, 端末, コントローラ)
+    dot11.rs dot11crypt.rs  IEEE 802.11 のフレームと鍵・暗号 (CCMP, SAE, OWE, 802.11r)
+    eap.rs radius.rs portal.rs  802.1X の認証 (PEAP, EAP-TLS)、RADIUS、Web ログイン
     tftp.rs scan.rs  TFTP、ポートスキャン
     netfilter/   iptables / ip6tables / ipset (conntrack, ルールの照合, コマンド解析, 1 台と経路全体のシミュレーション)
     network.rs   離散イベントシミュレータ (イベントキュー, リンク, トレース, ログ)
@@ -427,7 +444,10 @@ android/         Android の Gradle プロジェクト (NativeActivity) とビ�
 * 次のものは Linux と同じ書式で指定できますが、対応する仕組みが仮想機器にないため結果は決まっています。cgroup は常に 0、realm は常に 0、CLASSIFY は値を付けるだけで帯域制御はしません。physdev が一致するのは L3 スイッチの SVI に届いたパケットの入力ポートだけで、ブリッジ内の転送は iptables を通りません。
 * VRRP、IPsec、WireGuard の中を通せるのは IPv4 だけです。IPsec の認証は事前共有鍵だけで、証明書は使えません。
 * ロードバランサとサーバの間は HTTP だけです (HTTPS の再暗号化はしません)。WAF と IPS の検査は代表的な攻撃の文字列を見つけるもので、実製品のルールを網羅したものではありません。IPS は暗号化された通信の中を検査できません。
-* 無線の電波は距離だけで決まり、壁や反射は考慮しません。同じチャネルの電波が届く機器は順番に送信しますが、衝突による再送はありません。コントローラと AP の通信は CAPWAP と同じポートを使う独自の形式で、pcap に書き出した無線フレームも独自の形式です。
+* 無線の電波は距離と壁による減衰だけを計算し、反射や人の動きは考慮しません。減衰量は代表的な値です。速度は信号強度から決まる目安で、ビームフォーミング、複数端末への同時送信 (OFDMA / MU-MIMO)、RTS / CTS、6 GHz 帯は対象外です。
+* 無線の認証: グループ鍵の定期更新、RADIUS からの強制切断 (CoA)、WPA3-Enterprise の 192 ビットモード、グループ宛て管理フレームの保護 (BIP)、有線ポートの 802.1X は未対応です。EAP-TLS の証明書は利用者名から自動で発行され、失効は RADIUS サーバ側で利用者を無効にして行います。
+* コントローラと AP の通信は CAPWAP と同じポートを使う独自の形式で、暗号化 (DTLS) していません。802.11r で AP どうしが鍵を渡すメッセージも独自の形式です (規格でもメーカーごとに異なる部分です)。
+* Web ログインが転送するのは HTTP だけです。ログイン前の HTTPS はつながりません。
 * 無線の「データ」は暗号化されたまま記録されるため、パケット一覧では中身が見えません。中身は端末の `tcpdump` か、AP より先の有線側で確認します。
 * 経路全体のシミュレーションはトンネルの出口まで進みますが、外側のパケットが途中の機器を通れるかは調べません。
 * `127.0.0.1` の TCP / UDP ポートで機器自身が待ち受けておらず、外部への経路がある場合は、これまでどおり実 PC のループバックへつながります。このとき `lo` は通りません。

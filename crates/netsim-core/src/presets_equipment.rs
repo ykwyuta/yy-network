@@ -331,7 +331,7 @@ pub(crate) fn office() -> Network {
     let printer = n.dev(Laptop, "無線プリンタ", 800.0, 440.0);
     let mac = n.devices[&printer].ports[1].mac;
     for (k, a) in ["10.0.1.11", "10.0.1.12"].into_iter().enumerate() {
-        let d = host(&mut n, RadiusServer, &format!("AUTH{}", k + 1), (780.0 + 100.0 * k as f32, 110.0), &format!("{a}/24"), "10.0.1.1");
+        let d = host(&mut n, RadiusServer, &format!("AUTH{}", k + 1), (780.0 + 100.0 * k as f32, 110.0 - 50.0 * k as f32), &format!("{a}/24"), "10.0.1.1");
         n.link(d, 0, core, 3 + k);
         let user = |name: &str, password: &str, vlan| RadiusUser { name: name.into(), password: password.into(), vlan, ..Default::default() };
         let conf = &mut n.ip_mut(d).unwrap().radius;

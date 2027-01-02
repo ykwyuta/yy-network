@@ -1037,10 +1037,10 @@ impl Device {
         if !f.dst.is_multicast() && !ap.allowed(f.dst) && !portal::always(f) {
             return;
         }
-        self.to_stations(ctx, n, f);
+        self.send_to_stations(ctx, n, f);
     }
 
-    fn to_stations(&mut self, ctx: &mut Ctx, n: usize, f: &EthernetFrame) {
+    fn send_to_stations(&mut self, ctx: &mut Ctx, n: usize, f: &EthernetFrame) {
         let id = self.id;
         let Some(ap) = &mut self.ap else { return };
         let open = ap.ssids[n].security == Security::Open;
@@ -1208,7 +1208,7 @@ impl Device {
                 let plain = if *sealed {
                     disclose(&w, bssid, sta, &c.ptk[32..48]).filter(|x| c.seen.fresh(x.0)).map(|x| x.1)
                 } else {
-                    Some(body.clone()).filter(|_| net.security == Security::Open)
+                    (net.security == Security::Open).then(|| body.clone())
                 };
                 let Some(mut f) = plain.as_ref().and_then(|p| from_body(*peer, sta, p)) else {
                     return ctx.log(Layer::L2, format!("無線: {sta} からのデータを復号できない → 破棄"));
@@ -1410,7 +1410,7 @@ impl Device {
             let (n, vlan) = (network.unwrap_or(c.ssid), ap.vlan_of(c));
             f.vlan = (Some(vlan) != ap.ssids.get(n).map(|s| s.vlan)).then_some(vlan);
             if n < ap.ssids.len() {
-                self.to_stations(ctx, n, &f);
+                self.send_to_stations(ctx, n, &f);
             }
         }
     }
@@ -1994,7 +1994,7 @@ impl Device {
             }
             (Phase::Connected, WifiKind::Data { sealed, group, body, peer, .. }) => {
                 let plain = if !sealed {
-                    Some(body.clone()).filter(|_| s.rt.akm == Akm::None)
+                    (s.rt.akm == Akm::None).then(|| body.clone())
                 } else {
                     let (key, last) = if *group { (&s.rt.gtk[..], &mut s.rt.replay.1) } else { (&s.rt.ptk[32..48], &mut s.rt.replay.0) };
                     disclose(&w, dst, w.bssid, key).filter(|x| last.fresh(x.0)).map(|x| x.1)

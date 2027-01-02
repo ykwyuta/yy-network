@@ -628,7 +628,7 @@ fn wall_color(m: netsim_core::wifi::Material) -> Color32 {
     use netsim_core::wifi::Material::*;
     match m {
         Glass => Color32::from_rgb(70, 160, 200),
-        Board => Color32::from_rgb(170, 150, 110),
+        Board => Color32::from_rgb(145, 120, 70),
         Brick => Color32::from_rgb(180, 90, 60),
         Concrete => Color32::from_rgb(110, 110, 120),
         Metal => Color32::from_rgb(60, 70, 100),

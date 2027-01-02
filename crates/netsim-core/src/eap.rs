@@ -80,7 +80,7 @@ pub(crate) fn summary(p: &[u8]) -> String {
         _ => "?",
     };
     let what = match rest {
-        [IDENTITY, name @ ..] if name.is_empty() => "Identity".into(),
+        [IDENTITY] => "Identity".into(),
         [IDENTITY, name @ ..] => format!("Identity \"{}\"", String::from_utf8_lossy(name)),
         [NAK, want, ..] => format!("NAK ({} を希望)", if *want == TLS { "EAP-TLS" } else { "PEAP" }),
         [t @ (TLS | PEAP), flags, data @ ..] => {

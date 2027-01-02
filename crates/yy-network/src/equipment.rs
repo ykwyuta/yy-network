@@ -443,6 +443,7 @@ fn controller(e: &mut Edits, ui: &mut egui::Ui, d: &mut Device) {
 
 fn station(ui: &mut egui::Ui, d: &mut Device) {
     let Some(s) = &mut d.sta else { return };
+    let mac = d.ports[s.port].mac.to_string();
     section(ui, "Wi-Fi", true, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut s.enabled, "Wi-Fi を使う");
@@ -459,6 +460,12 @@ fn station(ui: &mut egui::Ui, d: &mut Device) {
                 ui.colored_label(Color32::from_rgb(200, 50, 50), format!("前回の失敗: {}", s.rt.error));
             }
         }
+        ui.horizontal(|ui| {
+            ui.label("MAC アドレス");
+            if ui.small_button(&mac).on_hover_text("押すとコピー (AP や RADIUS サーバの MAC アドレス認証に登録できます)").clicked() {
+                ui.ctx().copy_text(mac.clone());
+            }
+        });
         ui.label("知っているネットワーク (上が優先)");
         let mut del = None;
         for (i, p) in s.profiles.iter_mut().enumerate() {
@@ -625,7 +632,7 @@ fn radius(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[
     if ui.button("＋ 機器を追加").clicked() {
         r.macs.push(RadiusMac { mac: MacAddr::ZERO, vlan: None, note: String::new() });
     }
-    hint(ui, "端末の MAC アドレスは、その端末の設定の「ポート」に表示されています。だれが使っているかと認証の記録は「状態」タブで確認できます。");
+    hint(ui, "端末の MAC アドレスは、その端末の設定の「Wi-Fi」に表示され、押すとコピーできます。だれが使っているかと認証の記録は「状態」タブで確認できます。");
 }
 
 fn vrrp(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, _: &[WgChoice]) {
