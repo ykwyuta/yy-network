@@ -287,10 +287,22 @@ pub struct IpRuntime {
     pub manage: crate::manage::ManageRuntime,
     pub mcast: crate::mcast::McastRuntime,
     pub voice: crate::voice::VoiceRuntime,
+    pub desk: crate::desk::DeskRuntime,
     /// Just switched on: ask for an address at the first tick.
     pub(crate) restarted: bool,
     /// IPv4 reassembly buffers.
     pub(crate) frags: HashMap<crate::frag::FragKey, crate::frag::FragBuf>,
+}
+
+/// Output of a command, as the connection wants it.
+fn said(app: &mut App, text: &str) -> Vec<u8> {
+    match app {
+        App::Desk(d) => match &mut d.role {
+            crate::desk::Role::Ssh(s) => s.say(text),
+            _ => text.into(),
+        },
+        _ => text.into(),
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -341,6 +353,8 @@ pub struct IpNode {
     pub manage: crate::manage::Manage,
     #[serde(default, skip_serializing_if = "crate::mcast::Mcast::is_default")]
     pub mcast: crate::mcast::Mcast,
+    #[serde(default, skip_serializing_if = "crate::desk::Office::is_default")]
+    pub office: crate::desk::Office,
     #[serde(default, skip_serializing_if = "crate::voice::Voice::is_default")]
     pub voice: crate::voice::Voice,
     /// Forward proxy.
@@ -497,6 +511,7 @@ impl IpNode {
         ];
         let mut v: Vec<(u8, u16)> = tcp.into_iter().filter(|x| x.0).map(|x| (PROTO_TCP, x.1)).collect();
         v.extend([(s.echo, 7), (s.dns, 53), (s.tftp, 69)].into_iter().filter(|x| x.0).map(|x| (PROTO_UDP, x.1)));
+        v.extend(self.office.ports().into_iter().map(|p| (PROTO_TCP, p.0)));
         if self.radius.enabled {
             v.extend([(PROTO_UDP, crate::radius::AUTH_PORT), (PROTO_UDP, crate::radius::ACCT_PORT)]);
         }
@@ -1195,7 +1210,7 @@ impl IpNode {
             HTTPS_PORT if self.services.https => self.accept_web(ctx, true),
             crate::ftp::FTP_PORT if self.services.ftp => Some(App::Ftp(Default::default())),
             23 if self.services.telnet => Some(App::Cli(CliState::default())),
-            _ => None,
+            _ => self.desk_listen(ctx, port).map(|d| App::Desk(Box::new(d))),
         }
     }
 
@@ -1331,6 +1346,7 @@ impl IpNode {
         let expired = matches!(&app, App::Web(web) if web.timed_out(ctx.now))
             || matches!(&app, App::TcpProbe { output: Some(_), started } if ctx.now.saturating_sub(*started) >= 10 * SEC)
             || matches!(&app, App::FtpClient(c) if c.timed_out(ctx.now))
+            || matches!(&app, App::Desk(d) if d.timed_out(ctx.now))
             || matches!(&app, App::ProxyFront(f) if f.timed_out(ctx.now))
             || matches!(&app, App::ProxyBack(b) if b.timed_out(ctx.now))
             || matches!(&app, App::LbProbe(p) if p.timed_out(ctx.now))
@@ -1392,6 +1408,7 @@ impl IpNode {
         match app {
             App::Ftp(_) => vec![AppAction::Write(b"220 yy-network FTP server ready.\r\n".to_vec())],
             App::FtpData(d) => self.ftp_data_open(ctx, key, d),
+            App::Desk(d) => self.desk_open(ctx, key, d),
             App::ProxyBack(b) => self.proxy_back_open(ctx, b),
             App::LbProbe(p) => {
                 let out = p.open();
@@ -1443,6 +1460,7 @@ impl IpNode {
         match app {
             App::Ftp(s) => self.ftp_server(ctx, key, s, d),
             App::FtpClient(c) => self.ftp_client(ctx, key, c, d),
+            App::Desk(x) => self.desk_data(ctx, key, x, d),
             App::ProxyFront(f) => self.proxy_front_data(ctx, key, f, d),
             App::ProxyBack(b) => self.proxy_back_data(ctx, key, b, d),
             App::LbProbe(p) => {
@@ -1523,6 +1541,10 @@ impl IpNode {
                 vec![AppAction::Close]
             }
             App::ProxyFront(f) => self.proxy_front_closed(ctx, f),
+            App::Desk(d) => {
+                self.desk_closed(ctx, d, None);
+                vec![AppAction::Close]
+            }
             App::ProxyBack(_) | App::LbProbe(_) => {
                 self.tcp_app_finished(ctx, app, key, None);
                 vec![AppAction::Close]
@@ -1660,9 +1682,14 @@ impl IpNode {
 
     /// Commands of the office services.
     fn office_command(&mut self, ctx: &mut Ctx, sink: CommandSink, words: &[&str]) -> Option<(String, bool)> {
+        if let (CommandSink::Telnet(_), ["show", "etherchannel" | "lacp" | "lag" | "wifi" | "wlan" | "ap" | "dot1x" | "port-security" | "guard" | "errdisable" | "lldp" | "cdp" | "spanning-tree", ..] | ["show", "ip", "igmp" | "dhcp", "snooping", ..]) = (sink, words) {
+            self.rt.desk.shows.push((sink, words.join(" ")));
+            return Some((String::new(), true));
+        }
         self.manage_command(ctx, sink, words)
             .or_else(|| self.mcast_command(ctx, words).map(|s| (s, false)))
             .or_else(|| self.voice_command(ctx, sink, words))
+            .or_else(|| self.desk_command(ctx, sink, words))
     }
 
     // ------------------------------------------------------------------
@@ -1716,8 +1743,8 @@ impl IpNode {
             Some(CommandSink::Telnet(key)) => {
                 let clean: String = line.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
                 let text = format!("{}\r\n", clean.replace('\n', "\r\n"));
-                if let Some((c, _)) = self.rt.conns.get_mut(&key) {
-                    c.write(text.as_bytes());
+                if let Some((c, app)) = self.rt.conns.get_mut(&key) {
+                    c.write(&said(app, &text));
                 } else {
                     self.rt.cli_lines.push((key, text));
                 }
@@ -1930,6 +1957,7 @@ impl IpNode {
             App::Bridge { conn_id, .. } => ctx.bridge_out.push(BridgeOut::Close { conn_id: *conn_id }),
             App::Web(web) => self.report_web_finished(ctx, web, error),
             App::FtpData(d) => self.ftp_data_done(ctx, d, error),
+            App::Desk(d) => self.desk_closed(ctx, d, error),
             App::FtpClient(c) => self.ftp_finish(ctx, c, error.unwrap_or("制御接続が終了しました")),
             App::Ftp(_) => self.rt.ftp.forget(key),
             App::ProxyFront(f) => {
@@ -2082,19 +2110,25 @@ impl IpNode {
         self.manage_services_tick(ctx);
         self.mcast_tick(ctx);
         self.voice_tick(ctx);
+        self.desk_tick(ctx);
         self.ospf_tick(ctx);
         self.rip_tick(ctx);
         self.bgp_tick(ctx);
         self.dns_tick(ctx);
         for (key, text) in std::mem::take(&mut self.rt.cli_lines) {
-            if let Some((conn, _)) = self.rt.conns.get_mut(&key) {
-                conn.write(text.as_bytes());
+            if let Some((conn, app)) = self.rt.conns.get_mut(&key) {
+                conn.write(&said(app, &text));
             }
         }
         for sink in std::mem::take(&mut self.rt.cli_finish) {
             match sink {
                 CommandSink::Terminal => self.rt.terminal.busy = false,
                 CommandSink::Telnet(k) => {
+                    if let Some((c, App::Desk(d))) = self.rt.conns.get_mut(&k) {
+                        if let crate::desk::Role::Ssh(s) = &mut d.role {
+                            c.write(&s.command_done());
+                        }
+                    }
                     if let Some((c, App::Cli(st))) = self.rt.conns.get_mut(&k) {
                         if st.busy {
                             st.busy = false;
@@ -2182,6 +2216,7 @@ impl IpNode {
             let app = match a {
                 App::Ftp(_) => "ftp".into(),
                 App::FtpClient(_) => "ftp-client".into(),
+                App::Desk(d) => d.label().into(),
                 App::FtpData(_) => "ftp-data".into(),
                 App::Echo => "echo".to_string(),
                 App::Web(web) => web.label().into(),

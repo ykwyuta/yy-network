@@ -131,19 +131,22 @@ pub enum AfterResolve {
     /// A proxy looks up where its client wants to go.
     Proxy { front: crate::tcp::ConnKey },
     Lookup { notify: Option<CommandSink>, qtype: u16 },
+    /// An office service; `mail`: find the mail server of a domain first.
+    Desk { job: u32, mail: bool, notify: Option<CommandSink> },
 }
 
 impl AfterResolve {
     pub(crate) fn notify(&self) -> Option<CommandSink> {
         match self {
             AfterResolve::Ping { notify, .. } | AfterResolve::Trace { notify } | AfterResolve::Lookup { notify, .. } => *notify,
-            AfterResolve::Web { notify, .. } | AfterResolve::Connect { notify, .. } | AfterResolve::Ftp { notify, .. } | AfterResolve::Tftp { notify, .. } => *notify,
+            AfterResolve::Web { notify, .. } | AfterResolve::Connect { notify, .. } | AfterResolve::Ftp { notify, .. } | AfterResolve::Tftp { notify, .. } | AfterResolve::Desk { notify, .. } => *notify,
             AfterResolve::Http { .. } | AfterResolve::Proxy { .. } => None,
         }
     }
     fn qtype(&self) -> u16 {
         match self {
             AfterResolve::Lookup { qtype, .. } => *qtype,
+            AfterResolve::Desk { mail: true, .. } => TYPE_MX,
             AfterResolve::Ping { family: Some(true), .. } => TYPE_AAAA,
             _ => TYPE_A,
         }
@@ -610,6 +613,10 @@ impl IpNode {
                 self.rt.proxy.resolved.push((front, Ok(ip)));
                 String::new()
             }
+            AfterResolve::Desk { job, .. } => {
+                self.desk_go(ctx, job, Ok(ip));
+                String::new()
+            }
             AfterResolve::Connect { port, notify } => {
                 self.open_probe(ctx, ip, port, notify);
                 String::new()
@@ -658,6 +665,14 @@ impl IpNode {
             self.finish_cli_later(notify);
             return s;
         }
+        if let AfterResolve::Desk { job, mail: true, notify } = then {
+            // (without an MX record the domain itself takes the mail)
+            let host = rrs.iter().filter_map(|r| match &r.data {
+                RData::Mx(p, t) => Some((*p, t.clone())),
+                _ => None,
+            }).min().map_or(name.to_string(), |x| x.1);
+            return self.run_target(ctx, &host, AfterResolve::Desk { job, mail: false, notify });
+        }
         match rrs.iter().find_map(|r| match r.data {
             RData::A(a) => Some(IpAddr::from(a)),
             RData::Aaaa(a) => Some(IpAddr::from(a)),
@@ -667,6 +682,9 @@ impl IpNode {
             None => {
                 if let AfterResolve::Proxy { front } = then {
                     self.rt.proxy.resolved.push((front, Err(format!("{name} にアドレスがありません"))));
+                }
+                if let AfterResolve::Desk { job, .. } = then {
+                    self.desk_go(ctx, job, Err(format!("{name} にアドレスがありません")));
                 }
                 let notify = then.notify();
                 self.finish_cli_later(notify);
@@ -796,6 +814,9 @@ impl IpNode {
         let line = format!("{} を解決できません ({why})", r.name);
         if let AfterResolve::Proxy { front } = r.then {
             self.rt.proxy.resolved.push((front, Err(line.clone())));
+        }
+        if let AfterResolve::Desk { job, .. } = r.then {
+            self.desk_go(ctx, job, Err(line.clone()));
         }
         let notify = r.then.notify();
         self.ping_line(ctx, notify, line);

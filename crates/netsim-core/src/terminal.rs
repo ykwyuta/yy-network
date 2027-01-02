@@ -518,6 +518,9 @@ impl IpNode {
             let p = if proto == crate::packet::PROTO_TCP { "tcp          LISTEN " } else { "udp          UNCONN " };
             result.push_str(&format!("{p} *:{port}  proxy/lb\n"));
         }
+        for (port, name) in self.office.ports() {
+            result.push_str(&format!("tcp          LISTEN  *:{port}  {name}\n"));
+        }
         if self.services.tftp {
             result.push_str("udp          UNCONN  *:69  tftp\n");
         }

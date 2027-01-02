@@ -28,6 +28,8 @@ pub enum App {
     ProxyBack(Box<crate::proxy::ProxyBack>),
     LbProbe(crate::lb::Probe),
     Scan { started: crate::SimTime, done: bool },
+    /// Directory, files, printing, mail, SSH.
+    Desk(Box<crate::desk::Desk>),
 }
 
 #[derive(Clone, Debug, Default)]

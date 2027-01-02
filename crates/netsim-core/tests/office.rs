@@ -4,6 +4,7 @@ use netsim_core::eap::{EapMethod, Login};
 use netsim_core::guard::{PortGuard, Supplicant, Violation};
 use netsim_core::ipnode::{DhcpPool, L3Iface};
 use netsim_core::lldp::Power;
+use netsim_core::resolver::{DnsRecord, RecordType};
 use netsim_core::radius::{RadiusMac, RadiusTarget, RadiusUser};
 use netsim_core::switch::PortMode;
 use netsim_core::{DeviceId, DeviceType, MacAddr, Network, MS, SEC};
@@ -463,4 +464,137 @@ fn phones_ring_and_priority_keeps_them_clear() {
     };
     let (plain, first) = (score(false), score(true));
     assert!(first > 4.0 && plain < 3.6, "{plain} {first}");
+}
+
+use netsim_core::desk::Account;
+use netsim_core::smb::Share;
+
+fn account(name: &str, group: &str) -> Account {
+    Account { name: name.into(), password: format!("pw-{name}"), full_name: format!("{name} さん"), groups: vec![group.into()], ..Default::default() }
+}
+
+/// A directory, a file server, a mail server, a printer and a PC.
+fn desks() -> (Network, [DeviceId; 5]) {
+    let (mut n, core, sw, srv) = campus();
+    let dc = host(&mut n, DeviceType::DirectoryServer, "DC", "10.0.1.20/24", "10.0.1.1");
+    let mail = host(&mut n, DeviceType::MailServer, "MAIL", "10.0.1.21/24", "10.0.1.1");
+    let prn = host(&mut n, DeviceType::Printer, "PRN", "10.0.10.30/24", "10.0.10.1");
+    let pc = host(&mut n, DeviceType::Pc, "PC", "10.0.10.50/24", "10.0.10.1");
+    for (d, to, p) in [(dc, core, 1), (mail, core, 2), (prn, sw, 0), (pc, sw, 1)] {
+        n.connect((d, 0), (to, p)).unwrap();
+    }
+    for p in [0, 1] {
+        n.devices.get_mut(&sw).unwrap().switch.as_mut().unwrap().modes[p] = PortMode::Access { vlan: 10 };
+    }
+    let server = "10.0.1.20".parse().ok();
+    let d = n.ip_mut(dc).unwrap();
+    d.office.accounts = vec![account("sato", "営業部"), account("suzuki", "開発部")];
+    d.dns_records = ["files A 10.0.1.11", "mail A 10.0.1.21", "@ MX 10 mail.corp.example"].iter().map(|l| {
+        let w: Vec<&str> = l.splitn(3, ' ').collect();
+        let t = if w[1] == "MX" { RecordType::Mx } else { RecordType::A };
+        DnsRecord::new(&if w[0] == "@" { "corp.example".into() } else { format!("{}.corp.example", w[0]) }, t, w[2])
+    }).collect();
+    let f = n.ip_mut(srv).unwrap();
+    (f.office.smb, f.office.directory_server, f.office.domain) = (true, server, "corp.example".into());
+    f.office.shares = vec![Share { name: "sales".into(), path: "sales".into(), allowed: vec!["営業部".into()], ..Default::default() }, Share { name: "all".into(), path: "all".into(), read_only: true, ..Default::default() }];
+    f.linux.files.insert("sales/plan.txt".into(), "sell more\n".into());
+    f.linux.files.insert("all/rules.txt".into(), "be kind\n".into());
+    n.ip_mut(mail).unwrap().office.directory_server = server;
+    let p = n.ip_mut(pc).unwrap();
+    (p.dns_server, p.office.directory_server, p.office.domain, p.office.mail_server) = (server, server, "corp.example".into(), "mail.corp.example".into());
+    p.linux.files.insert("report.txt".into(), "line\n".repeat(150));
+    run(&mut n, 3000);
+    (n, [dc, srv, mail, prn, pc])
+}
+
+#[test]
+fn a_day_at_the_office() {
+    let (mut n, [dc, srv, mail, prn, pc]) = desks();
+    assert!(sh(&mut n, pc, "logon sato wrong").contains("パスワードが違います"));
+    let s = sh(&mut n, pc, "logon sato pw-sato");
+    assert!(s.contains("営業部") && s.contains("ログオンしました"), "{s}\n{}", dump(&n));
+    assert!(sh(&mut n, pc, "ldapsearch (&(objectClass=user)(cn=su*))").contains("mail: suzuki@corp.example"));
+    // files: the server lets the directory check the login
+    let s = sh(&mut n, pc, "smbclient //files.corp.example/sales -c \"ls; get plan.txt; put report.txt; mkdir old; rename report.txt old/r1.txt; ls old; rm plan.txt; get nothing\"");
+    assert!(s.contains("plan.txt") && s.contains("10 バイト") && s.contains("r1.txt") && s.contains("plan.txt を削除") && s.contains("nothing: そのファイルはありません"), "{s}\n{}", dump(&n));
+    assert_eq!(n.ip_mut(pc).unwrap().linux.files["plan.txt"], "sell more\n");
+    assert_eq!(n.ip_mut(srv).unwrap().linux.files["sales/old/r1.txt"].len(), 750);
+    assert!(sh(&mut n, pc, "smbclient //files.corp.example/all -c \"get rules.txt; put plan.txt\"").contains("アクセスが拒否"));
+    assert!(sh(&mut n, pc, "smbclient //files.corp.example/sales -U suzuki%pw-suzuki").contains("アクセスが拒否"));
+    assert!(sh(&mut n, pc, "smbclient //files.corp.example/all -U suzuki%x").contains("パスワードが違い"));
+    // printing: 150 lines are 3 pages
+    assert!(sh(&mut n, pc, "lp -h 10.0.10.30 -n 2 report.txt").contains("ジョブ 1"), "{}", dump(&n));
+    assert!(sh(&mut n, pc, "lpstat -h 10.0.10.30").contains("report.txt"));
+    n.ip_mut(prn).unwrap().office.printer.as_mut().unwrap().paper = 4;
+    run(&mut n, 15_000);
+    assert!(n.ip_mut(prn).unwrap().show_printer().contains("用紙切れ") && logged(&n, "%PRINTER"));
+    n.ip_mut(prn).unwrap().office.printer.as_mut().unwrap().paper = 10;
+    sh(&mut n, pc, "lp -h 10.0.10.30 --raw report.txt");
+    run(&mut n, 12_000);
+    let s = n.ip_mut(prn).unwrap().show_printer();
+    assert!(s.contains("用紙 5 枚") && s.contains("生データ"), "{s}");
+    // mail within the company
+    assert!(sh(&mut n, pc, "mail suzuki@corp.example 会議 10時から .").contains("送信しました"), "{}", dump(&n));
+    assert!(sh(&mut n, pc, "mail nobody@other.example hello").contains("送信しました"));
+    sh(&mut n, pc, "logon suzuki pw-suzuki");
+    let s = sh(&mut n, pc, "mail -d");
+    assert!(s.contains("1 通") && s.contains("Subject: 会議") && s.contains("10時から ."), "{s}");
+    assert!(sh(&mut n, pc, "mail").contains("0 通"));
+    run(&mut n, 1000);
+    assert!(sh(&mut n, mail, "mailq").contains("送信待ち") || sh(&mut n, mail, "mailq").contains("差出人に返送"), "{}", sh(&mut n, mail, "mailq"));
+    // five wrong passwords lock the account
+    for _ in 0..6 {
+        sh(&mut n, pc, "logon sato x");
+    }
+    assert!(sh(&mut n, pc, "logon sato pw-sato").contains("ロック"));
+    n.ip_mut(dc).unwrap().office.accounts[1].disabled = true;
+    assert!(sh(&mut n, pc, "logon suzuki pw-suzuki").contains("無効"));
+}
+
+#[test]
+fn mail_finds_the_other_company() {
+    let (mut n, [dc, _, mail, _, pc]) = desks();
+    let core = n.device_by_name("CORE").unwrap();
+    let other = host(&mut n, DeviceType::MailServer, "OTHER", "10.0.1.40/24", "10.0.1.1");
+    n.connect((other, 0), (core, 4)).unwrap();
+    let o = n.ip_mut(other).unwrap();
+    o.office.mail_domain = "shop.example".into();
+    o.office.accounts = vec![account("mori", "")];
+    let d = n.ip_mut(dc).unwrap();
+    d.dns_zones.push("shop.example".into());
+    d.dns_records.push(DnsRecord::new("shop.example", RecordType::Mx, "10 mx.shop.example"));
+    d.dns_records.push(DnsRecord::a("mx.shop.example", "10.0.1.40".parse().unwrap()));
+    n.ip_mut(mail).unwrap().dns_server = "10.0.1.20".parse().ok();
+    run(&mut n, 2000);
+    sh(&mut n, pc, "logon sato pw-sato");
+    sh(&mut n, pc, "mail mori@shop.example order 3個");
+    sh(&mut n, pc, "mail nobody@shop.example order 3個");
+    run(&mut n, 5000);
+    assert!(n.ip_mut(other).unwrap().show_mail().contains("mori         1 通"), "{}", n.ip_mut(mail).unwrap().show_mail());
+    assert!(sh(&mut n, pc, "mail").contains("配達できませんでした"));
+    // no relaying for strangers
+    let p = n.ip_mut(pc).unwrap();
+    p.office.mail_server = "10.0.1.40".into();
+    sh(&mut n, pc, "logoff");
+    assert!(sh(&mut n, pc, "mail x@third.example spam").contains("Relay access denied"));
+}
+
+#[test]
+fn switches_are_managed_over_ssh() {
+    let (mut n, [_, _, _, _, pc]) = desks();
+    let sw = n.device_by_name("SW").unwrap();
+    let o = &mut n.ip_mut(sw).unwrap().office;
+    (o.ssh, o.accounts) = (true, vec![account("admin", "")]);
+    for d in n.devices.values_mut() {
+        d.lldp.enabled = true;
+    }
+    run(&mut n, 3000);
+    let s = sh(&mut n, pc, "ssh admin:pw-admin@10.0.1.2 show lldp");
+    assert!(s.contains("ホスト鍵を記録") && s.contains("CORE"), "{s}\n{}", dump(&n));
+    assert!(sh(&mut n, pc, "ssh admin:pw-admin@10.0.1.2 ping 10.0.1.1").contains("ttl=64") || sh(&mut n, pc, "ssh admin:pw-admin@10.0.1.2 ping 10.0.1.1").contains("TTL"));
+    assert!(sh(&mut n, pc, "ssh admin:nope@10.0.1.2 show arp").contains("Permission denied"));
+    assert!(logged(&n, "%SSH"));
+    // another switch with the same address
+    n.ip_mut(pc).unwrap().rt.desk.ssh_known.insert("10.0.1.2".parse().unwrap(), [1; 32]);
+    assert!(sh(&mut n, pc, "ssh admin:pw-admin@10.0.1.2 show arp").contains("★警告"));
 }

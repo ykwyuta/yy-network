@@ -1103,15 +1103,8 @@ impl Network {
         let d = &self.devices[&dev];
         let words: Vec<&str> = line.split_whitespace().collect();
         let output = match words[..] {
-            ["show", "etherchannel" | "lacp" | "lag", ..] => Some(d.show_lag()),
-            ["show", "wifi" | "wlan" | "wireless" | "ap", ..] | ["iwconfig" | "iw", ..] => Some(d.show_wifi(self.rt.now)),
-            ["show", "dot1x" | "port-security" | "guard" | "errdisable", ..] | ["show", "ip", "dhcp", "snooping", ..] => Some(d.show_guard(self.rt.now)),
-            ["show", "lldp" | "cdp", ..] => Some(d.show_lldp()),
-            ["show", "ip", "igmp", "snooping", ..] => d.switch.as_ref().map(|s| s.show_snooping(&d.port_names())),
             ["show", "qos", ..] => Some(self.show_qos(dev)),
-            ["show", "radius" | "aaa", ..] => d.ip.as_ref().map(|ip| ip.show_radius(self.rt.now)),
-            ["show", "spanning-tree", ..] => d.switch.as_ref().map(|s| s.show_stp(&d.port_names())),
-            _ => None,
+            _ => d.device_show(&words, self.rt.now),
         };
         self.run_ip(dev, |ip, ctx| match output {
             Some(text) => {

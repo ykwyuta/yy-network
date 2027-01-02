@@ -337,6 +337,20 @@ impl Ctx {
 }
 
 impl Device {
+    /// Commands about more than the IP stack.
+    pub(crate) fn device_show(&self, words: &[&str], now: SimTime) -> Option<String> {
+        match words[..] {
+            ["show", "etherchannel" | "lacp" | "lag", ..] => Some(self.show_lag()),
+            ["show", "wifi" | "wlan" | "wireless" | "ap", ..] | ["iwconfig" | "iw", ..] => Some(self.show_wifi(now)),
+            ["show", "dot1x" | "port-security" | "guard" | "errdisable", ..] | ["show", "ip", "dhcp", "snooping", ..] => Some(self.show_guard(now)),
+            ["show", "lldp" | "cdp", ..] => Some(self.show_lldp()),
+            ["show", "ip", "igmp", "snooping", ..] => self.switch.as_ref().map(|s| s.show_snooping(&self.port_names())),
+            ["show", "radius" | "aaa", ..] => self.ip.as_ref().map(|ip| ip.show_radius(now)),
+            ["show", "spanning-tree", ..] => self.switch.as_ref().map(|s| s.show_stp(&self.port_names())),
+            _ => None,
+        }
+    }
+
     pub fn new(id: DeviceId, dtype: DeviceType, name: String, pos: [f32; 2]) -> Self {
         let (n, _) = dtype.default_ports();
         let mut ports: Vec<Port> = (0..n)
@@ -458,6 +472,15 @@ impl Device {
                     node.services = Services { telnet: true, ..Default::default() };
                     node.radius.enabled = dtype == DeviceType::RadiusServer;
                     node.voice.pbx = dtype == DeviceType::Pbx;
+                    match dtype {
+                        DeviceType::DirectoryServer => {
+                            (node.office.directory, node.office.domain) = (true, "corp.example".into());
+                            (node.services.dns, node.dns_zones, node.dns_updates) = (true, vec!["corp.example".into()], true);
+                        }
+                        DeviceType::MailServer => (node.office.mail, node.office.mail_domain) = (true, "corp.example".into()),
+                        DeviceType::Printer => node.office.printer = Some(Default::default()),
+                        _ => {}
+                    }
                     if dtype == DeviceType::MonitorServer {
                         (node.manage.syslog_server, node.manage.ntp_server) = (true, true);
                         node.manage.community = "public".into();
@@ -662,6 +685,10 @@ impl Device {
         self.guard_tick(ctx);
         self.lldp_tick(ctx);
         self.manage_tick(ctx);
+        for (sink, line) in self.ip.as_mut().map_or(vec![], |ip| std::mem::take(&mut ip.rt.desk.shows)) {
+            let text = self.device_show(&line.split(' ').collect::<Vec<_>>(), ctx.now).unwrap_or_default();
+            self.ip.as_mut().unwrap().complete_command(ctx, sink, text);
+        }
         let names = self.port_names();
         let up = self.switch_up(ctx);
         let macs = self.port_macs();

@@ -523,7 +523,11 @@ impl IpNode {
     }
 
     fn radius_answer(&mut self, ctx: &mut Ctx, from: Ipv4Addr, q: &Packet, raw: &[u8]) -> Option<Vec<u8>> {
-        let conf = self.radius.clone();
+        let mut conf = self.radius.clone();
+        if self.office.directory {
+            // the users of the domain on the same server
+            conf.users.extend(self.office.accounts.iter().map(|a| RadiusUser { name: a.name.clone(), password: a.password.clone(), vlan: a.vlan, enabled: !a.disabled }));
+        }
         let (secret, now) = (&conf.secret, ctx.now);
         let (user, nas, station) = (q.text(USER_NAME), q.text(NAS_ID), q.text(CALLING));
         let signed = match q.code {

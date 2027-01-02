@@ -348,6 +348,7 @@ impl EthernetFrame {
                     IpPayload::Tcp(t) if (t.src_port == 179 || t.dst_port == 179) && !crate::bgp::decode_all(&t.payload).is_empty() => {
                         crate::bgp::decode_all(&t.payload).iter().map(|m| m.summary()).collect::<Vec<_>>().join(" / ")
                     }
+                    IpPayload::Tcp(t) if crate::desk::describe_tcp(t).is_some() => crate::desk::describe_tcp(t).unwrap().0,
                     IpPayload::Tcp(t) => format!(
                         "TCP {} → {} [{}] seq={} ack={} len={}",
                         t.src_port,
@@ -525,6 +526,9 @@ impl EthernetFrame {
                             }
                         } else if let Some(dns) = dns_tcp_of(t) {
                             out.push(("L7 DNS over TCP".into(), dns.describe()));
+                        } else if let Some((s, mut v)) = crate::desk::describe_tcp(t) {
+                            v.insert(0, s);
+                            out.push(("L7".into(), v));
                         } else if !t.payload.is_empty() {
                             out.push(("L7 データ".into(), vec![preview(&t.payload)]));
                         }
