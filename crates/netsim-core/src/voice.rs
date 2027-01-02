@@ -679,7 +679,7 @@ impl IpNode {
         let Some(c) = &mut self.rt.voice.call else { return };
         if let Some((data, next, n)) = c.again.as_mut().filter(|a| now >= a.1) {
             *n += 1;
-            *next = now + (500 * MS << (*n).min(3));
+            *next = now + ((500 * MS) << (*n).min(3));
             if *n > 6 {
                 return self.call_over(ctx, "PBX か相手が応答しません");
             }

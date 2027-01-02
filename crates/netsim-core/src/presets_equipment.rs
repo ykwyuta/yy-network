@@ -2,6 +2,12 @@
 //! proxies, VPNs and wireless LAN.
 
 use crate::crypt::{sha256, to_base64};
+use crate::desk::Account;
+use crate::guard::{PortGuard, Supplicant};
+use crate::lldp::Power;
+use crate::mcast::Stream;
+use crate::smb::Share;
+use crate::voice::Extension;
 use crate::device::{DeviceId, DeviceType};
 use crate::ipnode::{DhcpPool, L3Iface, StaticRoute};
 use crate::ipsec::IpsecConn;
@@ -9,7 +15,7 @@ use crate::lacp::LagMode;
 use crate::lb::{HealthCheck, LbMember, LbMode, LbPersistence, VirtualServer};
 use crate::network::Network;
 use crate::presets::{cidr, ip, NetBuilder};
-use crate::resolver::DnsRecord;
+use crate::resolver::{DnsRecord, RecordType};
 use crate::stp::StpMode;
 use crate::switch::PortMode;
 use crate::tunnel::TunnelKind;
@@ -384,6 +390,146 @@ pub(crate) fn office() -> Network {
         wall([500.0, 390.0], [500.0, 520.0], Brick),
         wall([500.0, 360.0], [690.0, 360.0], Board),
     ];
+    rapid(&mut n);
+    n
+}
+
+/// The wired side of an office: servers, two floors with managed switches,
+/// telephones with a PC behind each, a printer and a camera.
+pub(crate) fn company() -> Network {
+    const DC: &str = "10.0.1.10";
+    const MON: &str = "10.0.1.14";
+    let mut n = Network::new();
+    let core = n.dev(L3Switch, "CORE", 460.0, 190.0);
+    for v in [10u16, 20, 50, 60] {
+        let mac = crate::MacAddr::generate(core, 0);
+        n.ip_mut(core).unwrap().ifaces.push(L3Iface::svi(v, mac));
+    }
+    for (i, v) in [1, 10, 20, 50, 60].into_iter().enumerate() {
+        n.addr(core, i, &format!("10.0.{v}.1/24"));
+        if i > 0 {
+            n.ip_mut(core).unwrap().ifaces[i].dhcp_relay = vec![ip(DC)];
+        }
+    }
+    n.ip_mut(core).unwrap().mcast.routing = true;
+    // the way out
+    let gw = n.dev(Router, "GW1", 250.0, 190.0);
+    n.addr(gw, 0, "203.0.113.1/24");
+    n.addr(gw, 1, "10.0.1.254/24");
+    n.link(gw, 1, core, 0);
+    let r = n.ip_mut(gw).unwrap();
+    (r.ifaces[0].nat, r.ifaces[1].nat) = (NatSide::Outside, NatSide::Inside);
+    r.routes.push(StaticRoute { dest: cidr("10.0.0.0/16"), next_hop: ip("10.0.1.1") });
+    n.ip_mut(core).unwrap().set_default_gateway(Some(ip("10.0.1.254")));
+    let www = host(&mut n, Server, "社外サイト", (90.0, 190.0), "203.0.113.80/24", "");
+    n.link(www, 0, gw, 0);
+
+    // the server room
+    let servers = [(DirectoryServer, "DC", DC), (FileServer, "FILES", "10.0.1.11"), (MailServer, "MAIL", "10.0.1.12"), (Pbx, "PBX", "10.0.1.13"), (MonitorServer, "MON", MON)];
+    let [dc, files, mail, pbx, mon] = std::array::from_fn(|i| {
+        let (t, name, a) = servers[i];
+        let d = host(&mut n, t, name, (210.0 + 130.0 * i as f32, 50.0), &format!("{a}/24"), "10.0.1.1");
+        n.link(d, 0, core, 1 + i);
+        n.ip_mut(d).unwrap().dns_server = Some(ip(DC));
+        d
+    });
+    let o = n.ip_mut(dc).unwrap();
+    let person = |name: &str, full: &str, group: &str, vlan| Account {
+        name: name.into(), password: format!("pw-{name}"), full_name: full.into(), groups: vec![group.into()], vlan, disabled: false,
+    };
+    o.office.accounts = vec![person("tanaka", "田中", "営業部", Some(10)), person("suzuki", "鈴木", "開発部", Some(20)), person("admin", "管理者", "管理者", None)];
+    o.radius.enabled = true;
+    o.dns_zones.push("www.example".into()); // stands for the DNS servers outside
+    o.dns_records = vec![
+        DnsRecord::a("files.corp.example", ip("10.0.1.11")), DnsRecord::a("mail.corp.example", ip("10.0.1.12")), DnsRecord::a("www.example", ip("203.0.113.80")),
+        DnsRecord::new("corp.example", RecordType::Mx, "10 mail.corp.example"),
+    ];
+    let f = n.ip_mut(files).unwrap();
+    f.office.smb = true;
+    f.office.shares = vec![
+        Share { name: "sales".into(), path: "sales".into(), allowed: vec!["営業部".into()], ..Default::default() },
+        Share { name: "public".into(), path: "public".into(), ..Default::default() },
+    ];
+    f.linux.files.insert("sales/plan.txt".into(), "4月: 新しいお客様を10社訪問する\n".into());
+    f.linux.files.insert("public/rules.txt".into(), "席を離れるときは画面をロックすること\n".into());
+    n.devices.get_mut(&files).unwrap().wake_on_lan = true;
+    for d in [files, mail] {
+        let o = &mut n.ip_mut(d).unwrap().office;
+        (o.directory_server, o.domain) = (Some(ip(DC)), "corp.example".into());
+    }
+    n.ip_mut(pbx).unwrap().voice.extensions =
+        [("201", "田中"), ("202", "鈴木")].map(|(x, name)| Extension { number: x.into(), password: format!("pw{x}"), name: name.into() }).into();
+
+    // two floors
+    let floors = [1, 2].map(|k| {
+        let sw = n.dev(Switch, &format!("SW-{k}F"), 230.0 + 460.0 * (k - 1) as f32, 310.0);
+        n.addr(sw, 0, &format!("10.0.1.{}/24", k + 1));
+        n.link(sw, 7, core, 5 + k);
+        trunk(&mut n, sw, 7);
+        trunk(&mut n, core, 5 + k);
+        n.ip_mut(sw).unwrap().set_default_gateway(Some(ip("10.0.1.1")));
+        let g = &mut n.devices.get_mut(&sw).unwrap().switch.as_mut().unwrap().guard;
+        (g.dhcp_snooping, g.arp_inspection, g.loop_detect, g.poe_watts, g.recovery_secs) = (true, true, true, 60, 60);
+        g.radius = vec![RadiusTarget { server: ip(DC), secret: "radius-secret".into() }];
+        for p in 0..7 {
+            *g.port_mut(p) = PortGuard { dot1x: true, mab: true, bpdu_guard: true, storm_pps: 500, voice_vlan: Some(50), ..Default::default() };
+        }
+        g.port_mut(7).trusted = true;
+        sw
+    });
+    let mut known = vec![];
+    for (k, (user, x)) in [("tanaka", 130.0), ("suzuki", 590.0)].into_iter().enumerate() {
+        let phone = n.dev(IpPhone, &format!("電話 {}", 201 + k), x, 400.0);
+        n.devices.get_mut(&phone).unwrap().power = Power::Poe;
+        let v = &mut n.ip_mut(phone).unwrap().voice;
+        (v.number, v.password) = (format!("{}", 201 + k), format!("pw{}", 201 + k));
+        n.link(phone, 0, floors[k], 0);
+        let pc = n.dev(Pc, &format!("PC-{user}"), x, 490.0);
+        n.link(pc, 0, phone, 1);
+        let d = n.devices.get_mut(&pc).unwrap();
+        d.dot1x = Some(Supplicant::new(Login { method: EapMethod::Peap, user: user.into(), password: format!("pw-{user}"), verify: true }));
+        let i = d.ip.as_mut().unwrap();
+        i.ifaces[0].dhcp_client = true;
+        let o = &mut i.office;
+        (o.user, o.password, o.mail_server) = (user.into(), format!("pw-{user}"), "mail.corp.example".into());
+        (o.directory_server, o.domain) = (Some(ip(DC)), "corp.example".into());
+    }
+    let printer = n.dev(Printer, "プリンタ", 320.0, 400.0);
+    let camera = n.dev(Camera, "玄関カメラ", 780.0, 400.0);
+    for (d, sw, vlan, note) in [(printer, floors[0], 10, "プリンタ"), (camera, floors[1], 60, "カメラ")] {
+        n.link(d, 0, sw, 1);
+        let d = n.devices.get_mut(&d).unwrap();
+        d.ip.as_mut().unwrap().ifaces[0].dhcp_client = true;
+        known.push((d.ports[0].mac, vlan, note));
+    }
+    n.devices.get_mut(&camera).unwrap().power = Power::Poe;
+    n.ip_mut(camera).unwrap().mcast.stream = Some(Stream { group: ip("239.1.1.1"), port: 5004, kbps: 200 });
+    n.ip_mut(mon).unwrap().mcast.join = vec![ip("239.1.1.1")];
+
+    // addresses for everybody from one server
+    let d = n.ip_mut(dc).unwrap();
+    d.radius.macs = known.iter().map(|(mac, vlan, note)| RadiusMac { mac: *mac, vlan: Some(*vlan), note: (*note).into() }).collect();
+    d.dhcp_pools = [10, 20, 50, 60].map(|v| DhcpPool {
+        subnet: Some(cidr(&format!("10.0.{v}.0/24"))), start: ip(&format!("10.0.{v}.100")), end: ip(&format!("10.0.{v}.199")), gateway: Some(ip(&format!("10.0.{v}.1"))),
+        dns: Some(ip(DC)), lease_secs: 3600, domain: "corp.example".into(), ntp: Some(ip(MON)), sip: (v == 50).then(|| ip("10.0.1.13")), register_dns: true,
+        reserved: if v == 10 { vec![(known[0].0, ip("10.0.10.30"))] } else { vec![] },
+        ..Default::default()
+    }).into();
+
+    // one place to look when something is wrong
+    for d in [core, floors[0], floors[1]] {
+        let d = n.devices.get_mut(&d).unwrap();
+        (d.qos, d.lldp.enabled) = (true, true);
+        d.switch.as_mut().unwrap().igmp_snooping = true;
+        let i = d.ip.as_mut().unwrap();
+        (i.office.ssh, i.office.directory_server, i.office.domain) = (true, Some(ip(DC)), "corp.example".into());
+        i.services.telnet = false;
+    }
+    for d in [core, floors[0], floors[1], gw, dc, files, mail, pbx, printer] {
+        let m = &mut n.ip_mut(d).unwrap().manage;
+        (m.ntp_from, m.syslog_to, m.trap_to, m.community) = (Some(ip(MON)), Some(ip(MON)), Some(ip(MON)), "public".into());
+    }
+    n.ip_mut(mon).unwrap().manage.watch = ["10.0.1.1", "10.0.1.2", "10.0.1.3", "10.0.1.10", "10.0.1.11", "10.0.1.12", "10.0.1.13", "10.0.10.30"].map(ip).into();
     rapid(&mut n);
     n
 }

@@ -598,3 +598,75 @@ fn switches_are_managed_over_ssh() {
     n.ip_mut(pc).unwrap().rt.desk.ssh_known.insert("10.0.1.2".parse().unwrap(), [1; 32]);
     assert!(sh(&mut n, pc, "ssh admin:pw-admin@10.0.1.2 show arp").contains("★警告"));
 }
+
+#[test]
+fn the_sample_office_works() {
+    let mut n = netsim_core::presets::build("company");
+    n.start_dhcp_clients();
+    run(&mut n, 25_000);
+    let at = |n: &Network, name: &str| {
+        let d = n.device_by_name(name).unwrap();
+        (d, n.devices[&d].ip.as_ref().unwrap().ifaces.iter().find_map(|i| i.addr).map_or(String::new(), |a| a.addr.to_string()))
+    };
+    for (name, net) in [("PC-tanaka", "10.0.10."), ("PC-suzuki", "10.0.20."), ("電話 201", "10.0.50."), ("電話 202", "10.0.50."), ("プリンタ", "10.0.10.30"), ("玄関カメラ", "10.0.60.")] {
+        let (_, a) = at(&n, name);
+        assert!(a.starts_with(net), "{name}: {a:?}\n{}", dump(&n));
+    }
+    let (pc, _) = at(&n, "PC-tanaka");
+    let (suzuki, _) = at(&n, "PC-suzuki");
+    assert!(sh(&mut n, pc, "logon").contains("営業部"), "{}", dump(&n));
+    assert!(sh(&mut n, pc, "smbclient //files.corp.example/sales -c \"ls; get plan.txt\"").contains("plan.txt"));
+    assert!(sh(&mut n, pc, "lp -h 10.0.10.30 readme.txt").contains("ジョブ"));
+    assert!(sh(&mut n, pc, "mail suzuki@corp.example 会議 10時から").contains("送信しました"));
+    assert!(sh(&mut n, suzuki, "logon").contains("開発部"));
+    assert!(sh(&mut n, suzuki, "mail").contains("会議"));
+    assert!(sh(&mut n, suzuki, "smbclient //10.0.1.11/sales -c ls").contains("拒否"));
+    let (phone, _) = at(&n, "電話 201");
+    let s = sh(&mut n, phone, "call 202 3");
+    assert!(s.contains("良好"), "{s}\n{}", dump(&n));
+    let s = sh(&mut n, pc, "curl http://www.example/") + &sh(&mut n, pc, "ping -c 1 203.0.113.80") + &sh(&mut n, pc, "nslookup www.example");
+    assert!(s.contains("社外サイト"), "{s}");
+    assert!(sh(&mut n, pc, "ssh admin:pw-admin@10.0.1.2 show lldp").contains("CORE"));
+    let (mon, _) = at(&n, "MON");
+    let s = sh(&mut n, mon, "show monitor") + &sh(&mut n, mon, "mcast show");
+    assert!(!s.contains("停止") && s.contains("SW-2F") && s.contains("239.1.1.1") && s.contains("欠落 0"), "{s}");
+    let (dc, _) = at(&n, "DC");
+    assert!(sh(&mut n, dc, "show dns").to_lowercase().contains("suzuki"), "{}", sh(&mut n, dc, "show dns"));
+    // the monitor notices a server that is off, and can wake it
+    let (files, _) = at(&n, "FILES");
+    n.switch_power(files, false);
+    run(&mut n, 40_000);
+    assert!(sh(&mut n, mon, "show monitor").contains("停止"));
+    let mac = n.devices[&files].ports[0].mac;
+    sh(&mut n, mon, &format!("wakeonlan {mac}"));
+    run(&mut n, 15_000);
+    assert!(!n.devices[&files].off && !sh(&mut n, mon, "show monitor").contains("停止"), "{}", dump(&n));
+    assert!(n.to_json().len() > 1000 && Network::from_json(&n.to_json()).is_ok());
+}
+
+#[test]
+fn the_sample_office_protects_itself() {
+    let mut n = netsim_core::presets::build("company");
+    n.start_dhcp_clients();
+    run(&mut n, 15_000);
+    let floor = ["SW-1F", "SW-2F"].map(|s| n.device_by_name(s).unwrap());
+    // a stranger gets no address
+    let pc = add(&mut n, DeviceType::Pc, "GUEST");
+    n.ip_mut(pc).unwrap().ifaces[0].dhcp_client = true;
+    n.connect((pc, 0), (floor[0], 4)).unwrap();
+    // a ring through a switch without spanning tree
+    let s = add(&mut n, DeviceType::Switch, "RING");
+    n.devices.get_mut(&s).unwrap().switch.as_mut().unwrap().stp.enabled = false;
+    n.connect((s, 0), (floor[0], 2)).unwrap();
+    n.connect((s, 1), (floor[0], 3)).unwrap();
+    n.start_dhcp_clients();
+    run(&mut n, 15_000);
+    assert!(n.ip_mut(pc).unwrap().ifaces[0].addr.is_none());
+    let down = |n: &Network| n.devices[&floor[0]].ports[2..4].iter().filter(|p| p.fault.is_some()).count();
+    assert!(down(&n) > 0, "{}", dump(&n));
+    // not enough power for the phone and the camera
+    n.devices.get_mut(&floor[1]).unwrap().switch.as_mut().unwrap().guard.poe_watts = 10;
+    run(&mut n, 2000);
+    let dark = ["電話 202", "玄関カメラ"].map(|d| n.devices[&n.device_by_name(d).unwrap()].starved);
+    assert_eq!(dark, [false, true]);
+}

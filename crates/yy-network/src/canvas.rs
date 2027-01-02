@@ -811,6 +811,7 @@ fn device_badges(d: &Device, stp_vlan: u16) -> Vec<(String, Color32)> {
     if d.switch.as_ref().and_then(|s| s.stp_instance(stp_vlan).filter(|i| s.stp.enabled && i.is_root() && i.has_peers())).is_some() {
         v.push(("ROOT".into(), Color32::from_rgb(150, 110, 70)));
     }
+    v.extend(crate::office::badges(d));
     v.extend(equipment_badges(d));
     let Some(ip) = &d.ip else { return v };
     if ip.ospf.enabled {
@@ -986,7 +987,7 @@ fn draw_device(p: &egui::Painter, c: Pos2, r: f32, t: DeviceType, selected: bool
             p.rect_filled(tab, 3.0, col);
             p.rect_filled(rect, 4.0, col);
             p.rect_stroke(rect, 4.0, outline, StrokeKind::Outside);
-            p.text(rect.center(), Align2::CENTER_CENTER, "FTP", FontId::proportional(0.5 * r), white);
+            p.text(rect.center(), Align2::CENTER_CENTER, "FILE", FontId::proportional(0.5 * r), white);
         }
         DeviceType::Laptop => {
             let screen = Rect::from_center_size(c + vec2(0.0, -0.2 * r), vec2(1.5 * r, 1.1 * r));

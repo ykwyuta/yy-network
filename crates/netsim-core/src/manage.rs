@@ -33,7 +33,7 @@ const WATCH_PORT: u16 = 49161;
 const WATCH_EVERY: SimTime = 10 * SEC;
 const KEEP: usize = 500;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Manage {
     /// How wrong the clock is when the device starts.
@@ -50,12 +50,6 @@ pub struct Manage {
     pub watch: Vec<Ipv4Addr>,
     /// Answers to "name.local".
     pub mdns: bool,
-}
-
-impl Default for Manage {
-    fn default() -> Self {
-        Manage { clock_error_ms: 0, ntp_server: false, ntp_from: None, syslog_server: false, syslog_to: None, community: String::new(), trap_to: None, watch: vec![], mdns: false }
-    }
 }
 
 impl Manage {
@@ -513,7 +507,7 @@ impl IpNode {
     /// Seconds since 1900 with a binary fraction.
     fn ntp_time(&self, now: SimTime) -> u64 {
         let ms = self.clock(now) as u64;
-        (ms / 1000 + NTP_ERA) << 32 | ((ms % 1000) << 32) / 1000
+        ((ms / 1000 + NTP_ERA) << 32) | (((ms % 1000) << 32) / 1000)
     }
 
     fn ntp_answer(&mut self, ctx: &mut Ctx, from: Ipv4Addr, b: &[u8]) {
@@ -526,7 +520,7 @@ impl IpNode {
             return;
         }
         // (half of the way there and back)
-        let diff = |a: u64, b: u64| (i128::from(a) - i128::from(b)) * 1000 >> 32;
+        let diff = |a: u64, b: u64| ((i128::from(a) - i128::from(b)) * 1000) >> 32;
         let offset = ((diff(word(32), sent) + diff(word(40), now)) / 2) as i64;
         (m.adjust, m.offset_ms, m.stratum) = (m.adjust + offset, offset, Some(b[1] + 1));
         m.next_ntp = ctx.now + 64 * SEC;

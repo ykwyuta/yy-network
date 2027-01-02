@@ -489,7 +489,7 @@ impl Device {
         let Some((tag, text)) = bad else { return true };
         let n = sw.guard.rt.violations.entry(port).or_default();
         *n += 1;
-        if *n == 1 || *n % 100 == 0 {
+        if *n == 1 || n.is_multiple_of(100) {
             ctx.notice(4, tag, format!("{name}: {text} → 破棄"));
         } else {
             ctx.log(Layer::L2, format!("{tag} {name}: {text} → 破棄"));

@@ -10,6 +10,7 @@ mod inspector;
 mod iptables;
 mod lab;
 mod labels;
+mod office;
 mod route_view;
 mod terminal;
 mod trace_view;

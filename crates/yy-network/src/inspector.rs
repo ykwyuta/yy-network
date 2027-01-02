@@ -30,6 +30,9 @@ enum Pending {
     ClearArp(DeviceId),
     ClearMac(DeviceId),
     Remove(DeviceId),
+    Power(DeviceId, bool),
+    /// Type this into the terminal (true: and show it).
+    Run(DeviceId, String, bool),
 }
 
 /// "80" or "1000-2000".
@@ -205,6 +208,10 @@ fn device(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId) {
         if net.devices[&id].ip.is_some() && ui.button("iptables").clicked() {
             app.iptables.open(net, id);
         }
+        let d = &net.devices[&id];
+        if !matches!(d.dtype, DeviceType::Internet | DeviceType::PrivateEndpoint) && ui.button(if d.off { "⏻ 電源を入れる" } else { "⏻ 切る" }).on_hover_text("電源").clicked() {
+            pending.push(Pending::Power(id, d.off));
+        }
     });
     ui.separator();
     match app.inspector_tab {
@@ -245,6 +252,13 @@ fn device(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId) {
                 if let Some(sw) = net.devices.get_mut(&d).and_then(|d| d.switch.as_mut()) {
                     sw.mac_table.clear();
                 }
+            }
+            Pending::Power(d, on) => net.switch_power(d, on),
+            Pending::Run(d, line, show) => {
+                if show {
+                    app.terminal.open(d);
+                }
+                net.terminal_command(d, &line);
             }
             Pending::Remove(d) => {
                 app.terminal.remove(d);
@@ -327,7 +341,7 @@ fn config(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, p
                 ui.end_row();
             }
         });
-        if !matches!(dtype, DeviceType::Pc | DeviceType::Server | DeviceType::Laptop | DeviceType::Smartphone) && ui.button("＋ ポート追加").clicked() {
+        if !matches!(dtype, DeviceType::Pc | DeviceType::Server | DeviceType::Laptop | DeviceType::Smartphone | DeviceType::IpPhone) && ui.button("＋ ポート追加").clicked() {
             d.add_port();
         }
     });
@@ -561,7 +575,18 @@ fn ip_config(
                     ui.label("IPv6/プレフィックス");
                     let cur = ifc.addr6.map(|a| a.to_string()).unwrap_or_default();
                     edits.field::<Ipv6Cidr>(ui, &format!("addr6{id}-{i}"), cur, 150.0, "例 2001:db8::1/64", |v| ifc.addr6 = v);
+                    if is_router {
+                        ui.checkbox(&mut ifc.ra, "RA を送る").on_hover_text("このプレフィックスをルータ広告で知らせ、端末に IPv6 アドレスを作らせます。");
+                    } else {
+                        ui.checkbox(&mut ifc.slaac, "自動").on_hover_text("ルータ広告 (RA) からアドレスとデフォルトゲートウェイを決めます (SLAAC)。");
+                    }
                 });
+                if is_router && dtype != DeviceType::Internet {
+                    ui.horizontal(|ui| {
+                        ui.label("DHCP リレー先");
+                        crate::equipment::many(edits, ui, &format!("relay{id}-{i}"), &mut ifc.dhcp_relay, 160.0, "なし 例 10.0.1.10");
+                    });
+                }
                 if is_router {
                     ui.horizontal(|ui| {
                         ui.label("NAT");
@@ -611,7 +636,7 @@ fn ip_config(
                     }
                 });
             }
-            DeviceType::L3Switch | DeviceType::VpnGateway | DeviceType::AccessPoint | DeviceType::WirelessController => {
+            DeviceType::Switch | DeviceType::L3Switch | DeviceType::VpnGateway | DeviceType::AccessPoint | DeviceType::WirelessController => {
                 ui.horizontal(|ui| {
                     ui.label("SVI追加: VLAN");
                     ui.add(egui::TextEdit::singleline(&mut app.new_subif_vlan).desired_width(40.0));
@@ -720,6 +745,7 @@ fn ip_config(
             }
         }
         ui.checkbox(&mut ip.services.telnet, "Telnetコンソール (TCP 23)");
+        crate::office::ssh(&mut app.edits, ui, ip, id);
         ui.checkbox(&mut ip.services.echo, "Echoサーバ (TCP/UDP 7)");
         ui.checkbox(&mut ip.services.ftp, "FTPサーバ (TCP 21)")
             .on_hover_text("ほかの機器の端末から curl ftp://アドレス/readme.txt で取得できます");
@@ -765,7 +791,10 @@ fn ip_config(
                 ip.port_forwards.push(PortForward { proto: NatProto::Tcp, outside_port: 8080, inside_ip: Ipv4Addr::new(192, 168, 1, 10), inside_port: 80 });
             }
         });
+    }
 
+    if dtype != DeviceType::Internet && dtype != DeviceType::PrivateEndpoint {
+        let edits = &mut app.edits;
         egui::CollapsingHeader::new(RichText::new("DHCPサーバ").strong()).default_open(!ip.dhcp_pools.is_empty()).show(ui, |ui| {
             let mut del = None;
             let ifnames: Vec<String> = ip.ifaces.iter().map(|i| i.name.clone()).collect();
@@ -773,7 +802,9 @@ fn ip_config(
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
                         ui.label("IF");
-                        egui::ComboBox::from_id_salt(("dhif", id, i)).selected_text(&p.iface).show_ui(ui, |ui| {
+                        let relayed = "リレー経由";
+                        egui::ComboBox::from_id_salt(("dhif", id, i)).selected_text(if p.iface.is_empty() { relayed } else { &p.iface }).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut p.iface, String::new(), relayed);
                             for n in &ifnames {
                                 ui.selectable_value(&mut p.iface, n.clone(), n);
                             }
@@ -802,6 +833,7 @@ fn ip_config(
                         ui.label("DNS");
                         edits.field::<Ipv4Addr>(ui, &format!("dhd{id}-{i}"), p.dns.map(|g| g.to_string()).unwrap_or_default(), 110.0, "", |v| p.dns = v);
                     });
+                    crate::office::pool_options(edits, ui, p, &format!("dho{id}-{i}"));
                 });
             }
             if let Some(i) = del {
@@ -821,7 +853,10 @@ fn ip_config(
                 });
             }
         });
+    }
 
+    if is_router && dtype != DeviceType::Internet {
+        let edits = &mut app.edits;
         egui::CollapsingHeader::new(RichText::new("ACL / ファイアウォール").strong()).default_open(!ip.acls.is_empty()).show(ui, |ui| {
             ui.checkbox(&mut ip.stateful_firewall, "ステートフル検査 (許可した通信の戻りパケットを自動で許可)");
             ui.label(RichText::new("上から順に評価し、最初に一致したルールを適用。どれにも一致しなければ拒否 (暗黙のdeny)。IFの ACL in/out に割り当てて使います。").small().weak());
@@ -1034,6 +1069,7 @@ fn dns_config(app: &mut YyApp, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId)
         if !ip.services.dns {
             return;
         }
+        ui.checkbox(&mut ip.dns_updates, "DHCP サーバからの登録を受け付ける (動的DNS)");
         ui.horizontal(|ui| {
             ui.label("権威ゾーン");
             let cur = ip.dns_zones.join(" ");
@@ -1121,7 +1157,10 @@ fn mono(ui: &mut egui::Ui, title: &str, text: String) {
 fn state(ui: &mut egui::Ui, net: &mut Network, id: DeviceId, pending: &mut Vec<Pending>) {
     let now = net.rt.now;
     let d = &net.devices[&id];
-    for (title, text) in crate::equipment::tables(d, now) {
+    if d.qos {
+        mono(ui, "優先制御 (QoS)", net.show_qos(id));
+    }
+    for (title, text) in crate::equipment::tables(d, now).into_iter().chain(crate::office::tables(d, now)) {
         mono(ui, title, text);
     }
     if let Some(sw) = &d.switch {
@@ -1213,6 +1252,30 @@ fn actions(app: &mut YyApp, ui: &mut egui::Ui, net: &mut Network, id: DeviceId, 
             }
             ui.label(RichText::new("ブラウザの代わりに curl でログイン画面へ送ります。結果はターミナルに表示されます。").small().weak());
         });
+    }
+    if let Some((state, keys)) = crate::office::phone_keys(net, id) {
+        ui.group(|ui| {
+            ui.label(RichText::new(state).strong());
+            ui.horizontal_wrapped(|ui| {
+                for (label, line) in keys {
+                    if ui.button(label).clicked() {
+                        pending.push(Pending::Run(id, line, false));
+                    }
+                }
+            });
+        });
+    }
+    let tries = crate::office::suggestions(net, id);
+    if !tries.is_empty() {
+        ui.label(RichText::new("試す").strong());
+        ui.horizontal_wrapped(|ui| {
+            for (label, line) in tries {
+                if ui.button(label).on_hover_text(&line).clicked() {
+                    pending.push(Pending::Run(id, line, true));
+                }
+            }
+        });
+        ui.add_space(4.0);
     }
     let d = &net.devices[&id];
     if let Some(ip) = &d.ip {

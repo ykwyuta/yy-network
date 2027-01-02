@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr};
 pub const FTP_PORT: u16 = 21;
 const DATA_PORT: u16 = 20;
 const TIMEOUT: SimTime = 15 * SEC;
-const README: &str = "yy-network の FTP サーバです。端末で「echo こんにちは > hello.txt」とするとファイルが増えます。\n";
+pub(crate) const README: &str = "yy-network の FTP サーバです。端末で「echo こんにちは > hello.txt」とするとファイルが増えます。\n";
 
 /// Ports waiting for a data connection, with the control connection.
 #[derive(Debug, Default)]

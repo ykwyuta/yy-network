@@ -141,6 +141,13 @@ pub(crate) const HELP: &str = "Linux ネットワークコマンド\n\
   tftp <IP> get|put <ファイル>\n\
   nmap [-p 1-100] <IP>\n\
   curl ftp://<IP|名前>/<ファイル> (-P - でアクティブモード)\n\
+  logon [名前 パスワード] | logoff | whoami | ldapsearch [フィルタ]\n\
+  smbclient //<サーバ>/<共有> [-U 名前%パスワード] -c \"ls; get ファイル; put ファイル\"\n\
+  lp -h <プリンタ> [-n 部数] <ファイル> | lpstat -h <プリンタ> | show printer\n\
+  mail <宛先> <件名> [本文] | mail (受信箱) | mailq | ssh 名前:パスワード@<IP> <コマンド>\n\
+  call <内線番号> [秒数] | answer | hangup | show voice\n\
+  date | ntpq -p | logger <文字列> | show syslog | show monitor | snmpget | snmpwalk -v2c -c <コミュニティ> <IP> [項目]\n\
+  wakeonlan <MAC> | mcast join|leave|send <グループ> | show lldp | show guard | show qos\n\
   iptables | ip6tables (-h で使い方) | iptables-save | iptables-restore (< ファイル または <<EOF) | ipset | nfqueue\n\
   conntrack -L [expect] | dmesg | sysctl [-a] [-w] 名前[=値] | nfct timeout | ip rule | ip route add … table N\n\
   パイプ (| grep など)・リダイレクト (> ファイル)・cat / ls / rm も使えます\n";

@@ -334,7 +334,7 @@ impl IpNode {
         let Some(q) = self.rt.desk.mail.queue.iter_mut().find(|q| q.id == id) else { return };
         q.busy = false;
         q.tries += 1;
-        q.next = ctx.now + (5 * SEC << q.tries.min(6));
+        q.next = ctx.now + ((5 * SEC) << q.tries.min(6));
         q.problem = why.into();
         let give_up = forever || q.tries >= TRIES;
         let (to, mail) = (q.to.clone(), q.mail.clone());
@@ -444,8 +444,7 @@ impl IpNode {
 
     pub(crate) fn pop_client(&mut self, ctx: &mut Ctx, d: &mut Desk) -> Vec<AppAction> {
         let mut out = vec![];
-        loop {
-            let Role::Fetch(f) = &mut d.role else { break };
+        while let Role::Fetch(f) = &mut d.role {
             // steps: 0 greeting, 1 USER, 2 PASS, 3 STAT, 4 RETR…, 5 DELE…, 6 QUIT
             if f.step == 4 && f.count > 0 {
                 // (an answer of many lines)

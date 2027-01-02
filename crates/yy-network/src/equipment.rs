@@ -34,22 +34,22 @@ impl<T: FromStr> FromStr for Many<T> {
     }
 }
 
-fn many<T: FromStr + ToString>(e: &mut Edits, ui: &mut egui::Ui, key: &str, v: &mut Vec<T>, width: f32, hint: &str) {
+pub(crate) fn many<T: FromStr + ToString>(e: &mut Edits, ui: &mut egui::Ui, key: &str, v: &mut Vec<T>, width: f32, hint: &str) {
     let cur = v.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
     e.field::<Many<T>>(ui, key, cur, width, hint, |x| *v = x.map(|x| x.0).unwrap_or_default());
 }
 
-fn addr(e: &mut Edits, ui: &mut egui::Ui, key: &str, v: &mut Ipv4Addr, hint: &str) {
+pub(crate) fn addr(e: &mut Edits, ui: &mut egui::Ui, key: &str, v: &mut Ipv4Addr, hint: &str) {
     let cur = if v.is_unspecified() { String::new() } else { v.to_string() };
     e.field::<Ipv4Addr>(ui, key, cur, 110.0, hint, |x| *v = x.unwrap_or(Ipv4Addr::UNSPECIFIED));
 }
 
-fn text(ui: &mut egui::Ui, label: &str, v: &mut String, width: f32, hint: &str) {
+pub(crate) fn text(ui: &mut egui::Ui, label: &str, v: &mut String, width: f32, hint: &str) {
     ui.label(label);
     ui.add(egui::TextEdit::singleline(v).desired_width(width).hint_text(hint));
 }
 
-fn choose<T: Copy + PartialEq>(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &mut T, all: &[T], name: impl Fn(&T) -> String) {
+pub(crate) fn choose<T: Copy + PartialEq>(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &mut T, all: &[T], name: impl Fn(&T) -> String) {
     egui::ComboBox::from_id_salt(id).selected_text(name(v)).show_ui(ui, |ui| {
         for x in all {
             ui.selectable_value(v, *x, name(x));
@@ -57,11 +57,11 @@ fn choose<T: Copy + PartialEq>(ui: &mut egui::Ui, id: impl std::hash::Hash + std
     });
 }
 
-fn hint(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).small().weak());
 }
 
-fn section(ui: &mut egui::Ui, title: &str, open: bool, body: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn section(ui: &mut egui::Ui, title: &str, open: bool, body: impl FnOnce(&mut egui::Ui)) {
     egui::CollapsingHeader::new(RichText::new(title).strong()).default_open(open).show(ui, body);
 }
 
@@ -112,15 +112,17 @@ pub fn device_config(e: &mut Edits, ui: &mut egui::Ui, d: &mut Device) {
     if d.ips.is_some() {
         ips(ui, d);
     }
-    if d.switch.is_some() || d.dtype == DeviceType::Router {
+    let phone = d.dtype == DeviceType::IpPhone;
+    if (d.switch.is_some() && !phone) || d.dtype == DeviceType::Router {
         lags(ui, d);
     }
-    if d.switch.is_some() {
+    if d.switch.is_some() && !phone {
         mirror(ui, d);
-        if d.ip.is_some() {
+        if d.ip.is_some() && d.dtype != DeviceType::Switch {
             switch_extras(e, ui, d);
         }
     }
+    crate::office::device_config(e, ui, d);
 }
 
 fn lags(ui: &mut egui::Ui, d: &mut Device) {
@@ -299,7 +301,7 @@ fn ips(ui: &mut egui::Ui, d: &mut Device) {
 // ---------------------------------------------------------------------------
 
 /// The RADIUS servers that access points ask.
-fn radius_servers(e: &mut Edits, ui: &mut egui::Ui, key: &str, list: &mut Vec<RadiusTarget>) {
+pub(crate) fn radius_servers(e: &mut Edits, ui: &mut egui::Ui, key: &str, list: &mut Vec<RadiusTarget>) {
     ui.label("RADIUS サーバ (上から順に使う)");
     let mut del = None;
     for (i, t) in list.iter_mut().enumerate() {
@@ -529,8 +531,7 @@ fn station(ui: &mut egui::Ui, d: &mut Device) {
 /// can do everything) under one heading.
 pub fn ip_config(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId, dtype: DeviceType, wg: &[WgChoice], main: bool) {
     use DeviceType::*;
-    type Part = fn(&mut Edits, &mut egui::Ui, &mut IpNode, DeviceId, &[WgChoice]);
-    let parts: [(&str, Part, bool, bool); 7] = [
+    let mut parts: Vec<(&str, crate::office::Part, bool, bool)> = vec![
         ("認証サーバ (RADIUS)", radius, dtype == DeviceType::RadiusServer, ip.radius.enabled),
         ("ロードバランサ / リバースプロキシ / WAF", lb, matches!(dtype, LoadBalancer | Waf), !ip.lb.is_empty()),
         ("フォワードプロキシ", proxy, dtype == Proxy, ip.proxy.enabled),
@@ -539,7 +540,8 @@ pub fn ip_config(e: &mut Edits, ui: &mut egui::Ui, ip: &mut IpNode, id: DeviceId
         ("IPsec", ipsec, dtype == VpnGateway, !ip.ipsec.is_empty()),
         ("ゲートウェイの冗長化 (VRRP)", vrrp, matches!(dtype, Router | L3Switch | Firewall), !ip.vrrp.is_empty()),
     ];
-    let router = matches!(dtype, Router | L3Switch | Firewall);
+    parts.extend(crate::office::parts(dtype, ip));
+    let router = matches!(dtype, Router | L3Switch | Firewall | Pc | Laptop | Smartphone | Server);
     for (title, part, own, used) in &parts {
         let first = *own && !router;
         if first == main && (*own || *used) {

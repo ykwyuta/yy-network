@@ -372,8 +372,7 @@ impl IpNode {
 
     pub(crate) fn ssh_serve(&mut self, ctx: &mut Ctx, key: ConnKey, d: &mut Desk) -> Vec<AppAction> {
         let mut out = vec![];
-        loop {
-            let Role::Ssh(s) = &mut d.role else { break };
+        while let Role::Ssh(s) = &mut d.role {
             if s.asking.is_some() {
                 break;
             }

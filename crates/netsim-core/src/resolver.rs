@@ -1507,6 +1507,9 @@ impl IpNode {
             for r in &self.dns_records {
                 let _ = writeln!(s, "  {:<28} {:<5} {}", r.name, r.rtype.name(), r.value);
             }
+            for r in &self.rt.dns.dynamic {
+                let _ = writeln!(s, "  {:<28} {:<5} {} (動的に登録)", r.name, r.rtype.name(), r.value);
+            }
         }
         if !self.rt.dns.cache.is_empty() {
             let _ = writeln!(s, "キャッシュ:");

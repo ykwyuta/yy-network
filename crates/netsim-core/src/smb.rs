@@ -388,8 +388,7 @@ fn sizes(size: u64, folder: bool) -> Vec<u8> {
 impl IpNode {
     pub(crate) fn smb_serve(&mut self, ctx: &mut Ctx, key: ConnKey, d: &mut Desk) -> Vec<AppAction> {
         let mut out = vec![];
-        loop {
-            let Role::Smb(s) = &mut d.role else { break };
+        while let Role::Smb(s) = &mut d.role {
             if s.waiting.is_some() {
                 break;
             }
@@ -906,7 +905,7 @@ impl Client {
 impl IpNode {
     /// A file of this device by name.
     pub(crate) fn file(&self, name: &str) -> Option<String> {
-        self.linux.files.get(name).or_else(|| self.linux.files.get(name.trim_start_matches('/'))).cloned()
+        self.linux.files.get(name).or_else(|| self.linux.files.get(name.trim_start_matches('/'))).cloned().or_else(|| (name == "readme.txt").then(|| crate::ftp::README.into()))
     }
 
     pub(crate) fn smb_client(&mut self, ctx: &mut Ctx, d: &mut Desk) -> Vec<AppAction> {

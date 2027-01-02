@@ -15,6 +15,7 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("nat", "NAT + 外部公開 (実PCのブラウザ/telnetから接続)"),
     ("iptables", "iptables: LinuxルータでLAN / DMZ / WANを守る (フィルタ・NAT・公開サーバ)"),
     ("office", "社内LAN: 社員は802.1Xで部署別VLANへ・来客はWebログイン・壁のあるフロア"),
+    ("company", "社内LAN 有線編: ドメイン・共有・印刷・メール・IP電話・監視カメラ・機器の監視"),
     ("lan", "基本: スイッチで繋いだLAN"),
     ("web", "Web: HTTP / HTTPS サーバとターミナル"),
     ("case-lan", "演習1・初級: つながらない受付PC"),
@@ -68,6 +69,7 @@ pub fn build(name: &str) -> Network {
         "vpn" => crate::presets_equipment::vpn(),
         "vxlan" => crate::presets_equipment::vxlan(),
         "office" => crate::presets_equipment::office(),
+        "company" => crate::presets_equipment::company(),
         "wifi" => crate::presets_equipment::wireless(),
         _ => nat(),
     }
