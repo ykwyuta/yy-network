@@ -24,6 +24,11 @@ struct Hop {
 }
 
 impl RouteWindow {
+    /// Close the window; true if it was open.
+    pub(crate) fn close(&mut self) -> bool {
+        self.selected.take().is_some()
+    }
+
     pub(crate) fn open(&mut self, net: &Network, id: DeviceId) {
         let Some(device) = net.devices.get(&id) else {
             return;
@@ -106,11 +111,12 @@ impl RouteWindow {
         let id = self.selected?;
         let mut open = true;
         let mut selected = None;
-        egui::Window::new(format!("通信経路 · {}", self.title))
+        let window = egui::Window::new(format!("通信経路 · {}", self.title))
             .id(egui::Id::unique("terminal-route"))
             .default_size([780.0, 400.0])
             .max_width(root.ctx().content_rect().width() * 0.9)
-            .max_height(root.ctx().content_rect().height() * 0.8)
+            .max_height(root.ctx().content_rect().height() * 0.8);
+        crate::util::phone_window(window, root.ctx())
             .open(&mut open)
             .show(root.ctx(), |ui| {
                 ui.horizontal_wrapped(|ui| {

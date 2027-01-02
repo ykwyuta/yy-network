@@ -93,14 +93,27 @@ impl PacketRows {
 
 pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
     // The controls must not widen the panel: everything below would follow
-    // and be cut off at the right. Phones have no height for a second row.
-    if app.compact {
+    // and be cut off at the right. Landscape phones have no height for a
+    // second row; the portrait sheet does.
+    if app.compact && !app.portrait {
         egui::ScrollArea::horizontal().id_salt("trace_controls").show(ui, |ui| ui.horizontal(|ui| controls(app, ui)));
     } else {
         ui.horizontal_wrapped(|ui| controls(app, ui));
     }
     ui.separator();
     match app.bottom_tab {
+        // phone: the list, or the chosen packet with a way back to it
+        BottomTab::Packets if app.compact => {
+            if app.selected_trace.is_some() {
+                if ui.button("← パケット一覧").clicked() {
+                    app.selected_trace = None;
+                } else {
+                    packet_detail(app, ui);
+                }
+            } else {
+                packet_list(app, ui);
+            }
+        }
         BottomTab::Packets => ui.columns(2, |cols| {
             packet_list(app, &mut cols[0]);
             packet_detail(app, &mut cols[1]);
@@ -165,7 +178,9 @@ fn packet_list(app: &mut YyApp, ui: &mut egui::Ui) {
     if app.follow_trace {
         scroll = scroll.stick_to_bottom(true);
     }
-    scroll.show_rows(ui, 18.0, app.trace_rows.matches.len(), |ui, range| {
+    let compact = app.compact;
+    let row_height = if compact { 44.0 } else { 18.0 };
+    scroll.show_rows(ui, row_height, app.trace_rows.matches.len(), |ui, range| {
         let rows: Vec<_> = {
             let state = lock(&shared);
             let net = &state.net;
@@ -175,21 +190,61 @@ fn packet_list(app: &mut YyApp, ui: &mut egui::Ui) {
                     TraceStatus::Delivered => "✔",
                     TraceStatus::Dropped(_) => "✖",
                 };
-                let text = format!(
-                    "{:>6} {} {} {} → {}  {}",
-                    id, fmt_time(t.t_start), status,
-                    name(net, t.from.0, t.from.1),
-                    name(net, t.to.0, t.to.1),
-                    t.frame.summary()
-                );
+                let text = if compact {
+                    // two short lines fit a phone better than one long one
+                    format!(
+                        "{status} {}  #{id} {}s\n{} → {}",
+                        t.frame.summary(), fmt_time(t.t_start),
+                        name(net, t.from.0, t.from.1),
+                        name(net, t.to.0, t.to.1),
+                    )
+                } else {
+                    format!(
+                        "{:>6} {} {} {} → {}  {}",
+                        id, fmt_time(t.t_start), status,
+                        name(net, t.from.0, t.from.1),
+                        name(net, t.to.0, t.to.1),
+                        t.frame.summary()
+                    )
+                };
                 (id, util::proto_color(t.frame.class()), text)
             })).collect()
         };
         for row in rows {
             let Some((id, color, text)) = row else {
-                ui.allocate_space(egui::vec2(0.0, 18.0));
+                ui.allocate_space(egui::vec2(0.0, row_height));
                 continue;
             };
+            if compact {
+                // two lines, each cut with "…" at the screen edge
+                let selected = app.selected_trace == Some(id);
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_height - 4.0), egui::Sense::click());
+                let bg = if selected {
+                    ui.visuals().selection.bg_fill
+                } else if resp.hovered() {
+                    ui.visuals().widgets.hovered.weak_bg_fill
+                } else {
+                    Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(rect, 4.0, bg);
+                ui.painter().circle_filled(egui::pos2(rect.left() + 9.0, rect.top() + 11.0), 5.0, color);
+                let mut lines = text.splitn(2, '\n');
+                let width = rect.width() - 26.0;
+                for (k, (size, tint)) in [(14.0, ui.visuals().strong_text_color()), (12.5, ui.visuals().weak_text_color())].into_iter().enumerate() {
+                    let mut job = egui::text::LayoutJob::single_section(
+                        lines.next().unwrap_or("").to_string(),
+                        egui::TextFormat { font_id: egui::FontId::proportional(size), color: tint, ..Default::default() },
+                    );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+                    let galley = ui.painter().layout_job(job);
+                    ui.painter().galley(egui::pos2(rect.left() + 20.0, rect.top() + 2.0 + k as f32 * 20.0), galley, tint);
+                }
+                if resp.clicked() {
+                    app.selected_trace = Some(id);
+                    app.follow_trace = false;
+                }
+                continue;
+            }
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                 ui.painter().circle_filled(rect.center(), 4.5, color);
