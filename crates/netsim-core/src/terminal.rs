@@ -9,7 +9,7 @@ use crate::web::WebRequest;
 use crate::{fmt_time, SimTime};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandSink {
@@ -107,6 +107,27 @@ impl Terminal {
     }
 }
 
+/// Put words split at spaces back together where they were quoted.
+pub(crate) fn unquote(words: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut open: Option<char> = None;
+    for w in words {
+        if open.is_some() {
+            out.last_mut().unwrap().push(' ');
+        } else {
+            out.push(String::new());
+        }
+        for c in w.chars() {
+            match open {
+                Some(q) if c == q => open = None,
+                None if c == '\'' || c == '"' => open = Some(c),
+                _ => out.last_mut().unwrap().push(c),
+            }
+        }
+    }
+    out
+}
+
 pub(crate) const HELP: &str = "Linux ネットワークコマンド\n\
   hostname | ip addr | ip link | ifconfig\n\
   ip [-4|-6] route | ip route get <IP> | route -n\n\
@@ -114,7 +135,25 @@ pub(crate) const HELP: &str = "Linux ネットワークコマンド\n\
   ping [-4|-6] [-c 回数] [-s サイズ] <IP|名前> | traceroute [-n] <IP|名前> | tracepath <IP|名前>\n\
   dig [@IPv4] <名前> [種別] | dig -x <IP> | nslookup <名前|IP> | host <名前|IP>\n\
   curl [-I|-i] <http(s)://URL> | wget -O - <http(s)://URL>\n\
-  nc -zv <IP|名前> <ポート> | udp <IPv4> <ポート> <文字列> | tcpdump [-n] [-i IF] [-c 件数] | clear\n";
+  nc -zv <IP|名前> <ポート> | udp <IP> <ポート> <文字列> | tcpdump [-n] [-i IF] [-c 件数] | clear\n\
+  curl [-d 本文] [-H ヘッダ] [-b Cookie] [-x プロキシ:3128 [-U 名前:パスワード]] <URL>\n\
+  curl [-u 名前:パスワード] [-T 送るファイル] [-Q 'DELE ファイル'] ftp://<IP>/<ファイル>\n\
+  tftp <IP> get|put <ファイル>\n\
+  nmap [-p 1-100] <IP>\n\
+  curl ftp://<IP|名前>/<ファイル> (-P - でアクティブモード)\n\
+  logon [名前 パスワード] | logoff | whoami | ldapsearch [フィルタ] | join <ドメイン> <名前> <パスワード> [IP]\n\
+  kinit [名前 パスワード] | klist | kdestroy | gpupdate | gpresult | net use [S: //サーバ/共有]\n\
+  smbclient //<サーバ>/<共有> [-U 名前%パスワード] -c \"ls; get ファイル; put ファイル\" [-e] | smbclient -L <サーバ>\n\
+  lp -h <プリンタ> [-n 部数] <ファイル> | lpstat -h <プリンタ> | show printer\n\
+  mail <宛先> <件名> [本文] | mail (受信箱) | mail -f <フォルダ> | mailq | ssh 名前:パスワード@<IP> <コマンド>\n\
+  call <内線番号> [秒数] | answer | hangup | show voice\n\
+  date | ntpq -p | logger <文字列> | show syslog | show monitor | snmpget | snmpwalk -v2c -c <コミュニティ> <IP> [項目]\n\
+  snmpget -v3 -u <名前> -a SHA -A <認証> -x AES -X <暗号> <IP> <項目>\n\
+  ssh-keygen | ssh-copy-id 名前:パスワード@<IP> | scp <ファイル> 名前@<IP>:<ファイル> | sftp 名前@<IP> ls [フォルダ]\n\
+  wakeonlan <MAC> | mcast join|leave|send <グループ> | show lldp | show guard | show qos\n\
+  iptables | ip6tables (-h で使い方) | iptables-save | iptables-restore (< ファイル または <<EOF) | ipset | nfqueue\n\
+  conntrack -L [expect] | dmesg | sysctl [-a] [-w] 名前[=値] | nfct timeout | ip rule | ip route add … table N\n\
+  パイプ (| grep など)・リダイレクト (> ファイル)・cat / ls / rm も使えます\n";
 
 impl IpNode {
     pub fn terminal_command(&mut self, ctx: &mut Ctx, command: &str) {
@@ -128,7 +167,11 @@ impl IpNode {
         }
         self.rt
             .terminal
-            .push(&format!("{} $ {command}", ctx.dev_name));
+            .push(&if self.in_heredoc(CommandSink::Terminal) {
+                format!("> {command}")
+            } else {
+                format!("{} $ {command}", ctx.dev_name)
+            });
         let mut words = command.split_whitespace();
         if words.next() == Some("tcpdump") {
             let result = self.start_capture(words);
@@ -227,6 +270,9 @@ impl IpNode {
                 true,
             ),
             ["curl", args @ ..] => self.terminal_curl(ctx, sink, args),
+            ["nmap", args @ ..] => self.scan_command(ctx, sink, args),
+            ["tftp", host, op @ ("get" | "put"), file] => self.tftp_command(ctx, sink, host, *op == "get", file),
+            ["tftp", ..] => ("使い方: tftp <IP|名前> get|put <ファイル>".into(), false),
             ["wget", "-O", "-", url] => self.terminal_curl(ctx, sink, &[*url]),
             ["wget", ..] => ("使い方: wget -O - <http(s)://URL>".into(), false),
             ["nc" | "netcat", "-zv" | "-vz" | "-z", host, port]
@@ -250,18 +296,18 @@ impl IpNode {
                 )
             }
             ["udp", address, port, data @ ..] if !data.is_empty() => {
-                let target = address.parse::<Ipv4Addr>().ok().zip(port.parse::<u16>().ok());
+                let target = address.parse::<IpAddr>().ok().zip(port.parse::<u16>().ok());
                 let Some((address, port)) = target.filter(|(_, p)| *p > 0) else {
-                    return Some(("使い方: udp <IPv4> <ポート> <文字列>".into(), false));
+                    return Some(("使い方: udp <IP> <ポート> <文字列>".into(), false));
                 };
                 let data = data.join(" ").into_bytes();
                 if data.len() > 65_507 {
                     return Some(("UDPペイロードが長すぎます".into(), false));
                 }
-                self.udp_probe(ctx, std::net::SocketAddrV4::new(address, port), data, sink);
+                self.udp_probe(ctx, std::net::SocketAddr::new(address, port), data, sink);
                 (String::new(), true)
             }
-            ["udp", ..] => ("使い方: udp <IPv4> <ポート> <文字列>".into(), false),
+            ["udp", ..] => ("使い方: udp <IP> <ポート> <文字列>".into(), false),
             ["nc" | "netcat", ..] => ("使い方: nc -zv <IP|名前> <ポート>".into(), false),
             _ => return None,
         };
@@ -311,7 +357,13 @@ impl IpNode {
     }
 
     fn linux_interfaces(&self, ctx: &Ctx, link_only: bool, ipv6: Option<bool>) -> String {
-        let mut output = String::new();
+        let mut output = String::from("1: lo: <UP> mtu 65536\n    link/loopback 00:00:00:00:00:00\n");
+        if !link_only && ipv6 != Some(true) {
+            output.push_str("    inet 127.0.0.1/8\n");
+        }
+        if !link_only && ipv6 != Some(false) {
+            output.push_str("    inet6 ::1/128\n");
+        }
         for (i, iface) in self.ifaces.iter().enumerate() {
             let carrier = iface.port.and_then(|port| ctx.port_up.get(port)).copied();
             let state = if !iface.enabled {
@@ -324,7 +376,7 @@ impl IpNode {
             let _ = writeln!(
                 output,
                 "{}: {}: <{state}> mtu {}",
-                i + 1,
+                i + 2,
                 iface.name,
                 iface.mtu
             );
@@ -345,23 +397,70 @@ impl IpNode {
 
     fn terminal_curl(&mut self, ctx: &mut Ctx, sink: CommandSink, args: &[&str]) -> (String, bool) {
         let (mut head, mut headers, mut target) = (false, false, None);
-        for arg in args {
-            match *arg {
+        let (mut job, mut login) = (crate::ftp::FtpJob::default(), None);
+        let mut extra = WebRequest { proxy: self.http_proxy.as_deref().and_then(crate::web::parse_proxy), ..Default::default() };
+        // the words come split at spaces: join what was quoted
+        let args = crate::terminal::unquote(args);
+        let mut args = args.iter().map(String::as_str);
+        const USAGE: &str = "使い方: curl [-I|-i] [-d 本文] [-H ヘッダ] [-b Cookie] [-x プロキシ:ポート [-U 名前:パスワード]] <http(s)://URL>";
+        while let Some(arg) = args.next() {
+            match arg {
+                "-P" | "--ftp-port" => {
+                    args.next();
+                    job.active = true;
+                }
+                "-d" | "--data" | "-H" | "--header" | "-b" | "--cookie" | "-A" | "--user-agent" | "-x" | "--proxy" | "-U" | "--proxy-user" | "-u" | "--user" | "-T" | "--upload-file" | "-Q" | "--quote" => {
+                    let Some(v) = args.next() else { return (USAGE.into(), false) };
+                    match arg {
+                        "-d" | "--data" => extra.body = Some(v.as_bytes().to_vec()),
+                        "-H" | "--header" => extra.headers.push(v.into()),
+                        "-b" | "--cookie" => extra.headers.push(format!("Cookie: {v}")),
+                        "-A" | "--user-agent" => extra.headers.push(format!("User-Agent: {v}")),
+                        "-U" | "--proxy-user" => extra.proxy_user = Some(v.into()),
+                        "-u" | "--user" => login = Some(v.to_string()),
+                        "-Q" | "--quote" => job.quote.push(v.into()),
+                        "-T" | "--upload-file" => match self.linux.files.get(v) {
+                            Some(text) => job.upload = Some((v.into(), crate::blob::unpack(text))),
+                            None => return (format!("curl: {v}: そのようなファイルはありません"), false),
+                        },
+                        _ => {
+                            extra.proxy = crate::web::parse_proxy(v);
+                            if extra.proxy.is_none() {
+                                return (USAGE.into(), false);
+                            }
+                        }
+                    }
+                }
+                "--noproxy" => {
+                    args.next();
+                    extra.proxy = None;
+                }
                 "-I" | "--head" => head = true,
                 "-i" | "--include" => headers = true,
                 "-s" | "--silent" | "-S" | "--show-error" => {}
                 value if !value.starts_with('-') && target.is_none() => target = Some(value),
-                _ => return ("使い方: curl [-I|-i] <http(s)://URL>".into(), false),
+                _ => return (USAGE.into(), false),
             }
         }
         let Some(target) = target else {
-            return ("使い方: curl [-I|-i] <http(s)://URL>".into(), false);
+            return (USAGE.into(), false);
         };
+        if let Some(rest) = target.strip_prefix("ftp://") {
+            return self.ftp_start(ctx, sink, rest, job, login);
+        }
         match WebRequest::parse(target) {
             Ok(mut request) => {
                 request.head = head;
                 request.include_headers = headers;
-                let host = request.host.clone();
+                if let Some(u) = login {
+                    extra.headers.push(format!("Authorization: Basic {}", crate::proxy::base64(u.as_bytes())));
+                }
+                if let Some((_, data)) = job.upload {
+                    extra.body = Some(data);
+                }
+                (request.body, request.headers) = (extra.body, extra.headers);
+                (request.proxy, request.proxy_user) = (extra.proxy, extra.proxy_user);
+                let host = request.connect_to().0;
                 (
                     self.run_target(
                         ctx,
@@ -414,6 +513,7 @@ impl IpNode {
         let mut result = String::from("プロトコル  状態    ローカルアドレス\n");
         for (enabled, port, name) in [
             (self.services.echo, 7, "echo"),
+            (self.services.ftp, crate::ftp::FTP_PORT, "ftp"),
             (self.services.telnet, 23, "telnet"),
             (self.services.dns, 53, "dns"),
             (self.services.http, crate::web::HTTP_PORT, "http"),
@@ -423,6 +523,16 @@ impl IpNode {
             if enabled {
                 result.push_str(&format!("tcp          LISTEN  *:{port}  {name}\n"));
             }
+        }
+        for (proto, port) in self.proxy_ports() {
+            let p = if proto == crate::packet::PROTO_TCP { "tcp          LISTEN " } else { "udp          UNCONN " };
+            result.push_str(&format!("{p} *:{port}  proxy/lb\n"));
+        }
+        for (port, name) in self.office.ports() {
+            result.push_str(&format!("tcp          LISTEN  *:{port}  {name}\n"));
+        }
+        if self.services.tftp {
+            result.push_str("udp          UNCONN  *:69  tftp\n");
         }
         if self.services.dns {
             result.push_str("udp          UNCONN  *:53  dns\n");

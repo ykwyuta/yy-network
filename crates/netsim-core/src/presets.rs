@@ -13,6 +13,9 @@ use std::net::Ipv4Addr;
 
 pub const PRESETS: &[(&str, &str)] = &[
     ("nat", "NAT + 外部公開 (実PCのブラウザ/telnetから接続)"),
+    ("iptables", "iptables: LinuxルータでLAN / DMZ / WANを守る (フィルタ・NAT・公開サーバ)"),
+    ("office", "社内LAN: 社員は802.1Xで部署別VLANへ・来客はWebログイン・壁のあるフロア"),
+    ("company", "社内LAN 有線編: ドメイン・共有・印刷・メール・IP電話・監視カメラ・機器の監視"),
     ("lan", "基本: スイッチで繋いだLAN"),
     ("web", "Web: HTTP / HTTPS サーバとターミナル"),
     ("case-lan", "演習1・初級: つながらない受付PC"),
@@ -30,10 +33,19 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("rip", "RIPv2: 距離ベクタ型ルーティングとポイズンリバース"),
     ("ospf-vlink", "OSPF 仮想リンク: バックボーンに直結しないエリア2をエリア1経由で接続"),
     ("bgp", "BGP-4: 3つのAS間の経路交換 (eBGP / iBGP / 最適経路選択)"),
+    ("redundancy", "冗長化: VRRPでゲートウェイを二重化、LACPでリンクを束ねる"),
+    ("lb", "ロードバランサ: L4 / L7 (HTTPS終端・Cookie・パス振り分け)"),
+    ("security", "セキュリティ: IPS・WAF・IDS (ミラーポート) で攻撃を防ぐ"),
+    ("proxy", "プロキシとファイルサーバ: サイト制限・キャッシュ・FTP / TFTP"),
+    ("domain", "実機のドメイン参加: 本物の Windows PC を WireGuard で社内につなぎ、ドメインに参加させる"),
+    ("vpn", "VPN: 拠点間 IPsec と、出張先からの WireGuard"),
+    ("vxlan", "VXLAN: 離れた2か所を1つのL2ネットワークにする"),
+    ("wifi", "無線LAN: コントローラ・AP 2台・ローミング・来客用SSID"),
 ];
 
 pub fn build(name: &str) -> Network {
     match name {
+        "iptables" => iptables(),
         "lan" => lan(),
         "web" => web(),
         "case-lan" => lan_outage(),
@@ -51,14 +63,24 @@ pub fn build(name: &str) -> Network {
         "ospf-vlink" => ospf_vlink(),
         "pvst" => pvst(),
         "mstp" => mstp(),
+        "redundancy" => crate::presets_equipment::redundancy(),
+        "lb" => crate::presets_equipment::load_balancer(),
+        "security" => crate::presets_equipment::security(),
+        "proxy" => crate::presets_equipment::proxy_files(),
+        "domain" => crate::presets_equipment::domain(),
+        "vpn" => crate::presets_equipment::vpn(),
+        "vxlan" => crate::presets_equipment::vxlan(),
+        "office" => crate::presets_equipment::office(),
+        "company" => crate::presets_equipment::company(),
+        "wifi" => crate::presets_equipment::wireless(),
         _ => nat(),
     }
 }
 
-fn ip(s: &str) -> Ipv4Addr {
+pub(crate) fn ip(s: &str) -> Ipv4Addr {
     s.parse().unwrap()
 }
-fn cidr(s: &str) -> Ipv4Cidr {
+pub(crate) fn cidr(s: &str) -> Ipv4Cidr {
     s.parse().unwrap()
 }
 
@@ -85,6 +107,93 @@ impl NetBuilder for Network {
     fn link(&mut self, a: DeviceId, ap: usize, b: DeviceId, bp: usize) {
         self.connect((a, ap), (b, bp)).unwrap();
     }
+}
+
+/// The rules of the "iptables" preset.
+pub const IPTABLES_SAMPLE: &str = r#"#!/bin/sh
+# Linux ルータ: Gi0/0 = WAN, Gi0/1 = LAN, Gi0/2 = DMZ
+WAN=Gi0/0
+LAN=Gi0/1
+DMZ=Gi0/2
+WEB=192.168.20.80
+WAN_IP=203.0.113.1
+
+sysctl -w net.ipv4.ip_forward=1
+iptables -F
+iptables -t nat -F
+iptables -X
+
+# 既定は破棄
+iptables -P INPUT DROP
+iptables -P FORWARD DROP
+iptables -P OUTPUT ACCEPT
+
+# 破棄するパケットを記録するチェイン
+iptables -N LOGDROP
+iptables -A LOGDROP -m limit --limit 10/min --limit-burst 5 -j LOG --log-prefix "FW-DROP: "
+iptables -A LOGDROP -j DROP
+
+# ルータ自身への通信
+iptables -A INPUT -i lo -j ACCEPT
+iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A INPUT -m conntrack --ctstate INVALID -j DROP
+iptables -A INPUT -p icmp --icmp-type echo-request -j ACCEPT
+iptables -A INPUT -i $LAN -p tcp --dport 23 -m comment --comment "管理はLANからだけ" -j ACCEPT
+iptables -A INPUT -j LOGDROP
+
+# 転送
+iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A FORWARD -i $LAN -j ACCEPT
+iptables -A FORWARD -i $WAN -o $DMZ -d $WEB -p tcp -m multiport --dports 80,443 -j ACCEPT
+iptables -A FORWARD -i $DMZ -o $LAN -j REJECT --reject-with icmp-admin-prohibited
+iptables -A FORWARD -j LOGDROP
+
+# NAT: 公開サーバ (DNAT) と、外へ出る通信 (MASQUERADE)
+iptables -t nat -A PREROUTING -i $WAN -d $WAN_IP -p tcp --dport 80 -j DNAT --to-destination $WEB
+iptables -t nat -A PREROUTING -i $WAN -d $WAN_IP -p tcp --dport 8443 -j DNAT --to-destination $WEB:443
+iptables -t nat -A POSTROUTING -o $WAN -j MASQUERADE
+"#;
+
+fn iptables() -> Network {
+    let mut n = Network::new();
+    let client = n.dev(DeviceType::Pc, "Client", 110.0, 200.0);
+    let outside = n.dev(DeviceType::Server, "WanServer", 110.0, 370.0);
+    let wan = n.dev(DeviceType::Switch, "WAN", 290.0, 285.0);
+    let fw = n.dev(DeviceType::Router, "FW", 470.0, 285.0);
+    let lan = n.dev(DeviceType::Switch, "LAN", 640.0, 170.0);
+    let dmz = n.dev(DeviceType::Switch, "DMZ", 640.0, 400.0);
+    let pc1 = n.dev(DeviceType::Pc, "PC1", 810.0, 110.0);
+    let pc2 = n.dev(DeviceType::Pc, "PC2", 810.0, 235.0);
+    let web = n.dev(DeviceType::Server, "Web", 810.0, 400.0);
+    n.addr(fw, 0, "203.0.113.1/24");
+    n.addr(fw, 1, "192.168.10.1/24");
+    n.addr(fw, 2, "192.168.20.1/24");
+    n.ip_mut(fw).unwrap().services.telnet = true;
+    for (d, a, gw) in [
+        (client, "203.0.113.50/24", None),
+        (outside, "203.0.113.80/24", None),
+        (pc1, "192.168.10.11/24", Some("192.168.10.1")),
+        (pc2, "192.168.10.12/24", Some("192.168.10.1")),
+        (web, "192.168.20.80/24", Some("192.168.20.1")),
+    ] {
+        n.addr(d, 0, a);
+        if let Some(gw) = gw {
+            n.gw(d, gw);
+        }
+    }
+    n.ip_mut(web).unwrap().services.http_message = "DMZ の公開サーバです。".into();
+    for (i, sw) in [wan, lan, dmz].into_iter().enumerate() {
+        n.link(fw, i, sw, 0);
+    }
+    n.link(client, 0, wan, 1);
+    n.link(outside, 0, wan, 2);
+    n.link(pc1, 0, lan, 1);
+    n.link(pc2, 0, lan, 2);
+    n.link(web, 0, dmz, 1);
+    let r = n.ip_mut(fw).unwrap();
+    let sample = crate::netfilter::parse::script(&r.firewall(), IPTABLES_SAMPLE);
+    r.set_firewall(sample.host);
+    n
 }
 
 fn web() -> Network {
@@ -187,7 +296,7 @@ fn nat() -> Network {
             end: ip("192.168.1.199"),
             gateway: Some(ip("192.168.1.1")),
             dns: Some(ip("192.168.1.1")),
-            lease_secs: 86400,
+            lease_secs: 86400, ..Default::default()
         });
     }
     for pc in [pc1, pc2] {

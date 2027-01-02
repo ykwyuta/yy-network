@@ -42,11 +42,12 @@ pub enum RecordType {
     Ptr,
     Mx,
     Txt,
+    Srv,
 }
 
 impl RecordType {
-    pub const ALL: [RecordType; 7] =
-        [RecordType::A, RecordType::Aaaa, RecordType::Ns, RecordType::Cname, RecordType::Ptr, RecordType::Mx, RecordType::Txt];
+    pub const ALL: [RecordType; 8] =
+        [RecordType::A, RecordType::Aaaa, RecordType::Ns, RecordType::Cname, RecordType::Ptr, RecordType::Mx, RecordType::Txt, RecordType::Srv];
     pub fn name(&self) -> &'static str {
         match self {
             RecordType::A => "A",
@@ -56,6 +57,7 @@ impl RecordType {
             RecordType::Ptr => "PTR",
             RecordType::Mx => "MX",
             RecordType::Txt => "TXT",
+            RecordType::Srv => "SRV",
         }
     }
     pub fn hint(&self) -> &'static str {
@@ -67,6 +69,7 @@ impl RecordType {
             RecordType::Ptr => "例 web.example.com",
             RecordType::Mx => "例 10 mail.example.com",
             RecordType::Txt => "例 v=spf1 mx -all",
+            RecordType::Srv => "例 0 100 389 dc1.example.com",
         }
     }
 }
@@ -113,6 +116,14 @@ impl DnsRecord {
                 }
             }
             RecordType::Txt => RData::Txt(v.to_string()),
+            RecordType::Srv => {
+                let p: Vec<&str> = v.split_whitespace().collect();
+                let n = |i: usize| p.get(i).and_then(|x| x.parse::<u16>().ok());
+                match (n(0), n(1), n(2), p.get(3)) {
+                    (Some(a), Some(b), Some(c), Some(h)) => RData::Srv(a, b, c, norm(h)),
+                    _ => return Err(format!("SRVレコードの値 {v} が「優先度 重み ポート ホスト名」ではない")),
+                }
+            }
         };
         Ok(Rr::new(&self.name, self.ttl, data))
     }
@@ -123,23 +134,30 @@ impl DnsRecord {
 pub enum AfterResolve {
     Ping { count: u16, size: usize, df: bool, family: Option<bool>, notify: Option<CommandSink> },
     Trace { notify: Option<CommandSink> },
+    Ftp { port: u16, job: crate::ftp::FtpJob, notify: Option<CommandSink> },
     Http { port: u16, path: String },
     Web { request: WebRequest, notify: Option<CommandSink> },
     Connect { port: u16, notify: Option<CommandSink> },
+    Tftp { file: String, upload: Option<Vec<u8>>, notify: Option<CommandSink> },
+    /// A proxy looks up where its client wants to go.
+    Proxy { front: crate::tcp::ConnKey },
     Lookup { notify: Option<CommandSink>, qtype: u16 },
+    /// An office service; `mail`: find the mail server of a domain first.
+    Desk { job: u32, mail: bool, notify: Option<CommandSink> },
 }
 
 impl AfterResolve {
-    fn notify(&self) -> Option<CommandSink> {
+    pub(crate) fn notify(&self) -> Option<CommandSink> {
         match self {
             AfterResolve::Ping { notify, .. } | AfterResolve::Trace { notify } | AfterResolve::Lookup { notify, .. } => *notify,
-            AfterResolve::Web { notify, .. } | AfterResolve::Connect { notify, .. } => *notify,
-            AfterResolve::Http { .. } => None,
+            AfterResolve::Web { notify, .. } | AfterResolve::Connect { notify, .. } | AfterResolve::Ftp { notify, .. } | AfterResolve::Tftp { notify, .. } | AfterResolve::Desk { notify, .. } => *notify,
+            AfterResolve::Http { .. } | AfterResolve::Proxy { .. } => None,
         }
     }
     fn qtype(&self) -> u16 {
         match self {
             AfterResolve::Lookup { qtype, .. } => *qtype,
+            AfterResolve::Desk { mail: true, .. } => TYPE_MX,
             AfterResolve::Ping { family: Some(true), .. } => TYPE_AAAA,
             _ => TYPE_A,
         }
@@ -255,6 +273,10 @@ pub struct DnsRuntime {
     /// (name, type) → records
     pub cache: HashMap<(String, u16), CacheEntry>,
     recursions: HashMap<u16, Recursion>,
+    /// Registered by DHCP servers.
+    pub dynamic: Vec<DnsRecord>,
+    /// Those of a domain controller.
+    pub(crate) domain: Vec<DnsRecord>,
 }
 
 /// Answer computed from a server's own zone data.
@@ -468,7 +490,12 @@ impl IpNode {
     }
 
     pub(crate) fn run_target_via(&mut self, ctx: &mut Ctx, target: &str, then: AfterResolve, server: Option<Ipv4Addr>) -> String {
-        let target = target.trim();
+        let target = match (target.trim(), &then) {
+            (t, AfterResolve::Lookup { .. }) => t,
+            ("localhost", AfterResolve::Ping { family: Some(true), .. }) => "::1",
+            ("localhost", _) => "127.0.0.1",
+            (t, _) => t,
+        };
         let (name, qtype) = match target.parse::<std::net::IpAddr>() {
             Ok(ip) => {
                 if let AfterResolve::Lookup { .. } = then {
@@ -486,7 +513,7 @@ impl IpNode {
                         }
                     }, TYPE_PTR)
                 } else {
-                    return self.execute(ctx, ip.into(), None, then);
+                    return self.execute(ctx, ip, None, then);
                 }
             }
             Err(_) => (norm(target), then.qtype()),
@@ -495,6 +522,14 @@ impl IpNode {
             self.finish_cli_later(then.notify());
             return "宛先が空です\n".into();
         }
+        if server.is_none() && qtype == TYPE_A && name.strip_suffix(".local").is_some_and(|n| !n.is_empty() && !n.contains('.')) {
+            return self.mdns_ask(ctx, &name, then);
+        }
+        // (a short name belongs to our own domain)
+        let name = match self.rt.manage.domain.as_str() {
+            d if !d.is_empty() && !name.contains('.') && qtype != TYPE_AXFR => format!("{name}.{}", norm(d)),
+            _ => name,
+        };
         let anchor = if qtype == TYPE_AXFR { None } else { self.dns_anchor(&name) };
         if let Some((rrs, rcode)) = (anchor.is_none() && server.is_none()).then(|| self.cache_lookup(ctx.now, &name, qtype)).flatten() {
             let (fin, chain, _) = chase(&rrs, &name, qtype);
@@ -556,7 +591,7 @@ impl IpNode {
         self.send_ip(ctx, p);
     }
 
-    fn execute(&mut self, ctx: &mut Ctx, ip: IpAddr, name: Option<&str>, then: AfterResolve) -> String {
+    pub(crate) fn execute(&mut self, ctx: &mut Ctx, ip: IpAddr, name: Option<&str>, then: AfterResolve) -> String {
         match then {
             AfterResolve::Ping { count, size, df, family, notify } => {
                 if family.is_some_and(|v6| v6 != ip.is_ipv6()) {
@@ -568,11 +603,31 @@ impl IpNode {
             AfterResolve::Trace { notify } => self.start_ping(ctx, ip, 30, 32, false, true, notify),
             AfterResolve::Http { port, path } => {
                 let host = name.map(str::to_string).unwrap_or_else(|| ip.to_string());
-                self.open_web(ctx, ip, WebRequest { host, port, path, https: false, head: false, include_headers: false }, None);
+                self.open_web(ctx, ip, WebRequest { host, port, path, ..Default::default() }, None);
                 String::new()
             }
             AfterResolve::Web { request, notify } => {
                 self.open_web(ctx, ip, request, notify);
+                String::new()
+            }
+            AfterResolve::Tftp { file, upload, notify } => {
+                let IpAddr::V4(ip) = ip else {
+                    self.finish_cli_later(notify);
+                    return "tftp: IPv4 の宛先を指定してください\n".into();
+                };
+                self.tftp_start(ctx, ip, file, upload, notify);
+                String::new()
+            }
+            AfterResolve::Ftp { port, job, notify } => {
+                self.open_ftp(ctx, ip, port, job, notify);
+                String::new()
+            }
+            AfterResolve::Proxy { front } => {
+                self.rt.proxy.resolved.push((front, Ok(ip)));
+                String::new()
+            }
+            AfterResolve::Desk { job, .. } => {
+                self.desk_go(ctx, job, Ok(ip));
                 String::new()
             }
             AfterResolve::Connect { port, notify } => {
@@ -612,6 +667,7 @@ impl IpNode {
                     RData::A(a) => writeln!(s, "名前: {n}\nアドレス: {a}"),
                     RData::Aaaa(a) => writeln!(s, "名前: {n}\nアドレス: {a} (IPv6)"),
                     RData::Cname(t) => writeln!(s, "{n}\tcanonical name = {t}"),
+                    RData::Srv(a, b, c, t) => writeln!(s, "{n}\tservice = {a} {b} {c} {t}"),
                     RData::Mx(p, t) => writeln!(s, "{n}\tmail exchanger = {p} {t}"),
                     RData::Ns(t) => writeln!(s, "{n}\tnameserver = {t}"),
                     RData::Ptr(t) => writeln!(s, "{n}\tname = {t}"),
@@ -623,6 +679,14 @@ impl IpNode {
             self.finish_cli_later(notify);
             return s;
         }
+        if let AfterResolve::Desk { job, mail: true, notify } = then {
+            // (without an MX record the domain itself takes the mail)
+            let host = rrs.iter().filter_map(|r| match &r.data {
+                RData::Mx(p, t) => Some((*p, t.clone())),
+                _ => None,
+            }).min().map_or(name.to_string(), |x| x.1);
+            return self.run_target(ctx, &host, AfterResolve::Desk { job, mail: false, notify });
+        }
         match rrs.iter().find_map(|r| match r.data {
             RData::A(a) => Some(IpAddr::from(a)),
             RData::Aaaa(a) => Some(IpAddr::from(a)),
@@ -630,6 +694,12 @@ impl IpNode {
         }) {
             Some(ip) => self.execute(ctx, ip, Some(name), then),
             None => {
+                if let AfterResolve::Proxy { front } = then {
+                    self.rt.proxy.resolved.push((front, Err(format!("{name} にアドレスがありません"))));
+                }
+                if let AfterResolve::Desk { job, .. } = then {
+                    self.desk_go(ctx, job, Err(format!("{name} にアドレスがありません")));
+                }
                 let notify = then.notify();
                 self.finish_cli_later(notify);
                 format!("{name} にアドレスレコードがありません\n")
@@ -756,6 +826,12 @@ impl IpNode {
 
     fn resolve_failed(&mut self, ctx: &mut Ctx, r: Resolve, why: &str) {
         let line = format!("{} を解決できません ({why})", r.name);
+        if let AfterResolve::Proxy { front } = r.then {
+            self.rt.proxy.resolved.push((front, Err(line.clone())));
+        }
+        if let AfterResolve::Desk { job, .. } = r.then {
+            self.desk_go(ctx, job, Err(line.clone()));
+        }
         let notify = r.then.notify();
         self.ping_line(ctx, notify, line);
         self.finish_cli_later(notify);
@@ -961,8 +1037,8 @@ impl IpNode {
         }).collect()
     }
 
-    fn zone_rrs(&self) -> Vec<Rr> {
-        self.dns_records.iter().filter_map(|r| r.to_rr().ok()).collect()
+    pub(crate) fn zone_rrs(&self) -> Vec<Rr> {
+        self.dns_records.iter().chain(&self.rt.dns.dynamic).chain(&self.rt.dns.domain).filter_map(|r| r.to_rr().ok()).collect()
     }
 
     /// Zone apexes this server is authoritative for ("" = root).
@@ -987,6 +1063,7 @@ impl IpNode {
             .iter()
             .find(|r| r.name == zone && r.rtype() == TYPE_NS)
             .and_then(|r| r.data.target().map(|t| t.to_string()))
+            .or_else(|| self.rt.dns.domain.iter().find(|r| norm(&r.name) == format!("_ldap._tcp.{zone}")).and_then(|r| r.value.rsplit(' ').next().map(str::to_string)))
             .unwrap_or_else(|| if zone.is_empty() { "ns.root".into() } else { format!("ns.{zone}") });
         let rname = if zone.is_empty() { "hostmaster".to_string() } else { format!("hostmaster.{zone}") };
         Rr::new(zone, NEGATIVE_TTL, RData::Soa { mname, rname, serial: 1, refresh: 3600, minimum: NEGATIVE_TTL })
@@ -1030,6 +1107,10 @@ impl IpNode {
                 answers.extend(hits);
                 break;
             }
+            if qtype == TYPE_SOA && cur == zone {
+                answers.push(self.soa_for(&zone, &rrs));
+                break;
+            }
             if let Some(c) = at.iter().find(|r| r.rtype() == TYPE_CNAME).filter(|_| qtype != TYPE_CNAME) {
                 answers.push((*c).clone());
                 cur = norm(c.data.target().unwrap_or_default());
@@ -1047,7 +1128,7 @@ impl IpNode {
             break;
         }
         let mut additional = Vec::new();
-        if qtype == TYPE_MX || qtype == TYPE_NS {
+        if matches!(qtype, TYPE_MX | TYPE_NS | TYPE_SRV) {
             let targets = answers.iter().filter_map(|r| r.data.target().map(|t| t.to_string())).collect();
             additional = glue(targets);
         }
@@ -1086,6 +1167,10 @@ impl IpNode {
         let qt = type_name(q.qtype);
         let mut r = DnsMessage::answer_to(&q);
         r.recursion_available = self.recursion_available();
+        if q.opcode == crate::dns::OPCODE_UPDATE {
+            r.rcode = self.dns_update(ctx, src, &q);
+            return vec![r];
+        }
         if q.opcode != OPCODE_QUERY {
             r.rcode = 4; // NOTIMP
             return vec![r];
@@ -1440,6 +1525,9 @@ impl IpNode {
             );
             for r in &self.dns_records {
                 let _ = writeln!(s, "  {:<28} {:<5} {}", r.name, r.rtype.name(), r.value);
+            }
+            for r in &self.rt.dns.dynamic {
+                let _ = writeln!(s, "  {:<28} {:<5} {} (動的に登録)", r.name, r.rtype.name(), r.value);
             }
         }
         if !self.rt.dns.cache.is_empty() {

@@ -25,6 +25,14 @@ impl MacAddr {
     }
 }
 
+impl FromStr for MacAddr {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let b: Option<Vec<u8>> = s.split([':', '-']).map(|x| u8::from_str_radix(x, 16).ok().filter(|_| x.len() == 2)).collect();
+        b.and_then(|b| b.try_into().ok()).map(MacAddr).ok_or_else(|| format!("MAC アドレスが不正です: {s}"))
+    }
+}
+
 impl fmt::Display for MacAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let b = self.0;

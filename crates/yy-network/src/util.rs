@@ -1,6 +1,7 @@
 use eframe::egui::{self, Color32};
 use netsim_core::network::Layer;
 use netsim_core::packet::ProtoClass;
+use netsim_core::device::DeviceId;
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -80,6 +81,11 @@ pub fn proto_color(c: ProtoClass) -> Color32 {
         ProtoClass::Dns => Color32::from_rgb(40, 190, 200),
         ProtoClass::Stp => Color32::from_rgb(150, 110, 70),
         ProtoClass::Ospf => Color32::from_rgb(230, 90, 160),
+        ProtoClass::Redundancy => Color32::from_rgb(120, 140, 60),
+        ProtoClass::Tunnel => Color32::from_rgb(90, 80, 170),
+        ProtoClass::Wireless => Color32::from_rgb(30, 150, 210),
+        ProtoClass::Media => Color32::from_rgb(220, 80, 80),
+        ProtoClass::Manage => Color32::from_rgb(80, 130, 110),
         ProtoClass::Other => Color32::GRAY,
     }
 }
@@ -94,6 +100,11 @@ pub fn proto_label(c: ProtoClass) -> &'static str {
         ProtoClass::Dns => "DNS",
         ProtoClass::Stp => "STP",
         ProtoClass::Ospf => "OSPF",
+        ProtoClass::Redundancy => "冗長化",
+        ProtoClass::Tunnel => "VPN",
+        ProtoClass::Media => "電話・映像",
+        ProtoClass::Manage => "管理",
+        ProtoClass::Wireless => "無線",
         ProtoClass::Other => "他",
     }
 }
@@ -115,11 +126,25 @@ pub fn layer_color(l: Layer) -> Color32 {
 #[derive(Default)]
 pub struct Edits {
     bufs: HashMap<String, String>,
+    /// What a button among the settings wants from the application.
+    pub request: Option<Request>,
+}
+
+pub enum Request {
+    /// The guide for a real PC in the domain of this device.
+    Join(DeviceId),
+    /// A command in the terminal of a device.
+    Run(DeviceId, String),
 }
 
 impl Edits {
     pub fn clear(&mut self) {
         self.bufs.clear();
+    }
+
+    /// Text that is being typed and belongs to nothing yet.
+    pub fn draft(&mut self, key: &str) -> &mut String {
+        self.bufs.entry(format!("draft {key}")).or_default()
     }
 
     /// A single-line edit for a parseable value. `current` is the value's

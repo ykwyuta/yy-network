@@ -1,4 +1,4 @@
-use crate::util::{self, Edits};
+use crate::util::{self, Edits, Request};
 use crate::{lock, SharedRef};
 use eframe::egui::{self, Color32, RichText};
 use netsim_core::device::{DeviceId, DeviceType};
@@ -12,6 +12,7 @@ pub enum Tool {
     Select,
     Connect,
     Delete,
+    Wall,
     Place(DeviceType),
 }
 
@@ -37,6 +38,10 @@ pub enum InspectorTab {
 
 pub struct YyApp {
     pub shared: SharedRef,
+    /// Name and password for the web login of a guest network.
+    pub portal: (String, String),
+    /// Material of the next wall.
+    pub wall: netsim_core::wifi::Material,
     pub tool: Tool,
     pub connect_from: Option<DeviceId>,
     pub selected: Selection,
@@ -54,7 +59,9 @@ pub struct YyApp {
     pub http_port: String,
     pub http_tls: bool,
     pub terminal: crate::terminal::TerminalWindow,
+    pub(crate) iptables: crate::iptables::IptablesWindow,
     pub(crate) lab: crate::lab::LabWindow,
+    join: crate::join::JoinWindow,
     route: crate::route_view::RouteWindow,
     pub trace_filter: String,
     pub trace_rows: crate::trace_view::PacketRows,
@@ -140,6 +147,8 @@ impl YyApp {
         YyApp {
             shared,
             tool: Tool::Select,
+            wall: Default::default(),
+            portal: Default::default(),
             connect_from: None,
             selected: Selection::None,
             selected_trace: None,
@@ -156,7 +165,9 @@ impl YyApp {
             http_port: "80".into(),
             http_tls: false,
             terminal: Default::default(),
+            iptables: Default::default(),
             lab: Default::default(),
+            join: Default::default(),
             route: Default::default(),
             trace_filter: String::new(),
             trace_rows: Default::default(),
@@ -216,8 +227,10 @@ impl YyApp {
         self.canvas_drag = None;
         self.edits.clear();
         self.terminal = Default::default();
+        self.iptables = Default::default();
         self.route = Default::default();
         self.lab.leave_exercise();
+        self.join = Default::default();
         self.trace_rows = Default::default();
         self.bridge_sig.clear();
         self.fit_request = true;
@@ -266,6 +279,11 @@ impl YyApp {
                 self.lab.open(page);
                 ui.close();
             }
+        }
+        ui.separator();
+        if ui.button("実機の PC をドメインに参加させる").clicked() {
+            self.join.open(None);
+            ui.close();
         }
     }
 
@@ -341,13 +359,14 @@ impl YyApp {
 
     /// Select / connect / delete / add device / fit / packets / settings.
     fn tools(&mut self, ui: &mut egui::Ui, labelled: bool) {
-        for (t, icon, name) in [(Tool::Select, "🖱", "選択"), (Tool::Connect, "🔌", "接続"), (Tool::Delete, "🗑", "削除")] {
+        for (t, icon, name) in [(Tool::Select, "🖱", "選択"), (Tool::Connect, "🔌", "接続"), (Tool::Delete, "🗑", "削除"), (Tool::Wall, "🧱", "壁")] {
             if Self::tool_button(ui, self.tool == t, icon, name, labelled).clicked() {
                 self.tool = t;
                 self.connect_from = None;
                 self.status = match t {
                     Tool::Connect => "ケーブル接続: 機器を2つ順にタップ".into(),
-                    Tool::Delete => "削除: 機器かケーブルをタップ".into(),
+                    Tool::Delete => "削除: 機器かケーブルか壁をタップ".into(),
+                    Tool::Wall => "壁: 端から端までドラッグ。無線の電波を弱めます".into(),
                     _ => "選択: タップで選択、選択中の機器はドラッグで移動、2本指で拡大縮小".into(),
                 };
             }
@@ -429,7 +448,7 @@ impl YyApp {
         } else if self.show_about {
             self.show_about = false;
             None
-        } else if self.files.close_picker() || self.route.close() || self.terminal.close() || self.lab.close() {
+        } else if self.files.close_picker() || self.route.close() || self.terminal.close() || self.iptables.close() || self.lab.close() || self.join.close() {
             None
         } else if self.compact_trace && (self.sheet_trace_front || !(self.compact_info || self.selected != Selection::None)) {
             self.compact_trace = false;
@@ -509,7 +528,7 @@ impl YyApp {
                     }
                 }
                 ui.separator();
-                if ui.button("パケットを pcap で書き出し (Wireshark)…").clicked() {
+                if ui.button("パケットを pcapng で書き出し (Wireshark)…").clicked() {
                     ui.close();
                     let s = lock(&self.shared);
                     let link = match self.selected {
@@ -520,7 +539,7 @@ impl YyApp {
                     let res = netsim_core::pcap::write_pcap(&mut buf, s.net.rt.trace.iter(), link);
                     drop(s);
                     self.status = match res {
-                        Ok(n) => match self.files.save("capture.pcap", ("pcap", "pcap"), &buf, None, true) {
+                        Ok(n) => match self.files.save("capture.pcapng", ("pcapng", "pcapng"), &buf, None, true) {
                             Some(Ok((to, _))) => format!("{n} フレームを {to} に書き出しました"),
                             Some(Err(e)) => format!("書き出し失敗: {e}"),
                             None => return,
@@ -711,7 +730,8 @@ impl YyApp {
         let tools = [
             (Tool::Select, "🖱 選択 / 移動", "機器をドラッグで移動、空白ドラッグで画面移動、ホイールで拡大縮小"),
             (Tool::Connect, "🔌 ケーブル接続", "機器を2つ順にクリックすると空きポート同士をケーブルで接続"),
-            (Tool::Delete, "🗑 削除", "クリックした機器/ケーブルを削除"),
+            (Tool::Delete, "🗑 削除", "クリックした機器/ケーブル/壁を削除"),
+            (Tool::Wall, "🧱 壁を描く", "ドラッグで壁を描くと、無線の電波が材質に応じて弱まります"),
         ];
         for (t, label, tip) in tools {
             if ui.selectable_label(self.tool == t, label).on_hover_text(tip).clicked() {
@@ -740,6 +760,11 @@ impl YyApp {
             netsim_core::packet::ProtoClass::Dns,
             netsim_core::packet::ProtoClass::Stp,
             netsim_core::packet::ProtoClass::Ospf,
+            netsim_core::packet::ProtoClass::Redundancy,
+            netsim_core::packet::ProtoClass::Tunnel,
+            netsim_core::packet::ProtoClass::Wireless,
+            netsim_core::packet::ProtoClass::Media,
+            netsim_core::packet::ProtoClass::Manage,
         ] {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
@@ -1017,9 +1042,25 @@ impl YyApp {
             self.selected_trace = Some(trace);
             self.compact_trace = true;
         }
+        if let Some(trace) = self.iptables.show(ui, &self.shared) {
+            self.bottom_tab = BottomTab::Packets;
+            self.selected_trace = Some(trace);
+            self.compact_trace = true;
+        }
         let mut lab = std::mem::take(&mut self.lab);
         lab.show(ui, self);
         self.lab = lab;
+        match self.edits.request.take() {
+            Some(Request::Join(dc)) => self.join.open(Some(dc)),
+            Some(Request::Run(id, line)) => {
+                lock(&self.shared).net.terminal_command(id, &line);
+                self.terminal.open(id);
+            }
+            None => {}
+        }
+        let mut join = std::mem::take(&mut self.join);
+        join.show(ui, self);
+        self.join = join;
         if self.show_about {
             self.about_window(&ctx);
         }

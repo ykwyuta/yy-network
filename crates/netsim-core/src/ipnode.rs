@@ -6,9 +6,11 @@ use crate::addr::{Ipv4Cidr, MacAddr};
 use crate::apps::{self, App, AppAction, CliState};
 use crate::bridge::BridgeOut;
 use crate::device::Ctx;
-use crate::dhcp::{self, DhcpMessage};
+use crate::dhcp::DhcpMessage;
 use crate::ipv6::{Ipv6Cidr, Ipv6Runtime, StaticRoute6};
 use crate::nat::{self, NatSide, NatTable, PortForward};
+use crate::netfilter::{Hook, Linux, Netfilter, NfRuntime, PktType, Skb, Verdict};
+use crate::netfilter::Way;
 use crate::network::Layer;
 use crate::packet::*;
 use crate::resolver::AfterResolve;
@@ -64,6 +66,15 @@ pub struct L3Iface {
     /// IP MTU of the interface (bytes, IP header included).
     #[serde(default = "default_mtu")]
     pub mtu: u16,
+    /// Take the IPv6 address from router advertisements.
+    #[serde(default)]
+    pub slaac: bool,
+    /// Announce our prefix to the hosts.
+    #[serde(default)]
+    pub ra: bool,
+    /// DHCP servers to pass requests on to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dhcp_relay: Vec<Ipv4Addr>,
 }
 
 fn default_mtu() -> u16 {
@@ -99,6 +110,9 @@ impl L3Iface {
             ospf_priority: 1,
             ospf_p2p: false,
             mtu: 1500,
+            slaac: false,
+            ra: false,
+            dhcp_relay: vec![],
         }
     }
     pub fn subif(parent: &str, port: usize, vlan: u16, mac: MacAddr) -> Self {
@@ -121,13 +135,41 @@ pub struct StaticRoute {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DhcpPool {
+    /// Interface the clients are behind; empty: only for relayed requests.
     pub iface: String,
+    /// Network of clients behind a relay agent.
+    pub subnet: Option<Ipv4Cidr>,
     pub start: Ipv4Addr,
     pub end: Ipv4Addr,
     pub gateway: Option<Ipv4Addr>,
     pub dns: Option<Ipv4Addr>,
     pub lease_secs: u32,
+    /// Fixed addresses: always the same one for a device.
+    pub reserved: Vec<(MacAddr, Ipv4Addr)>,
+    /// Not to be given out.
+    pub excluded: Vec<Ipv4Addr>,
+    /// Domain name (option 15).
+    pub domain: String,
+    /// Time server (option 42).
+    pub ntp: Option<Ipv4Addr>,
+    /// Server for phones (option 120) …
+    pub sip: Option<Ipv4Addr>,
+    /// … and for their settings or for network boot (option 66).
+    pub tftp: String,
+    /// Register the names of the clients in the DNS server.
+    pub register_dns: bool,
+}
+
+impl Default for DhcpPool {
+    fn default() -> Self {
+        let none = Ipv4Addr::UNSPECIFIED;
+        DhcpPool {
+            iface: String::new(), subnet: None, start: none, end: none, gateway: None, dns: None, lease_secs: 86400,
+            reserved: vec![], excluded: vec![], domain: String::new(), ntp: None, sip: None, tftp: String::new(), register_dns: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -141,6 +183,18 @@ pub struct Services {
     pub telnet: bool,
     #[serde(default)]
     pub http_message: String,
+    /// FTP server (TCP 21) for the files of this device.
+    #[serde(default)]
+    pub ftp: bool,
+    /// FTP logins "name:password"; empty: anybody.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ftp_users: Vec<String>,
+    /// FTP and TFTP clients may store files.
+    #[serde(default)]
+    pub file_upload: bool,
+    /// TFTP server (UDP 69) for the same files.
+    #[serde(default)]
+    pub tftp: bool,
     /// DNS server (UDP/TCP 53).
     #[serde(default)]
     pub dns: bool,
@@ -161,27 +215,6 @@ struct Pending {
     since: SimTime,
     forwarded: bool,
     cause: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum DhcpClientState {
-    Selecting,
-    Requesting { server: Ipv4Addr, offered: Ipv4Addr },
-    Bound,
-}
-
-#[derive(Clone, Debug)]
-struct DhcpClient {
-    state: DhcpClientState,
-    xid: u32,
-    next_retry: SimTime,
-}
-
-#[derive(Clone, Debug)]
-pub struct Lease {
-    pub ip: Ipv4Addr,
-    pub expires: SimTime,
-    pub iface: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -214,8 +247,14 @@ pub struct IpRuntime {
     pub flows: HashMap<FlowKey, SimTime>,
     pub conns: HashMap<ConnKey, (TcpConn, App)>,
     pub pings: Vec<PingSession>,
-    dhcp_clients: HashMap<usize, DhcpClient>,
-    pub leases: HashMap<MacAddr, Lease>,
+    pub(crate) dhcp_clients: HashMap<usize, crate::leases::Client>,
+    pub leases: HashMap<MacAddr, crate::leases::Lease>,
+    /// Addresses clients refused, with the time until they stay unused.
+    pub(crate) declined: HashMap<Ipv4Addr, SimTime>,
+    /// Our addresses that somebody else uses too.
+    pub(crate) conflicts: HashMap<Ipv4Addr, SimTime>,
+    /// Ports that wait for the answer to a DNS update.
+    pub(crate) updates: std::collections::BTreeSet<u16>,
     ip_id: u16,
     next_ephemeral: u16,
     rng: u64,
@@ -229,8 +268,41 @@ pub struct IpRuntime {
     cli_lines: Vec<(ConnKey, String)>,
     pub terminal: Terminal,
     tls_config: Option<(Vec<String>, Arc<rustls::ServerConfig>)>,
+    /// Connection tracking and the rest of netfilter's state.
+    pub nf: NfRuntime,
+    pub(crate) ftp: crate::ftp::FtpRuntime,
+    pub lb: crate::lb::LbRuntime,
+    pub proxy: crate::proxy::ProxyRuntime,
+    pub security: crate::waf::SecurityRuntime,
+    pub tunnel: crate::tunnel::TunnelRuntime,
+    /// CAPWAP messages for the wireless part: (from, port, data).
+    pub(crate) capwap: Vec<(Ipv4Addr, u16, Vec<u8>)>,
+    pub radius: crate::radius::RadiusRuntime,
+    /// Messages between access points: (from, data).
+    pub(crate) ap_peers: Vec<(MacAddr, Vec<u8>)>,
+    pub wg: crate::wg::WgRuntime,
+    pub(crate) ipsec: crate::ipsec::IpsecRuntime,
+    pub(crate) tftp: Vec<crate::tftp::Transfer>,
+    pub(crate) scan: Option<crate::scan::Scan>,
+    pub manage: crate::manage::ManageRuntime,
+    pub mcast: crate::mcast::McastRuntime,
+    pub voice: crate::voice::VoiceRuntime,
+    pub desk: crate::desk::DeskRuntime,
+    /// Just switched on: ask for an address at the first tick.
+    pub(crate) restarted: bool,
     /// IPv4 reassembly buffers.
     pub(crate) frags: HashMap<crate::frag::FragKey, crate::frag::FragBuf>,
+}
+
+/// Output of a command, as the connection wants it.
+fn said(app: &mut App, text: &str) -> Vec<u8> {
+    match app {
+        App::Desk(d) => match &mut d.role {
+            crate::desk::Role::Ssh(s) => s.say(text),
+            _ => text.into(),
+        },
+        _ => text.into(),
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -264,6 +336,44 @@ pub struct IpNode {
     pub rip: crate::rip::RipConfig,
     #[serde(default)]
     pub bgp: crate::bgp::BgpConfig,
+    /// Virtual addresses shared with other routers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vrrp: Vec<crate::vrrp::VrrpGroup>,
+    /// Load balancing and reverse proxy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lb: Vec<crate::lb::VirtualServer>,
+    /// The device speaks CAPWAP.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) capwap: bool,
+    /// RADIUS server.
+    #[serde(default, skip_serializing_if = "crate::radius::RadiusServer::is_default")]
+    pub radius: crate::radius::RadiusServer,
+    /// Time, messages, measurements.
+    #[serde(default, skip_serializing_if = "crate::manage::Manage::is_default")]
+    pub manage: crate::manage::Manage,
+    #[serde(default, skip_serializing_if = "crate::mcast::Mcast::is_default")]
+    pub mcast: crate::mcast::Mcast,
+    #[serde(default, skip_serializing_if = "crate::desk::Office::is_default")]
+    pub office: crate::desk::Office,
+    #[serde(default, skip_serializing_if = "crate::voice::Voice::is_default")]
+    pub voice: crate::voice::Voice,
+    /// Forward proxy.
+    #[serde(default, skip_serializing_if = "crate::proxy::ProxyConfig::is_default")]
+    pub proxy: crate::proxy::ProxyConfig,
+    /// Proxy this device's web client uses ("host:port").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_proxy: Option<String>,
+    /// Addresses we accept but never announce (servers behind a DSR load
+    /// balancer have its virtual address here).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loopback_ips: Vec<Ipv4Addr>,
+    /// Tunnel interfaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnels: Vec<crate::tunnel::Tunnel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vxlans: Vec<crate::tunnel::Vxlan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipsec: Vec<crate::ipsec::IpsecConn>,
     /// Resolver: DNS server this node asks.
     #[serde(default)]
     pub dns_server: Option<Ipv4Addr>,
@@ -282,12 +392,21 @@ pub struct IpNode {
     pub dns_signing_seed: Option<String>,
     #[serde(default)]
     pub dns_trust_anchors: Vec<crate::resolver::DnsTrustAnchor>,
+    /// Let DHCP servers add names (RFC 2136).
+    #[serde(default)]
+    pub dns_updates: bool,
     /// Upstream server for names we are not authoritative for.
     #[serde(default)]
     pub dns_forwarder: Option<Ipv4Addr>,
     /// Root servers for iterative resolution (used without a forwarder).
     #[serde(default)]
     pub dns_root_hints: Vec<Ipv4Addr>,
+    /// iptables rules.
+    #[serde(default, skip_serializing_if = "Netfilter::is_empty")]
+    pub netfilter: Netfilter,
+    /// ip6tables, ipset, sysctl, policy routing, files.
+    #[serde(default, skip_serializing_if = "Linux::is_default")]
+    pub linux: Linux,
     #[serde(skip)]
     pub rt: IpRuntime,
 }
@@ -351,8 +470,64 @@ impl IpNode {
         self.ifaces.iter().find_map(|i| i.addr.map(|a| a.addr))
     }
 
-    fn is_my_ip(&self, ip: Ipv4Addr) -> bool {
-        self.ifaces.iter().any(|i| i.enabled && i.addr.map(|a| a.addr) == Some(ip))
+    pub(crate) fn is_my_ip(&self, ip: Ipv4Addr) -> bool {
+        self.ifaces.iter().any(|i| i.enabled && i.addr.map(|a| a.addr) == Some(ip)) || self.extra_ips().any(|(_, x)| x == ip) || self.loopback_ips.contains(&ip)
+    }
+
+    /// Addresses we answer for besides those of the interfaces.
+    pub(crate) fn extra_ips(&self) -> impl Iterator<Item = (usize, Ipv4Addr)> + '_ {
+        let vrrp = self.virtual_ips().filter_map(|(g, ip)| Some((self.iface_by_name(&g.iface)?, ip)));
+        // the address of a virtual server, unless VRRP decides who has it
+        let lb = self.lb.iter().filter(|v| v.enabled && !v.vip.is_unspecified() && !self.vrrp.iter().any(|g| g.vip == v.vip));
+        vrrp.chain(lb.filter_map(|v| {
+            let on = self.ifaces.iter().position(|i| i.enabled && i.addr.is_some_and(|a| a.contains(v.vip) && a.addr != v.vip))?;
+            Some((on, v.vip))
+        }))
+    }
+
+    /// Should a packet of our own come straight back through `lo`?
+    /// 127.0.0.0/8 is also how the lab reaches the real computer, through the
+    /// Internet device: that stays so when nothing here listens on the port.
+    fn is_here(&self, p: &Ipv4Packet) -> bool {
+        self.is_my_ip(p.dst)
+            || p.dst.is_loopback()
+                && (p.src.is_loopback()
+                    || nat::dst_port(p).filter(|_| p.payload.proto() != PROTO_ICMP)
+                        .is_none_or(|d| self.listen_ports().contains(&(p.payload.proto(), d)))
+                    || self.lookup(p.dst).is_none())
+    }
+
+    /// (protocol, port) of the running services.
+    pub(crate) fn listen_ports(&self) -> Vec<(u8, u16)> {
+        let s = &self.services;
+        let tcp = [
+            (s.echo, 7),
+            (s.ftp, crate::ftp::FTP_PORT),
+            (s.telnet, 23),
+            (s.dns, 53),
+            (s.http, HTTP_PORT),
+            (s.https, HTTPS_PORT),
+            (self.bgp.enabled, crate::bgp::BGP_PORT),
+        ];
+        let mut v: Vec<(u8, u16)> = tcp.into_iter().filter(|x| x.0).map(|x| (PROTO_TCP, x.1)).collect();
+        v.extend([(s.echo, 7), (s.dns, 53), (s.tftp, 69)].into_iter().filter(|x| x.0).map(|x| (PROTO_UDP, x.1)));
+        v.extend(self.office.ports().into_iter().map(|p| (PROTO_TCP, p.0)));
+        if self.radius.enabled {
+            v.extend([(PROTO_UDP, crate::radius::AUTH_PORT), (PROTO_UDP, crate::radius::ACCT_PORT)]);
+        }
+        v.extend(self.rt.ftp.ports().map(|p| (PROTO_TCP, p)));
+        v.extend(self.proxy_ports());
+        if self.ipsec.iter().any(|c| c.enabled) {
+            v.extend([(PROTO_UDP, crate::ipsec::IKE_PORT), (PROTO_UDP, crate::ipsec::NATT_PORT)]);
+        }
+        v.extend(self.tunnels.iter().filter_map(|t| match &t.kind {
+            crate::tunnel::TunnelKind::WireGuard(w) => Some((PROTO_UDP, w.port)),
+            _ => None,
+        }));
+        if !self.vxlans.is_empty() {
+            v.push((PROTO_UDP, crate::tunnel::VXLAN_PORT));
+        }
+        v
     }
 
     fn is_broadcast_for(&self, ifx: usize, ip: Ipv4Addr) -> bool {
@@ -361,7 +536,13 @@ impl IpNode {
     }
 
     pub(crate) fn emit(&mut self, ctx: &mut Ctx, ifx: usize, dst: MacAddr, payload: EtherPayload) {
-        let src = self.ifaces[ifx].mac;
+        self.emit_from(ctx, ifx, self.ifaces[ifx].mac, dst, payload);
+    }
+
+    pub(crate) fn emit_from(&mut self, ctx: &mut Ctx, ifx: usize, src: MacAddr, dst: MacAddr, payload: EtherPayload) {
+        if self.tunnel_of(ifx).is_some() {
+            return self.tunnel_send(ctx, ifx, payload);
+        }
         ctx.iface_out.push((ifx, EthernetFrame { dst, src, vlan: None, payload }));
     }
 
@@ -411,6 +592,9 @@ impl IpNode {
         if frame.dst == crate::stp::STP_MAC || frame.dst == crate::stp::PVST_MAC {
             return; // BPDUs are for bridges: a host NIC ignores them silently
         }
+        if matches!(frame.payload, EtherPayload::Raw { ethertype: crate::guard::ETHERTYPE_LOOP | crate::guard::ETHERTYPE_EAPOL | crate::lldp::ETHERTYPE_LLDP, .. }) {
+            return;
+        }
         let rip_mc = frame.dst == crate::rip::RIP_MAC;
         if (ospf_mc && !(self.ospf.enabled && self.ifaces[ifx].ospf))
             || (rip_mc && !(self.rip.enabled && self.ifaces[ifx].rip))
@@ -418,24 +602,37 @@ impl IpNode {
             return; // multicast we did not join: NIC filters it silently
         }
         if let EtherPayload::Ipv6(p) = frame.payload {
-            if frame.dst == my_mac || p.accepts_multicast(frame.dst, self.ifaces[ifx].addr6) {
-                self.receive6(ctx, ifx, p);
+            if frame.dst == my_mac || p.accepts_multicast(frame.dst, self.ifaces[ifx].addr6, my_mac) {
+                self.receive6(ctx, ifx, p, frame.src, PktType::of(frame.dst));
             }
             return;
         }
-        if frame.dst != my_mac && !frame.dst.is_broadcast() && !ospf_mc && !rip_mc {
+        let vrrp = self.vrrp_accepts(ifx, frame.dst);
+        if frame.dst == crate::vrrp::VRRP_MAC && !vrrp {
+            return;
+        }
+        if frame.dst != my_mac && !frame.dst.is_broadcast() && !ospf_mc && !rip_mc && !vrrp && !self.wants_group(frame.dst) {
+            if frame.dst.is_multicast() {
+                return; // (the card does not even look at other groups)
+            }
             ctx.log(
                 Layer::L2,
                 format!("宛先MAC {} は自分({})宛てではない → NICで破棄", frame.dst, my_mac),
             );
             return;
         }
-        let bcast = frame.dst.is_broadcast();
+        let pkttype = PktType::of(frame.dst);
         match frame.payload {
             EtherPayload::Ipv6(_) => unreachable!(),
             EtherPayload::Arp(a) => self.handle_arp(ctx, ifx, a),
-            EtherPayload::Ipv4(p) => self.handle_ip(ctx, ifx, p, bcast),
+            EtherPayload::Ipv4(p) => self.handle_ip(ctx, ifx, p, frame.src, pkttype),
             EtherPayload::Bpdu(_) => ctx.log(Layer::L2, "STP BPDU はスイッチ用 → ホスト/ルータは無視".to_string()),
+            EtherPayload::Wifi(_) | EtherPayload::Raw { ethertype: crate::wifi::ETHERTYPE_UPDATE, .. } => {}
+            EtherPayload::Raw { ethertype: crate::wifi::ETHERTYPE_AP, data } => {
+                if self.capwap {
+                    self.rt.ap_peers.push((frame.src, data));
+                }
+            }
             EtherPayload::Raw { ethertype, .. } => {
                 ctx.log(Layer::L2, format!("未対応のEtherType 0x{ethertype:04x} → 破棄"))
             }
@@ -444,7 +641,11 @@ impl IpNode {
 
     fn handle_arp(&mut self, ctx: &mut Ctx, ifx: usize, a: ArpPacket) {
         let my = self.ifaces[ifx].addr;
-        let for_me = my.map(|m| m.addr == a.target_ip).unwrap_or(false);
+        if my.is_some_and(|m| m.addr == a.sender_ip) && a.sender_mac != self.ifaces[ifx].mac {
+            return self.address_conflict(ctx, ifx, a.sender_mac);
+        }
+        let extra = self.extra_ips().any(|x| x == (ifx, a.target_ip));
+        let for_me = extra || my.map(|m| m.addr == a.target_ip).unwrap_or(false);
         let known = self.rt.arp.contains_key(&a.sender_ip);
         if (for_me || known) && !a.sender_ip.is_unspecified() {
             let prev = self.rt.arp.insert(a.sender_ip, ArpEntry { mac: a.sender_mac, iface: ifx, updated: ctx.now });
@@ -462,7 +663,7 @@ impl IpNode {
             ctx.log(Layer::L2, format!("ARP要求を受信: {} は自分 → ARP応答を {} へ返送", a.target_ip, a.sender_mac));
             let reply = ArpPacket {
                 op: ArpOp::Reply,
-                sender_mac: self.ifaces[ifx].mac,
+                sender_mac: self.vrrp_mac_for(ifx, a.target_ip).unwrap_or(self.ifaces[ifx].mac),
                 sender_ip: a.target_ip,
                 target_mac: a.sender_mac,
                 target_ip: a.sender_ip,
@@ -489,85 +690,139 @@ impl IpNode {
     }
 
     fn acl_check(&mut self, ctx: &mut Ctx, ifx: usize, inbound: bool, p: &Ipv4Packet) -> bool {
-        let name = if inbound { self.ifaces[ifx].acl_in.clone() } else { self.ifaces[ifx].acl_out.clone() };
-        let Some(name) = name else { return true };
-        let dir = if inbound { "in" } else { "out" };
-        let ifname = self.ifaces[ifx].name.clone();
-        let Some(acl) = self.acls.iter().find(|a| a.name == name) else {
-            return true;
-        };
-        let (ok, rule) = acl.evaluate(p);
-        if ok {
-            ctx.log(Layer::Acl, format!("ACL {name} ({ifname} {dir}): 許可 [{rule}]"));
-            return true;
+        let (ok, text) = self.acl_verdict(&self.rt.flows, ifx, inbound, p);
+        if let Some(t) = text {
+            ctx.log(Layer::Acl, t);
         }
-        if self.stateful_firewall {
-            if let Some(k) = flow_key(p) {
-                if self.rt.flows.contains_key(&reverse(k)) {
-                    ctx.log(
-                        Layer::Acl,
-                        format!("ステートフル検査: 確立済みセッションの戻り通信として許可 ({ifname} {dir})"),
-                    );
-                    return true;
-                }
-            }
-        }
-        ctx.log(Layer::Acl, format!("ACL {name} ({ifname} {dir}): 拒否 [{rule}] → 破棄"));
-        false
+        ok
     }
 
-    fn handle_ip(&mut self, ctx: &mut Ctx, ifx: usize, mut p: Ipv4Packet, _l2_bcast: bool) {
+    /// May the packet pass the interface's ACL, and why.
+    pub(crate) fn acl_verdict(&self, flows: &HashMap<FlowKey, SimTime>, ifx: usize, inbound: bool, p: &Ipv4Packet) -> (bool, Option<String>) {
+        let i = &self.ifaces[ifx];
+        let Some(name) = (if inbound { &i.acl_in } else { &i.acl_out }) else { return (true, None) };
+        let dir = if inbound { "in" } else { "out" };
+        let ifname = &i.name;
+        let Some(acl) = self.acls.iter().find(|a| a.name == *name) else { return (true, None) };
+        let (ok, rule) = acl.evaluate(p);
+        if ok {
+            return (true, Some(format!("ACL {name} ({ifname} {dir}): 許可 [{rule}]")));
+        }
+        if self.stateful_firewall && flow_key(p).is_some_and(|k| flows.contains_key(&reverse(k))) {
+            return (true, Some(format!("ステートフル検査: 確立済みセッションの戻り通信として許可 ({ifname} {dir})")));
+        }
+        (false, Some(format!("ACL {name} ({ifname} {dir}): 拒否 [{rule}] → 破棄")))
+    }
+
+    pub(crate) fn handle_ip(&mut self, ctx: &mut Ctx, ifx: usize, mut p: Ipv4Packet, from: MacAddr, pkttype: PktType) {
         if self.needs_reassembly(ifx, &p) {
             match self.reassemble(ctx, p) {
                 Some(q) => p = q,
                 None => return,
             }
         }
-        if !self.acl_check(ctx, ifx, true, &p) {
+        // (what comes out of IPsec was let in with its outer packet)
+        if self.rt.ipsec.inbound.is_none() && !self.acl_check(ctx, ifx, true, &p) {
+            return;
+        }
+        let Some(p) = self.lb_input(ctx, ifx, p) else { return };
+        // DHCP clients listen on a raw socket, in front of netfilter
+        let dhcp = self.ifaces[ifx].dhcp_client && matches!(&p.payload, IpPayload::Udp(u) if u.dst_port == 68);
+        let mut skb = if dhcp { Skb::bypass(p) } else { self.nf_received(ctx, ifx, from, pkttype, p) };
+        // (127.0.0.0/8 itself is routed here: it leads to the real computer)
+        let dst = skb.p.dst();
+        if !self.nf_hook(ctx, Hook::Prerouting, &mut skb) {
+            return;
+        }
+        let local_net = skb.p.dst().is_loopback() && skb.p.dst() != dst;
+        if !dhcp && self.rp_filtered(ifx, skb.p.v4().src) {
+            ctx.log(Layer::L3, format!("rp_filter: {} への経路は {} ではない → 破棄", skb.p.src(), self.ifaces[ifx].name));
+            self.nf_end(ctx, &mut skb, Verdict::Drop);
+            return;
+        }
+        if local_net && !self.route_localnet() {
+            ctx.log(Layer::L3, "iptables で宛先が 127.0.0.0/8 に変わった → 破棄 (route_localnet が無効)");
+            self.nf_end(ctx, &mut skb, Verdict::Drop);
             return;
         }
         if self.ifaces[ifx].nat == NatSide::Outside {
-            self.nat_inbound(ctx, ifx, &mut p);
+            self.nat_inbound(ctx, ifx, skb.p.v4_mut());
+        }
+        let p = skb.p.v4();
+        if let Some(name) = self.ipsec_missing(p) {
+            ctx.log(Layer::L3, format!("IPsec {name} で守るはずの通信が平文で届いた → 破棄"));
+            self.nf_end(ctx, &mut skb, Verdict::Drop);
+            return;
         }
         if p.dst.is_multicast() {
+            if self.multicast_input(ctx, ifx, p) {
+                return;
+            }
             if (p.dst == crate::ospf::ALL_SPF_ROUTERS || p.dst == crate::ospf::ALL_D_ROUTERS)
                 && self.ospf.enabled
                 && self.ifaces[ifx].ospf
+                || p.dst == crate::rip::RIP_GROUP && self.rip.enabled && self.ifaces[ifx].rip
+                || p.dst == crate::vrrp::VRRP_GROUP
             {
-                self.local_deliver(ctx, ifx, p);
-            } else if p.dst == crate::rip::RIP_GROUP && self.rip.enabled && self.ifaces[ifx].rip {
-                self.local_deliver(ctx, ifx, p);
+                self.nf_deliver(ctx, ifx, skb);
             }
             return; // multicast is never routed here
         }
-        if self.is_my_ip(p.dst) || self.is_broadcast_for(ifx, p.dst) {
-            self.local_deliver(ctx, ifx, p);
+        let ours = self.is_my_ip(p.dst) || self.is_broadcast_for(ifx, p.dst) || local_net;
+        if ours || matches!(self.policy4(skb.mark, p.src, p.dst, skb.iif.as_deref()), Some(Way::Local)) {
+            self.nf_deliver(ctx, ifx, skb);
             return;
         }
         // A DHCP client without address still needs its offers
         if self.ifaces[ifx].addr.is_none() && self.ifaces[ifx].dhcp_client {
-            self.local_deliver(ctx, ifx, p);
+            self.nf_deliver(ctx, ifx, skb);
             return;
         }
         if !self.forwarding {
             ctx.log(Layer::L3, format!("宛先 {} は自分ではなく、IP転送は無効 → 破棄", p.dst));
+            self.nf_end(ctx, &mut skb, Verdict::Drop);
             return;
         }
-        self.forward(ctx, ifx, p);
+        self.forward(ctx, ifx, skb);
     }
 
-    fn forward(&mut self, ctx: &mut Ctx, in_ifx: usize, mut p: Ipv4Packet) {
+    /// INPUT, then the local sockets.
+    fn nf_deliver(&mut self, ctx: &mut Ctx, ifx: usize, mut skb: Skb) {
+        if self.nf_hook(ctx, Hook::Input, &mut skb) {
+            self.nf_end(ctx, &mut skb, Verdict::Accept);
+            self.socket_input(ctx, ifx, skb);
+        }
+    }
+
+    fn socket_input(&mut self, ctx: &mut Ctx, ifx: usize, skb: Skb) {
+        self.rt.nf.tproxy = skb.tproxy;
+        self.local_deliver(ctx, ifx, skb.p.into_v4());
+        self.rt.nf.tproxy = None;
+    }
+
+    /// ICMP error about a packet on its way through the tables.
+    fn forward_error(&mut self, ctx: &mut Ctx, in_ifx: usize, skb: &mut Skb, kind: IcmpPacket) {
+        self.nf_end(ctx, skb, Verdict::Drop);
+        self.nf_attach(skb);
+        self.send_icmp_error(ctx, in_ifx, skb.p.v4(), kind);
+        self.rt.nf.attach = None;
+    }
+
+    fn forward(&mut self, ctx: &mut Ctx, in_ifx: usize, mut skb: Skb) {
+        let (mark, iif) = (skb.mark, skb.iif.clone());
+        let p = skb.p.v4_mut();
         if p.ttl <= 1 {
             ctx.log(Layer::L3, format!("TTL={} で期限切れ → ICMP Time Exceeded を {} へ返送", p.ttl, p.src));
-            self.send_icmp_error(ctx, in_ifx, &p, IcmpPacket::TimeExceeded { original: vec![] });
+            self.forward_error(ctx, in_ifx, &mut skb, IcmpPacket::TimeExceeded { original: vec![] });
             return;
         }
-        let Some(hit) = self.lookup_from(Some(p.src), p.dst) else {
-            if self.internet_egress(ctx, &p) {
+        let Some(hit) = self.route4(mark, p.src, p.dst, iif.as_deref()) else {
+            if self.internet_egress(ctx, p) {
+                self.nf_end(ctx, &mut skb, Verdict::Accept);
                 return;
             }
             ctx.log(Layer::L3, format!("宛先 {} へのルートなし → ICMP Network Unreachable", p.dst));
-            self.send_icmp_error(ctx, in_ifx, &p, IcmpPacket::DestUnreachable { code: 0, original: vec![], mtu: 0 });
+            self.forward_error(ctx, in_ifx, &mut skb, IcmpPacket::DestUnreachable { code: 0, original: vec![], mtu: 0 });
             return;
         };
         p.ttl -= 1;
@@ -583,29 +838,47 @@ impl IpNode {
                 p.ttl
             ),
         );
-        if self.ifaces[hit.iface].nat == NatSide::Outside && self.ifaces[in_ifx].nat != NatSide::Outside {
-            self.nat_outbound(ctx, hit.iface, &mut p);
+        let protect = self.ipsec_out(skb.p.v4());
+        if !skb.off {
+            skb.oif = Some(self.ifaces[hit.iface].name.clone());
+            skb.sec_out.clone_from(&protect);
         }
-        if !self.acl_check(ctx, hit.iface, false, &p) {
+        if !self.nf_hook(ctx, Hook::Forward, &mut skb) {
+            return;
+        }
+        if self.ifaces[hit.iface].nat == NatSide::Outside && self.ifaces[in_ifx].nat != NatSide::Outside && protect.is_none() {
+            self.nat_outbound(ctx, hit.iface, skb.p.v4_mut());
+        }
+        if !self.acl_check(ctx, hit.iface, false, skb.p.v4()) {
             return;
         }
         if self.stateful_firewall {
-            if let Some(k) = flow_key(&p) {
+            if let Some(k) = flow_key(skb.p.v4()) {
                 self.rt.flows.insert(k, ctx.now);
             }
         }
-        self.output(ctx, hit.iface, hit.next_hop, p, true);
+        if !self.nf_hook(ctx, Hook::Postrouting, &mut skb) {
+            return;
+        }
+        self.nf_end(ctx, &mut skb, Verdict::Accept);
+        // "fragmentation needed" belongs to this connection
+        self.nf_attach(&skb);
+        self.output(ctx, hit.iface, hit.next_hop, skb.p.into_v4(), true);
+        self.rt.nf.attach = None;
     }
 
     /// Hand a packet to L2: resolve the next hop with ARP and encapsulate.
     pub(crate) fn output(&mut self, ctx: &mut Ctx, ifx: usize, next_hop: Ipv4Addr, p: Ipv4Packet, forwarded: bool) {
         for f in self.fit_mtu(ctx, ifx, p, forwarded) {
-            self.output_one(ctx, ifx, next_hop, f, forwarded);
+            match self.ipsec_out(&f) {
+                Some(s) => self.ipsec_send(ctx, s.conn, f),
+                None => self.output_one(ctx, ifx, next_hop, f, forwarded),
+            }
         }
     }
 
     fn output_one(&mut self, ctx: &mut Ctx, ifx: usize, next_hop: Ipv4Addr, p: Ipv4Packet, forwarded: bool) {
-        if self.is_broadcast_for(ifx, p.dst) {
+        if self.tunnel_of(ifx).is_some() || self.is_broadcast_for(ifx, p.dst) {
             self.emit(ctx, ifx, MacAddr::BROADCAST, EtherPayload::Ipv4(p));
             return;
         }
@@ -648,23 +921,91 @@ impl IpNode {
     /// Originate an IP packet from this node.
     pub fn send_ip(&mut self, ctx: &mut Ctx, mut p: Ipv4Packet) -> bool {
         p.id = self.next_ip_id();
-        if self.is_my_ip(p.dst) {
-            // loopback
-            let ifx = self.ifaces.iter().position(|i| i.addr.map(|a| a.addr) == Some(p.dst)).unwrap_or(0);
+        let mut skb = self.nf_skb(ctx, p);
+        self.nf_take_attached(&mut skb);
+        skb.local = true;
+        if self.is_here(skb.p.v4()) {
+            let p = skb.p.v4_mut();
             if p.src.is_unspecified() {
                 p.src = p.dst;
             }
-            ctx.log(Layer::L3, format!("宛先 {} は自分自身 → ループバック", p.dst));
-            self.local_deliver(ctx, ifx, p);
-            return true;
+            skb.oif = Some("lo".into());
+            if !self.nf_hook(ctx, Hook::Output, &mut skb) {
+                return false;
+            }
+            if self.is_here(skb.p.v4()) {
+                return self.loop_back(ctx, skb);
+            }
+            return self.send_routed(ctx, skb, true);
         }
-        let Some(hit) = self.lookup_from((!p.src.is_unspecified()).then_some(p.src), p.dst) else {
+        self.send_routed(ctx, skb, false)
+    }
+
+    /// Back into our own stack through `lo`.
+    fn loop_back(&mut self, ctx: &mut Ctx, mut skb: Skb) -> bool {
+        if self.ifaces.is_empty() {
+            return false;
+        }
+        let dst = skb.p.v4().dst;
+        ctx.log(Layer::L3, format!("宛先 {dst} は自分自身 → ループバック"));
+        skb.oif = Some("lo".into());
+        if !self.nf_hook(ctx, Hook::Postrouting, &mut skb) {
+            return false;
+        }
+        (skb.iif, skb.oif) = (Some("lo".into()), None);
+        if !self.nf_hook(ctx, Hook::Prerouting, &mut skb) || !self.nf_hook(ctx, Hook::Input, &mut skb) {
+            return false;
+        }
+        self.nf_end(ctx, &mut skb, Verdict::Accept);
+        let ifx = self.ifaces.iter().position(|i| i.addr.map(|a| a.addr) == Some(dst)).unwrap_or(0);
+        self.socket_input(ctx, ifx, skb);
+        true
+    }
+
+    /// `filtered`: OUTPUT has already seen it.
+    fn send_routed(&mut self, ctx: &mut Ctx, mut skb: Skb, filtered: bool) -> bool {
+        let mut p = skb.p.v4().clone();
+        let Some(hit) = self.route4(skb.mark, p.src, p.dst, None) else {
             ctx.log(Layer::L3, format!("宛先 {} へのルートがない (デフォルトゲートウェイ未設定?) → 送信不可", p.dst));
             return false;
         };
         if p.src.is_unspecified() {
             p.src = self.ifaces[hit.iface].addr.map(|a| a.addr).unwrap_or(Ipv4Addr::UNSPECIFIED);
         }
+        if !skb.off {
+            skb.sec_out = self.ipsec_out(&p);
+        }
+        skb.p = p.into();
+        skb.oif = Some(self.ifaces[hit.iface].name.clone());
+        let mut hit = hit;
+        if !filtered {
+            if skb.before.contains("0.0.0.0") {
+                skb.before = crate::netfilter::engine::describe(&skb.p);
+            }
+            let before = (skb.p.dst(), skb.mark);
+            if !self.nf_hook(ctx, Hook::Output, &mut skb) {
+                return false;
+            }
+            if (skb.p.dst(), skb.mark) != before || skb.p.dst().is_loopback() {
+                // the destination or the mark changed: route again
+                if self.is_here(skb.p.v4()) {
+                    return self.loop_back(ctx, skb);
+                }
+                let p = skb.p.v4();
+                let Some(h) = self.route4(skb.mark, p.src, p.dst, None) else {
+                    ctx.log(Layer::L3, format!("宛先 {} へのルートがない → 送信不可", p.dst));
+                    self.nf_end(ctx, &mut skb, Verdict::Drop);
+                    return false;
+                };
+                skb.oif = Some(self.ifaces[h.iface].name.clone());
+                hit = h;
+            }
+        }
+        if !self.nf_hook(ctx, Hook::Postrouting, &mut skb) {
+            return false;
+        }
+        self.nf_end(ctx, &mut skb, Verdict::Accept);
+        let mut p = skb.p.into_v4();
         if self.ifaces[hit.iface].nat == NatSide::Outside && !self.is_my_ip(p.src) {
             self.nat_outbound(ctx, hit.iface, &mut p);
         }
@@ -711,89 +1052,17 @@ impl IpNode {
     // ------------------------------------------------------------------
 
     fn nat_inbound(&mut self, ctx: &mut Ctx, ifx: usize, p: &mut Ipv4Packet) {
-        let Some(outside_ip) = self.ifaces[ifx].addr.map(|a| a.addr) else { return };
-        if p.dst != outside_ip {
-            return;
-        }
-        let proto = p.payload.proto();
-        // ICMP errors about translated flows: rewrite the embedded header too
-        if let IpPayload::Icmp(IcmpPacket::TimeExceeded { original } | IcmpPacket::DestUnreachable { original, .. }) =
-            &mut p.payload
-        {
-            if original.len() >= 28 {
-                let eproto = original[9];
-                let port_off = if eproto == PROTO_ICMP { 24 } else { 20 };
-                let eport = u16::from_be_bytes([original[port_off], original[port_off + 1]]);
-                if let Some(inside) = self.rt.nat.inbound(eproto, (outside_ip, eport), ctx.now) {
-                    original[12..16].copy_from_slice(&inside.0.octets());
-                    original[port_off..port_off + 2].copy_from_slice(&inside.1.to_be_bytes());
-                    ctx.log(Layer::Nat, format!("NAT: ICMPエラーの宛先を {} → {} に変換", outside_ip, inside.0));
-                    p.dst = inside.0;
-                }
-            }
-            return;
-        }
-        let Some(dport) = nat::dst_port(p) else { return };
-        let sport = nat::src_port(p).unwrap_or(0);
-        if let Some(rule) = self.port_forwards.iter().find(|r| r.proto.num() == proto && r.outside_port == dport).cloned() {
-            ctx.log(
-                Layer::Nat,
-                format!(
-                    "静的NAT(ポートフォワード): 宛先 {}:{} → {}:{}",
-                    outside_ip, dport, rule.inside_ip, rule.inside_port
-                ),
-            );
-            self.rt.nat.record_static(proto, (rule.inside_ip, rule.inside_port), (outside_ip, dport), (p.src, sport), ctx.now);
-            p.dst = rule.inside_ip;
-            nat::set_dst_port(p, rule.inside_port);
-            return;
-        }
-        if let Some(inside) = self.rt.nat.inbound(proto, (outside_ip, dport), ctx.now) {
-            ctx.log(
-                Layer::Nat,
-                format!("NAPT(戻り通信): 宛先 {}:{} → {}:{}", outside_ip, dport, inside.0, inside.1),
-            );
-            p.dst = inside.0;
-            nat::set_dst_port(p, inside.1);
+        let Some(outside) = self.ifaces[ifx].addr else { return };
+        if let Some(text) = nat::inbound(outside.addr, &self.port_forwards, &mut self.rt.nat, p, ctx.now) {
+            ctx.log(Layer::Nat, text);
         }
     }
 
     fn nat_outbound(&mut self, ctx: &mut Ctx, out_ifx: usize, p: &mut Ipv4Packet) {
-        let Some(outside_ip) = self.ifaces[out_ifx].addr.map(|a| a.addr) else { return };
-        let proto = p.payload.proto();
-        let Some(sport) = nat::src_port(p) else { return };
-        if matches!(p.payload, IpPayload::Icmp(IcmpPacket::EchoReply { .. })) {
-            // replies to pings towards a static mapping are not translated
+        let Some(outside) = self.ifaces[out_ifx].addr else { return };
+        if let Some(text) = nat::outbound(outside.addr, &self.port_forwards, &mut self.rt.nat, p, ctx.now) {
+            ctx.log(Layer::Nat, text);
         }
-        if let Some(rule) = self
-            .port_forwards
-            .iter()
-            .find(|r| r.proto.num() == proto && r.inside_ip == p.src && r.inside_port == sport)
-            .cloned()
-        {
-            ctx.log(
-                Layer::Nat,
-                format!("静的NAT(戻り): 送信元 {}:{} → {}:{}", p.src, sport, outside_ip, rule.outside_port),
-            );
-            p.src = outside_ip;
-            nat::set_src_port(p, rule.outside_port);
-            return;
-        }
-        let dport = nat::dst_port(p).unwrap_or(0);
-        let ((oip, oport), new) = self.rt.nat.outbound(proto, (p.src, sport), outside_ip, (p.dst, dport), ctx.now);
-        ctx.log(
-            Layer::Nat,
-            format!(
-                "NAPT{}: 送信元 {}:{} → {}:{}",
-                if new { "(新規エントリ作成)" } else { "" },
-                p.src,
-                sport,
-                oip,
-                oport
-            ),
-        );
-        p.src = oip;
-        nat::set_src_port(p, oport);
     }
 
     // ------------------------------------------------------------------
@@ -809,7 +1078,7 @@ impl IpNode {
             IpPayload::Icmp(icmp) => match icmp {
                 IcmpPacket::EchoRequest { id, seq, data } => {
                     ctx.log(Layer::L3, format!("ICMP Echo要求を受信 ({}) → Echo応答を返送", p.src));
-                    let src = if bcast || !self.is_my_ip(p.dst) {
+                    let src = if bcast || p.dst.is_multicast() {
                         self.ifaces[ifx].addr.map(|a| a.addr).unwrap_or(Ipv4Addr::UNSPECIFIED)
                     } else {
                         p.dst
@@ -823,6 +1092,9 @@ impl IpNode {
                 }
                 IcmpPacket::EchoReply { id, seq, .. } => {
                     let (id, seq) = (*id, *seq);
+                    if self.watch_reply(ctx, p.src, id) {
+                        return;
+                    }
                     self.ping_reply(ctx, p.src, id, seq, p.ttl, false);
                 }
                 IcmpPacket::TimeExceeded { original } | IcmpPacket::DestUnreachable { original, .. } => {
@@ -845,6 +1117,14 @@ impl IpNode {
                             self.tcp_path_mtu(ctx, (a.into(), sp, b.into(), dp), *mtu as usize);
                         }
                     }
+                    if original.len() >= 24 && original[9] == PROTO_TCP && matches!(icmp, IcmpPacket::DestUnreachable { code, .. } if *code != 4) {
+                        let ip = |i: usize| Ipv4Addr::new(original[i], original[i + 1], original[i + 2], original[i + 3]);
+                        let w = |i: usize| u16::from_be_bytes([original[i], original[i + 1]]);
+                        self.tcp_unreachable(ctx, (ip(12).into(), w(20), ip(16).into(), w(22)), &what);
+                    }
+                    if original.len() >= 24 && original[9] == PROTO_UDP && matches!(icmp, IcmpPacket::DestUnreachable { code, .. } if *code != 4) {
+                        self.tftp_refused(ctx, u16::from_be_bytes([original[20], original[21]]), &what);
+                    }
                     if original.len() >= 28 && original[9] == PROTO_ICMP {
                         let id = u16::from_be_bytes([original[24], original[25]]);
                         let seq = u16::from_be_bytes([original[26], original[27]]);
@@ -854,7 +1134,10 @@ impl IpNode {
                 }
             },
             IpPayload::Udp(u) => {
-                if !bcast && (self.internet_udp_reply(ctx, &p, u) || self.udp_probe_reply(ctx, &p, u)) {
+                if self.rt.updates.remove(&u.dst_port) {
+                    return;
+                }
+                if !bcast && (self.internet_udp_reply(ctx, &p, u) || self.udp_probe_reply(ctx, p.src.into(), u)) {
                     return;
                 }
                 if u.dst_port == 68 || u.dst_port == 67 {
@@ -870,15 +1153,18 @@ impl IpNode {
                 if self.rip_input(ctx, ifx, &p, u) {
                     return;
                 }
+                if !bcast && (self.tftp_input(ctx, &p, u) || self.ipsec_udp(ctx, ifx, &p, u) || self.wg_input(ctx, &p, u) || self.vxlan_input(ctx, &p, u) || self.capwap_input(&p, u) || self.radius_input(ctx, &p, u) || self.manage_input(ctx, &p, u) || self.voice_input(ctx, &p, u)) {
+                    return;
+                }
                 if !bcast && self.dns_udp_input(ctx, &p, u) {
                     return;
                 }
-                if u.dst_port == 7 && self.services.echo {
+                if self.rt.nf.tproxy.unwrap_or(u.dst_port) == 7 && self.services.echo {
                     ctx.log(Layer::L4, format!("UDP Echo: {} bytes を返送", u.payload.len()));
                     let r = Ipv4Packet::new(
                         p.dst,
                         p.src,
-                        IpPayload::Udp(UdpDatagram { src_port: 7, dst_port: u.src_port, payload: u.payload.clone() }),
+                        IpPayload::Udp(UdpDatagram { src_port: u.dst_port, dst_port: u.src_port, payload: u.payload.clone() }),
                     );
                     self.send_ip(ctx, r);
                     return;
@@ -903,6 +1189,9 @@ impl IpNode {
             IpPayload::Fragment(_) => {
                 ctx.log(Layer::L3, "再構築されていないフラグメント → 破棄".to_string());
             }
+            IpPayload::Raw { proto: crate::vrrp::PROTO_VRRP, data } => self.vrrp_input(ctx, ifx, &p, data),
+            IpPayload::Raw { proto: crate::ipsec::PROTO_ESP, data } if !self.ipsec.is_empty() => self.esp_input(ctx, ifx, &p, data, None),
+            IpPayload::Raw { proto, data } if self.tunnel_input(ctx, &p, *proto, data) => {}
             IpPayload::Raw { proto, .. } => {
                 ctx.log(Layer::L3, format!("未対応プロトコル {proto} → 破棄"));
             }
@@ -919,8 +1208,9 @@ impl IpNode {
             7 if self.services.echo => Some(App::Echo),
             HTTP_PORT if self.services.http => self.accept_web(ctx, false),
             HTTPS_PORT if self.services.https => self.accept_web(ctx, true),
+            crate::ftp::FTP_PORT if self.services.ftp => Some(App::Ftp(Default::default())),
             23 if self.services.telnet => Some(App::Cli(CliState::default())),
-            _ => None,
+            _ => self.desk_listen(ctx, port).map(|d| App::Desk(Box::new(d))),
         }
     }
 
@@ -939,8 +1229,9 @@ impl IpNode {
         }
     }
 
-    fn web_server_config(&mut self, ctx: &Ctx) -> Result<Arc<rustls::ServerConfig>, String> {
+    pub(crate) fn web_server_config(&mut self, ctx: &Ctx) -> Result<Arc<rustls::ServerConfig>, String> {
         let mut names = self.services.https_names.clone();
+        names.extend(self.office.certificate_names(&ctx.dev_name));
         for iface in self.ifaces.iter().filter(|i| i.enabled) {
             names.extend(iface.addr.map(|a| a.addr.to_string()));
             names.extend(iface.addr6.map(|a| a.addr.to_string()));
@@ -960,7 +1251,7 @@ impl IpNode {
             (IpAddr::V4(a), IpAddr::V4(b)) => {
                 let mut p = Ipv4Packet::new(a, b, IpPayload::Tcp(seg));
                 p.df = true; // Path MTU Discovery
-                if self.is_my_ip(b) {
+                if self.is_here(&p) {
                     self.rt.tcp4_loopback.push(p);
                 } else {
                     self.send_ip(ctx, p);
@@ -1015,10 +1306,15 @@ impl IpNode {
             return;
         }
         if seg.flags.has(TcpFlags::SYN) && !seg.flags.has(TcpFlags::ACK) {
-            let app = if seg.dst_port == crate::bgp::BGP_PORT {
+            let port = self.rt.nf.tproxy.unwrap_or(seg.dst_port);
+            let app = if let Some(data) = self.ftp_accept(ctx, port) {
+                Some(data)
+            } else if port == crate::bgp::BGP_PORT {
                 self.bgp_accept(ctx, key.2)
+            } else if let Some(front) = self.proxy_accept(ctx, key, port) {
+                Some(front)
             } else {
-                self.listening(ctx, seg.dst_port)
+                self.listening(ctx, port)
             };
             if let Some(app) = app {
                 let iss = self.rand();
@@ -1049,7 +1345,13 @@ impl IpNode {
     fn after_tcp(&mut self, ctx: &mut Ctx, mut conn: TcpConn, mut app: App, evs: Vec<TcpEvent>) {
         let key = conn.key;
         let expired = matches!(&app, App::Web(web) if web.timed_out(ctx.now))
-            || matches!(&app, App::TcpProbe { output: Some(_), started } if ctx.now.saturating_sub(*started) >= 10 * SEC);
+            || matches!(&app, App::TcpProbe { output: Some(_), started } if ctx.now.saturating_sub(*started) >= 10 * SEC)
+            || matches!(&app, App::FtpClient(c) if c.timed_out(ctx.now))
+            || matches!(&app, App::Desk(d) if d.timed_out(ctx.now))
+            || matches!(&app, App::ProxyFront(f) if f.timed_out(ctx.now))
+            || matches!(&app, App::ProxyBack(b) if b.timed_out(ctx.now))
+            || matches!(&app, App::LbProbe(p) if p.timed_out(ctx.now))
+            || matches!(&app, App::Scan { started, done: false } if ctx.now.saturating_sub(*started) >= Self::SCAN_WAIT);
         if expired {
             self.tcp_app_finished(ctx, &mut app, key, Some("タイムアウト"));
             self.send_tcp(ctx, key, conn.rst());
@@ -1080,7 +1382,7 @@ impl IpNode {
                 AppAction::Write(d) => conn.write(&d),
                 AppAction::Close => conn.close(),
                 AppAction::Log(s) => ctx.log(Layer::App, s),
-                AppAction::Command(_) => {}
+                AppAction::Command(_) | AppAction::StartTls => {}
             }
         }
         let (segs, evs2) = conn.poll(ctx.now);
@@ -1105,6 +1407,22 @@ impl IpNode {
 
     fn app_open(&mut self, ctx: &mut Ctx, key: ConnKey, app: &mut App) -> Vec<AppAction> {
         match app {
+            App::Ftp(_) => vec![AppAction::Write(b"220 yy-network FTP server ready.\r\n".to_vec())],
+            App::FtpData(d) => self.ftp_data_open(ctx, key, d),
+            App::Desk(d) => self.desk_open(ctx, key, d),
+            App::ProxyBack(b) => self.proxy_back_open(ctx, b),
+            App::LbProbe(p) => {
+                let out = p.open();
+                if matches!(out[..], [AppAction::Close]) {
+                    self.lb_probe_done(ctx, p, None);
+                }
+                out
+            }
+            App::Scan { started, done } => {
+                *done = true;
+                self.scan_result(ctx, key, *started, None);
+                vec![AppAction::Close]
+            }
             App::DnsClient { query, .. } => vec![AppAction::Write(query.tcp_frame().unwrap_or_default())],
             App::Cli(_) => {
                 ctx.log(Layer::App, format!("Telnet セッション開始 from {}:{}", key.2, key.3));
@@ -1141,6 +1459,19 @@ impl IpNode {
 
     fn app_data(&mut self, ctx: &mut Ctx, key: ConnKey, app: &mut App, d: &[u8]) -> Vec<AppAction> {
         match app {
+            App::Ftp(s) => self.ftp_server(ctx, key, s, d),
+            App::FtpClient(c) => self.ftp_client(ctx, key, c, d),
+            App::Desk(x) => self.desk_data(ctx, key, x, d),
+            App::ProxyFront(f) => self.proxy_front_data(ctx, key, f, d),
+            App::ProxyBack(b) => self.proxy_back_data(ctx, key, b, d),
+            App::LbProbe(p) => {
+                self.lb_probe_data(p, d);
+                vec![]
+            }
+            App::FtpData(x) => {
+                x.data.extend_from_slice(d);
+                vec![]
+            }
             App::DnsServer { rx } => self.dns_tcp_server(ctx, key, rx, d),
             App::DnsClient { rx, query, transaction, transfer } =>
                 self.dns_tcp_client(ctx, rx, query, *transaction, transfer, d),
@@ -1156,7 +1487,7 @@ impl IpNode {
                     web.close()
                 }
             },
-            App::TcpProbe { .. } => vec![],
+            App::TcpProbe { .. } | App::Scan { .. } => vec![],
             App::Cli(st) => {
                 let (echo, lines) = st.feed(d);
                 let mut v = vec![];
@@ -1176,6 +1507,8 @@ impl IpNode {
                     }
                     if busy {
                         st.busy = true;
+                    } else if self.in_heredoc(CommandSink::Telnet(key)) {
+                        v.push(AppAction::Write(b"> ".to_vec()));
                     } else {
                         v.push(AppAction::Write(format!("{}> ", ctx.dev_name).into_bytes()));
                     }
@@ -1204,6 +1537,19 @@ impl IpNode {
                 self.report_web_finished(ctx, web, None);
                 web.close()
             }
+            App::FtpData(d) => {
+                self.ftp_data_done(ctx, d, None);
+                vec![AppAction::Close]
+            }
+            App::ProxyFront(f) => self.proxy_front_closed(ctx, f),
+            App::Desk(d) => {
+                self.desk_closed(ctx, d, None);
+                vec![AppAction::Close]
+            }
+            App::ProxyBack(_) | App::LbProbe(_) => {
+                self.tcp_app_finished(ctx, app, key, None);
+                vec![AppAction::Close]
+            }
             App::TcpProbe { .. } => {
                 self.tcp_app_finished(ctx, app, key, Some("相手が接続を切断しました"));
                 vec![AppAction::Close]
@@ -1222,8 +1568,24 @@ impl IpNode {
     }
 
     pub(crate) fn exec_command(&mut self, ctx: &mut Ctx, sink: CommandSink, line: &str) -> (String, bool, bool) {
+        if let Some(mut output) = self.nf_command(ctx, sink, line) {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            return (output, false, false);
+        }
+        self.exec_words(ctx, sink, line)
+    }
+
+    pub(crate) fn exec_words(&mut self, ctx: &mut Ctx, sink: CommandSink, line: &str) -> (String, bool, bool) {
         let words: Vec<&str> = line.split_whitespace().collect();
         if let Some((mut output, busy)) = self.linux_command(ctx, sink, &words) {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            return (output, false, busy);
+        }
+        if let Some((mut output, busy)) = self.office_command(ctx, sink, &words) {
             if !output.is_empty() && !output.ends_with('\n') {
                 output.push('\n');
             }
@@ -1247,6 +1609,13 @@ impl IpNode {
             ["show", "tcp"] | ["netstat"] => self.show_tcp(),
             ["show", "dhcp"] => self.show_dhcp(now),
             ["show", "acl"] | ["show", "access-lists"] => self.show_acl(),
+            ["show", "lb" | "loadbalancer" | "slb", ..] => self.show_lb(),
+            ["show", "proxy", ..] => self.show_proxy(),
+            ["show", "tunnel" | "tunnels" | "vxlan", ..] => self.show_tunnels(),
+            ["show", "ipsec" | "ike" | "crypto", ..] | ["ipsec", "status" | "statusall"] => self.show_ipsec(ctx.now),
+            ["wg"] | ["wg", "show", ..] | ["show", "wg" | "wireguard", ..] => self.show_wg(ctx.now),
+            ["show", "alerts" | "waf" | "ips", ..] => self.show_alerts(),
+            ["show", "vrrp", ..] | ["show", "standby", ..] => self.show_vrrp(),
             ["show", "dns"] | ["show", "hosts"] => self.show_dns(now),
             ["show", "ip", "rip", ..] => self.show_rip(now),
             ["show", "ip", "bgp", "sum", ..] | ["show", "ip", "bgp", "summary", ..] | ["show", "bgp", "summary"] => self.show_bgp_summary(now),
@@ -1312,6 +1681,18 @@ impl IpNode {
         (out, false, false)
     }
 
+    /// Commands of the office services.
+    fn office_command(&mut self, ctx: &mut Ctx, sink: CommandSink, words: &[&str]) -> Option<(String, bool)> {
+        if let (CommandSink::Telnet(_), ["show", "etherchannel" | "lacp" | "lag" | "wifi" | "wlan" | "ap" | "dot1x" | "port-security" | "guard" | "errdisable" | "lldp" | "cdp" | "spanning-tree", ..] | ["show", "ip", "igmp" | "dhcp", "snooping", ..]) = (sink, words) {
+            self.rt.desk.shows.push((sink, words.join(" ")));
+            return Some((String::new(), true));
+        }
+        self.manage_command(ctx, sink, words)
+            .or_else(|| self.mcast_command(ctx, words).map(|s| (s, false)))
+            .or_else(|| self.voice_command(ctx, sink, words))
+            .or_else(|| self.desk_command(ctx, sink, words))
+    }
+
     // ------------------------------------------------------------------
     // ping / traceroute
     // ------------------------------------------------------------------
@@ -1363,8 +1744,8 @@ impl IpNode {
             Some(CommandSink::Telnet(key)) => {
                 let clean: String = line.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
                 let text = format!("{}\r\n", clean.replace('\n', "\r\n"));
-                if let Some((c, _)) = self.rt.conns.get_mut(&key) {
-                    c.write(text.as_bytes());
+                if let Some((c, app)) = self.rt.conns.get_mut(&key) {
+                    c.write(&said(app, &text));
                 } else {
                     self.rt.cli_lines.push((key, text));
                 }
@@ -1513,6 +1894,7 @@ impl IpNode {
         let dst = dst.into();
         let src = match dst {
             IpAddr::V4(d) if self.is_my_ip(d) => Some(dst),
+            IpAddr::V4(d) if d.is_loopback() && (self.listen_ports().contains(&(PROTO_TCP, dport)) || self.lookup(d).is_none()) => Some(dst),
             IpAddr::V4(d) => self.lookup(d).and_then(|h| self.ifaces[h.iface].addr).map(|a| a.addr.into()),
             IpAddr::V6(d) => self.source6(d).map(IpAddr::V6),
         };
@@ -1521,6 +1903,10 @@ impl IpNode {
             return None;
         };
         let sport = self.ephemeral_port();
+        Some(self.connect_from(ctx, (src, sport), (dst, dport), app))
+    }
+
+    pub(crate) fn connect_from(&mut self, ctx: &mut Ctx, (src, sport): (IpAddr, u16), (dst, dport): (IpAddr, u16), app: App) -> ConnKey {
         let key: ConnKey = (src, sport, dst, dport);
         let iss = self.rand();
         let mss = self.tcp_mss(key.2);
@@ -1528,19 +1914,19 @@ impl IpNode {
         ctx.log(Layer::L4, format!("TCP接続開始 {src}:{sport} → {dst}:{dport} (SYN送信, 状態 SYN_SENT)"));
         self.rt.conns.insert(key, (conn, app));
         self.send_tcp(ctx, key, syn);
-        Some(key)
+        key
     }
 
     pub fn http_get(&mut self, ctx: &mut Ctx, dst: impl Into<IpAddr>, port: u16, path: &str) {
         let dst = dst.into();
         self.open_web(ctx, dst, WebRequest {
-            host: dst.to_string(), port, path: path.into(), https: false, head: false, include_headers: false,
+            host: dst.to_string(), port, path: path.into(), ..Default::default()
         }, None);
     }
 
     pub(crate) fn open_web(&mut self, ctx: &mut Ctx, dst: IpAddr, request: WebRequest, sink: Option<CommandSink>) {
         let protocol = request.protocol();
-        let port = request.port;
+        let port = request.connect_to().1;
         let result = WebConnection::client(ctx, request, sink).and_then(|web| {
             self.open_conn(ctx, dst, port, App::Web(Box::new(web))).ok_or_else(|| "宛先への経路がありません".into())
         });
@@ -1571,6 +1957,20 @@ impl IpNode {
         match app {
             App::Bridge { conn_id, .. } => ctx.bridge_out.push(BridgeOut::Close { conn_id: *conn_id }),
             App::Web(web) => self.report_web_finished(ctx, web, error),
+            App::FtpData(d) => self.ftp_data_done(ctx, d, error),
+            App::Desk(d) => self.desk_closed(ctx, d, error),
+            App::FtpClient(c) => self.ftp_finish(ctx, c, error.unwrap_or("制御接続が終了しました")),
+            App::Ftp(_) => self.rt.ftp.forget(key),
+            App::ProxyFront(f) => {
+                self.proxy_front_closed(ctx, f);
+            }
+            App::ProxyBack(b) => self.proxy_back_done(ctx, b, error),
+            App::LbProbe(p) => self.lb_probe_done(ctx, p, error),
+            App::Scan { started, done } => {
+                if !std::mem::replace(done, true) {
+                    self.scan_result(ctx, key, *started, Some(error.unwrap_or("")));
+                }
+            }
             App::TcpProbe { output, .. } => {
                 if let Some(sink) = output.take() {
                     let why = error.unwrap_or("TCP 接続が終了しました");
@@ -1581,7 +1981,17 @@ impl IpNode {
         }
     }
 
-    fn complete_command(&mut self, ctx: &mut Ctx, sink: CommandSink, output: String) {
+    /// The network refused a connection we are opening.
+    pub(crate) fn tcp_refused(&mut self, ctx: &mut Ctx, key: ConnKey, why: &str) {
+        let Some((_, mut app)) = self.rt.conns.remove(&key) else { return };
+        ctx.log(Layer::L4, format!("TCP {}:{} への接続は拒否された: {why}", key.2, key.3));
+        if let App::Bgp { peer, .. } = &app {
+            self.bgp_conn_down(ctx, key, *peer);
+        }
+        self.tcp_app_finished(ctx, &mut app, key, Some(&format!("接続できません: {why}")));
+    }
+
+    pub(crate) fn complete_command(&mut self, ctx: &mut Ctx, sink: CommandSink, output: String) {
         self.ping_line(ctx, Some(sink), output);
         self.finish_cli_later(Some(sink));
     }
@@ -1628,169 +2038,21 @@ impl IpNode {
     }
 
     // ------------------------------------------------------------------
-    // DHCP
-    // ------------------------------------------------------------------
-
-    pub fn dhcp_start(&mut self, ctx: &mut Ctx, ifx: usize) {
-        if ifx >= self.ifaces.len() {
-            return;
-        }
-        self.ifaces[ifx].dhcp_client = true;
-        self.ifaces[ifx].addr = None;
-        let xid = self.rand();
-        self.rt.dhcp_clients.insert(ifx, DhcpClient { state: DhcpClientState::Selecting, xid, next_retry: ctx.now + 4 * SEC });
-        ctx.log(Layer::App, format!("DHCP: {} でアドレス取得を開始 → DHCPDISCOVER をブロードキャスト", self.ifaces[ifx].name));
-        let m = DhcpMessage::new(1, dhcp::DISCOVER, xid, self.ifaces[ifx].mac);
-        self.dhcp_send_client(ctx, ifx, m);
-    }
-
-    fn dhcp_send_client(&mut self, ctx: &mut Ctx, ifx: usize, m: DhcpMessage) {
-        let mut p = Ipv4Packet::new(
-            Ipv4Addr::UNSPECIFIED,
-            Ipv4Addr::BROADCAST,
-            IpPayload::Udp(UdpDatagram { src_port: 68, dst_port: 67, payload: m.encode() }),
-        );
-        p.id = self.next_ip_id();
-        self.emit(ctx, ifx, MacAddr::BROADCAST, EtherPayload::Ipv4(p));
-    }
-
-    fn dhcp_client_input(&mut self, ctx: &mut Ctx, ifx: usize, m: DhcpMessage) {
-        let Some(cl) = self.rt.dhcp_clients.get(&ifx).cloned() else { return };
-        if m.xid != cl.xid || m.chaddr != self.ifaces[ifx].mac {
-            return;
-        }
-        match (&cl.state, m.msg_type) {
-            (DhcpClientState::Selecting, dhcp::OFFER) => {
-                let server = m.server_id.unwrap_or(Ipv4Addr::UNSPECIFIED);
-                ctx.log(Layer::App, format!("DHCPOFFER受信: {} (サーバ {server}) → DHCPREQUEST を送信", m.yiaddr));
-                let mut r = DhcpMessage::new(1, dhcp::REQUEST, cl.xid, self.ifaces[ifx].mac);
-                r.requested_ip = Some(m.yiaddr);
-                r.server_id = m.server_id;
-                self.rt.dhcp_clients.insert(
-                    ifx,
-                    DhcpClient {
-                        state: DhcpClientState::Requesting { server, offered: m.yiaddr },
-                        xid: cl.xid,
-                        next_retry: ctx.now + 4 * SEC,
-                    },
-                );
-                self.dhcp_send_client(ctx, ifx, r);
-            }
-            (DhcpClientState::Requesting { .. }, dhcp::ACK) => {
-                let prefix = m.subnet_mask.map(|mk| u32::from(mk).count_ones() as u8).unwrap_or(24);
-                self.ifaces[ifx].addr = Some(Ipv4Cidr::new(m.yiaddr, prefix));
-                if let Some(gw) = m.router {
-                    self.set_default_gateway(Some(gw));
-                }
-                if m.dns.is_some() {
-                    self.dns_server = m.dns;
-                }
-                ctx.log(
-                    Layer::App,
-                    format!(
-                        "DHCPACK受信: {} を {}/{prefix} に設定, ゲートウェイ {}",
-                        self.ifaces[ifx].name,
-                        m.yiaddr,
-                        m.router.map(|g| g.to_string()).unwrap_or("-".into())
-                    ),
-                );
-                if let Some(c) = self.rt.dhcp_clients.get_mut(&ifx) {
-                    c.state = DhcpClientState::Bound;
-                }
-            }
-            (_, dhcp::NAK) => {
-                ctx.log(Layer::App, "DHCPNAK受信 → 再取得");
-                self.dhcp_start(ctx, ifx);
-            }
-            _ => {}
-        }
-    }
-
-    fn dhcp_server_input(&mut self, ctx: &mut Ctx, ifx: usize, m: DhcpMessage) {
-        let ifname = self.ifaces[ifx].name.clone();
-        let Some(pool) = self.dhcp_pools.iter().find(|p| p.iface == ifname).cloned() else { return };
-        let Some(my) = self.ifaces[ifx].addr else { return };
-        if m.op != 1 {
-            return;
-        }
-        let reply = |s: &Self, t: u8, ip: Ipv4Addr| {
-            let mut r = DhcpMessage::new(2, t, m.xid, m.chaddr);
-            r.yiaddr = ip;
-            r.siaddr = my.addr;
-            r.server_id = Some(my.addr);
-            r.subnet_mask = Some(my.mask());
-            r.router = pool.gateway.or(Some(my.addr));
-            r.dns = pool.dns;
-            r.lease_secs = Some(pool.lease_secs);
-            let _ = s;
-            r
-        };
-        match m.msg_type {
-            dhcp::DISCOVER => {
-                let Some(ip) = self.dhcp_allocate(&pool, m.chaddr, ifx) else {
-                    ctx.log(Layer::App, format!("DHCPサーバ({ifname}): プールが枯渇"));
-                    return;
-                };
-                ctx.log(Layer::App, format!("DHCPサーバ({ifname}): DISCOVER from {} → OFFER {ip}", m.chaddr));
-                let r = reply(self, dhcp::OFFER, ip);
-                self.dhcp_send_server(ctx, ifx, my.addr, r);
-            }
-            dhcp::REQUEST => {
-                if m.server_id.map(|s| s != my.addr).unwrap_or(false) {
-                    ctx.log(Layer::App, format!("DHCPサーバ({ifname}): 他サーバ宛のREQUEST → 無視"));
-                    return;
-                }
-                let Some(req) = m.requested_ip.or((!m.ciaddr.is_unspecified()).then_some(m.ciaddr)) else { return };
-                let in_pool = u32::from(req) >= u32::from(pool.start) && u32::from(req) <= u32::from(pool.end);
-                let taken = self.rt.leases.iter().any(|(mac, l)| l.ip == req && *mac != m.chaddr);
-                if !in_pool || taken {
-                    ctx.log(Layer::App, format!("DHCPサーバ({ifname}): {req} は割当不可 → NAK"));
-                    let r = reply(self, dhcp::NAK, Ipv4Addr::UNSPECIFIED);
-                    self.dhcp_send_server(ctx, ifx, my.addr, r);
-                    return;
-                }
-                self.rt.leases.insert(
-                    m.chaddr,
-                    Lease { ip: req, expires: ctx.now + pool.lease_secs as u64 * SEC, iface: ifx },
-                );
-                ctx.log(Layer::App, format!("DHCPサーバ({ifname}): REQUEST {req} from {} → ACK (リース登録)", m.chaddr));
-                let r = reply(self, dhcp::ACK, req);
-                self.dhcp_send_server(ctx, ifx, my.addr, r);
-            }
-            dhcp::RELEASE => {
-                self.rt.leases.remove(&m.chaddr);
-            }
-            _ => {}
-        }
-    }
-
-    fn dhcp_allocate(&self, pool: &DhcpPool, mac: MacAddr, _ifx: usize) -> Option<Ipv4Addr> {
-        if let Some(l) = self.rt.leases.get(&mac) {
-            return Some(l.ip);
-        }
-        let (s, e) = (u32::from(pool.start), u32::from(pool.end));
-        (s..=e).map(Ipv4Addr::from).find(|ip| {
-            !self.rt.leases.values().any(|l| l.ip == *ip) && !self.is_my_ip(*ip) && Some(*ip) != pool.gateway
-        })
-    }
-
-    fn dhcp_send_server(&mut self, ctx: &mut Ctx, ifx: usize, src: Ipv4Addr, m: DhcpMessage) {
-        let mut p = Ipv4Packet::new(
-            src,
-            Ipv4Addr::BROADCAST,
-            IpPayload::Udp(UdpDatagram { src_port: 67, dst_port: 68, payload: m.encode() }),
-        );
-        p.id = self.next_ip_id();
-        self.emit(ctx, ifx, MacAddr::BROADCAST, EtherPayload::Ipv4(p));
-    }
-
-    // ------------------------------------------------------------------
     // timers
     // ------------------------------------------------------------------
 
     pub fn tick(&mut self, ctx: &mut Ctx) {
         let now = ctx.now;
+        if std::mem::take(&mut self.rt.restarted) {
+            self.rt.manage.boot = now;
+            for i in 0..self.ifaces.len() {
+                if self.ifaces[i].dhcp_client {
+                    self.dhcp_start(ctx, i);
+                }
+            }
+        }
         self.tick6(ctx);
+        self.nf_tick(ctx);
         self.internet_tick(ctx);
         for p in std::mem::take(&mut self.rt.tcp4_loopback) {
             self.send_ip(ctx, p);
@@ -1830,20 +2092,7 @@ impl IpNode {
             ctx.log(Layer::Nat, format!("NATテーブル: {n} エントリがタイムアウト"));
         }
         self.rt.flows.retain(|_, t| now.saturating_sub(*t) < FLOW_TIMEOUT);
-        self.rt.leases.retain(|_, l| l.expires > now);
-
-        // DHCP client retries
-        let retry: Vec<usize> = self
-            .rt
-            .dhcp_clients
-            .iter()
-            .filter(|(_, c)| c.state != DhcpClientState::Bound && now >= c.next_retry)
-            .map(|(i, _)| *i)
-            .collect();
-        for ifx in retry {
-            ctx.log(Layer::App, "DHCP: 応答なし → 再試行");
-            self.dhcp_start(ctx, ifx);
-        }
+        self.dhcp_tick(ctx);
 
         // TCP timers
         let keys: Vec<ConnKey> = self.rt.conns.keys().copied().collect();
@@ -1852,19 +2101,35 @@ impl IpNode {
         }
         self.run_pings(ctx);
         self.frag_tick(ctx);
+        self.vrrp_tick(ctx);
+        self.lb_tick(ctx);
+        self.proxy_tick(ctx);
+        self.tftp_tick(ctx);
+        self.ipsec_tick(ctx);
+        self.wg_tick(ctx);
+        self.scan_tick(ctx);
+        self.manage_services_tick(ctx);
+        self.mcast_tick(ctx);
+        self.voice_tick(ctx);
+        self.desk_tick(ctx);
         self.ospf_tick(ctx);
         self.rip_tick(ctx);
         self.bgp_tick(ctx);
         self.dns_tick(ctx);
         for (key, text) in std::mem::take(&mut self.rt.cli_lines) {
-            if let Some((conn, _)) = self.rt.conns.get_mut(&key) {
-                conn.write(text.as_bytes());
+            if let Some((conn, app)) = self.rt.conns.get_mut(&key) {
+                conn.write(&said(app, &text));
             }
         }
         for sink in std::mem::take(&mut self.rt.cli_finish) {
             match sink {
                 CommandSink::Terminal => self.rt.terminal.busy = false,
                 CommandSink::Telnet(k) => {
+                    if let Some((c, App::Desk(d))) = self.rt.conns.get_mut(&k) {
+                        if let crate::desk::Role::Ssh(s) = &mut d.role {
+                            c.write(&s.command_done());
+                        }
+                    }
                     if let Some((c, App::Cli(st))) = self.rt.conns.get_mut(&k) {
                         if st.busy {
                             st.busy = false;
@@ -1950,6 +2215,10 @@ impl IpNode {
         v.sort_by_key(|(c, _)| c.key);
         for (c, a) in v {
             let app = match a {
+                App::Ftp(_) => "ftp".into(),
+                App::FtpClient(_) => "ftp-client".into(),
+                App::Desk(d) => d.label().into(),
+                App::FtpData(_) => "ftp-data".into(),
                 App::Echo => "echo".to_string(),
                 App::Web(web) => web.label().into(),
                 App::TcpProbe { .. } => "nc".into(),
@@ -1958,6 +2227,10 @@ impl IpNode {
                 App::DnsServer { .. } => "dns-server".into(),
                 App::DnsClient { .. } => "dns-client".into(),
                 App::Bgp { peer, .. } => format!("bgp {peer}"),
+                App::ProxyFront(f) => f.label().into(),
+                App::ProxyBack(_) => "proxy→サーバ".into(),
+                App::LbProbe(_) => "ヘルスチェック".into(),
+                App::Scan { .. } => "nmap".into(),
             };
             let _ = writeln!(
                 s,
@@ -1981,30 +2254,6 @@ impl IpNode {
             l.push("80/http");
         }
         let _ = writeln!(s, "LISTEN: {}", if l.is_empty() { "なし".into() } else { l.join(", ") });
-        s
-    }
-
-    pub fn show_dhcp(&self, now: SimTime) -> String {
-        let mut s = String::new();
-        for p in &self.dhcp_pools {
-            let _ = writeln!(s, "プール {}: {} - {} GW {}", p.iface, p.start, p.end, p.gateway.map(|g| g.to_string()).unwrap_or("(自IF)".into()));
-        }
-        let mut v: Vec<_> = self.rt.leases.iter().collect();
-        v.sort_by_key(|(_, l)| l.ip);
-        for (mac, l) in v {
-            let _ = writeln!(s, "  {} → {} (残り {}s)", mac, l.ip, l.expires.saturating_sub(now) / SEC);
-        }
-        for (ifx, c) in &self.rt.dhcp_clients {
-            let st = match &c.state {
-                DhcpClientState::Selecting => "SELECTING".to_string(),
-                DhcpClientState::Requesting { offered, .. } => format!("REQUESTING {offered}"),
-                DhcpClientState::Bound => "BOUND".to_string(),
-            };
-            let _ = writeln!(s, "クライアント {}: {st}", self.ifaces.get(*ifx).map(|i| i.name.as_str()).unwrap_or("?"));
-        }
-        if s.is_empty() {
-            s.push_str("DHCP設定なし\n");
-        }
         s
     }
 

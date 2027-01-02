@@ -35,8 +35,22 @@
 | L3 | **IPv4 フラグメント**: MTU に応じた分割、宛先での再構成、DF 設定時の ICMP Fragmentation Needed |
 | L3/L4 | NAPT (PAT) と静的 NAT (ポートフォワード)、NAT テーブルのタイムアウト、NAT 越しの ICMP エラー変換 |
 | L3/L4 | ACL (permit/deny, プロトコル, 送信元/宛先, ポート範囲, 暗黙の deny)、ステートフルファイアウォール |
+| L3/L4 | **iptables / ip6tables / ipset (Linux netfilter)**: 5 テーブル × 5 フック、conntrack (ヘルパー・ウィンドウ検査)、NAT、TPROXY、ポリシールーティング、`iptables-save` / `-restore` / `conntrack` などのコマンド。**適用前のシミュレーション**とフロー図・到達表による可視化 |
 | L4 | TCP (3 ウェイハンドシェイク、シーケンス/確認応答番号、MSS、スロースタート、輻輳回避と高速再送、RTO、受信ウィンドウ、Path MTU Discovery、FIN による切断、RST)、UDP |
 | L7 | **DNS** (RFC 1035 形式, 名前圧縮対応): A / AAAA / NS / CNAME / SOA / PTR / MX / TXT、権威ゾーン (ゾーン内の不存在には NXDOMAIN + SOA、子ゾーンへの**委任 = リファーラル + グルー**、ゾーン内 CNAME の追跡)、**キャッシュサーバ** (フォワーダ方式 または **ルートヒントからの反復問い合わせ**、TTL 付きキャッシュと否定キャッシュ)、逆引き (in-addr.arpa / ip6.arpa)、UDP 応答の切り詰めに対する TCP フォールバック、許可クライアントへの AXFR、DNSSEC 署名と直接の信頼アンカーによる検証、DHCP による DNS サーバ配布。ping / traceroute / HTTP / Telnet コンソールで**ホスト名が使えます** |
+| L2/L3 | **冗長化**: LACP / 静的リンク集約 (ハッシュ方式の選択、断線時の切り替え)、VRRPv3 (仮想 MAC、優先度、プリエンプト、インターフェース監視) |
+| L2 | **有線ポートの保護**: 802.1X (PEAP / EAP-TLS)、MAC アドレス認証、ゲスト・隔離・緊急用 VLAN、ポートセキュリティ、DHCP スヌーピング、ARP 検査 (DAI)、IP ソースガード、RA ガード、BPDU ガード、ルートガード、ループ検知、ストーム制御、分離ポート、止めたポートの自動復旧 |
+| L1/L2 | **社内配線の機能**: LLDP (LLDP-MED による音声 VLAN の通知)、PoE の給電と電力不足、Wake-on-LAN、IGMP スヌーピング、DSCP による優先制御 (QoS) |
+| L3〜L7 | **管理の機能**: L2 スイッチの管理 IP、DHCP リレー・固定割当・オプション・更新と返却、動的 DNS、IPv6 のルータ広告と SLAAC、マルチキャスト (IGMPv2 とネットワーク間の中継)、NTP、Syslog、SNMP v2c (トラップと死活監視)、mDNS |
+| L7 | **仕事で使うサービス**: ドメインの利用者管理 (LDAP / LDAPS とログオン、アカウントロック、Kerberos、グループポリシー)、ファイル共有 (SMB 2 / 3、署名と暗号化)、印刷 (IPP / TCP 9100)、メール (SMTP / IMAP / POP3 と TLS、MX による配送と返送)、SSH (公開鍵、scp / sftp)、IP 電話 (SIP / RTP、PBX、遅延・欠落から求めた通話品質) |
+| L2 | **無線 LAN**: IEEE 802.11 の実フレーム形式と CCMP 暗号、距離と壁の材質による電波強度と速度、チャネルの自動選択と共有、隠れ端末との衝突と再送、ビーコン、SSID ごとの VLAN、非公開 SSID、ローミング、コントローラによる AP の一括管理と集中転送 |
+| L2 | **無線 LAN の認証**: オープン、OWE、WPA2 / WPA3-Personal (4 ウェイハンドシェイク、SAE) と混在モード、WPA2 / WPA3-Enterprise (802.1X: PEAP-MSCHAPv2、EAP-TLS)、MAC アドレス認証、管理フレームの保護 (PMF)、高速ローミング (802.11r)、認証済みの鍵の再利用 (PMKSA)、AP をまたぐ端末間通信の禁止、来客用の Web ログイン |
+| L7 | **RADIUS サーバ**: 利用者ごと・機器ごとの VLAN 割り当て、利用記録 (Accounting)、再認証の間隔、2 台目への自動切り替え |
+| L3 | **VPN・トンネル**: GRE、IPIP、IPsec (IKEv2 + ESP、トンネル / トランスポート、NAT-T、DPD、鍵の更新)、WireGuard、VXLAN。中身は実際に暗号化されます |
+| L4/L7 | **ロードバランサ**: L4 NAT / DSR / L7 HTTP、ラウンドロビン・最小接続・送信元ハッシュ・重み、TCP / HTTP 死活監視、送信元 IP / Cookie による固定、ホスト名・パスによる振り分け、HTTPS 終端、X-Forwarded-For、キャッシュ |
+| L7 | **プロキシ**: フォワードプロキシ (CONNECT、サイト制限、利用者認証、キャッシュ)、リバースプロキシ |
+| L2〜L7 | **セキュリティ機器**: WAF (SQL インジェクション・XSS・パストラバーサル・コマンド実行・回数制限)、IDS / IPS (シグネチャ、ポートスキャン、SYN フラッド、総当たり)、ポートミラーリング (SPAN) |
+| L7 | **FTP / TFTP**: ダウンロード、アップロード、ログイン、一覧、ディレクトリ |
 | L7 | DHCP (DISCOVER/OFFER/REQUEST/ACK, 実フォーマット)、HTTP / HTTPS サーバとクライアント、Linux 風ターミナル、Echo サーバ、Telnet コンソール (show ip route / show arp / show ip ospf neighbor / show ip ospf database / show ip ospf interface / show dns / ping / traceroute / nslookup -type=MX …) |
 
 * **パケットトレース**: ケーブル上を流れたすべてのフレームを記録。クリックすると
@@ -50,12 +64,13 @@
   DNS キャッシュをリアルタイム表示。キャンバス上でも STP のポート状態 (緑 = Forwarding、
   黄 = Listening/Learning、橙のバー = Blocking/Discarding) と役割 (RP / DP / ALT / BK)、ルートブリッジ (ROOT)、
   OSPF の Full 隣接数を確認できます (PVST+ では「表示」メニューで表示する VLAN を選べます)。
-* **pcap 書き出し**: キャプチャを Wireshark で開けます (チェックサムも正しく計算しています)。
+* **pcapng 書き出し**: キャプチャを Wireshark で開けます (チェックサムも正しく計算しています)。無線のフレームも 802.11 として解析され、Wireshark に SSID のパスワードを登録すると WPA2-Personal の通信を復号できます。
 * **保存 / 読み込み**: トポロジと設定を JSON で保存。
-* **サンプル**: NAT + 外部公開 (+ DNS) / 基本 LAN / ルーティング / VLAN / L3 スイッチ + ファイアウォール /
+* **サンプル**: NAT + 外部公開 (+ DNS) / 社内 LAN 有線編 (ドメイン・共有・印刷・メール・IP 電話・監視) / 実機のドメイン参加 / 基本 LAN / ルーティング / VLAN / L3 スイッチ + ファイアウォール /
   ハブとスイッチの比較 / STP (ループのあるスイッチ網) / Rapid-PVST+ (VLAN ごとの負荷分散) /
   MSTP / OSPF (4 台のルータのリング) / OSPF マルチエリア (DR/BDR・ABR・外部経路) /
-  OSPF 仮想リンク / RIPv2 / BGP-4 / Web (HTTP・HTTPS・ターミナル)。
+  OSPF 仮想リンク / RIPv2 / BGP-4 / iptables (LAN・DMZ・WAN を分ける Linux ルータ) / Web (HTTP・HTTPS・ターミナル) /
+  冗長化 (VRRP・LACP) / ロードバランサ / セキュリティ (IPS・WAF・IDS) / プロキシとファイルサーバ / VPN / VXLAN / 無線 LAN / 社内 LAN (802.1X・来客用 Web ログイン・壁のあるフロア)。
 
 ### STP / OSPF / DNS を試す
 
@@ -87,6 +102,95 @@
 * **IPv6**: 各機器の「設定」で「IPv6/プレフィックス」を入力します。別セグメントへ到達するには「IPv6 スタティックルート」で宛先プレフィックスと同一リンク上のネクストホップを指定します。デフォルトルートの宛先は `::/0` です。「操作 / ログ」から IPv6 アドレスへの ping・traceroute・HTTP GET を実行できます。状態テーブルに IPv6 経路と近隣キャッシュが表示されます。
 * **DNS AXFR**: 権威サーバの「AXFR 許可クライアント」に要求元の IPv4 アドレスを登録します。クライアントは参照 DNS サーバをその権威サーバに設定し、ゾーン名を指定して `nslookup -type=AXFR example.com` を実行します。「操作 / ログ」のレコード種別からも AXFR を選べます。転送したレコードはログに表示します。
 * **DNSSEC**: 権威ゾーンを設定した DNS サーバにシミュレーション用の署名シードを入力し、「公開鍵をコピー」で取得した `ゾーン=公開鍵` をクライアントの「DNSSEC 信頼アンカー」に貼り付けます。クライアントの参照 DNS サーバには、署名する権威サーバを指定します。対象ゾーンへの問い合わせで署名と否定応答を検証し、結果をログに表示します。
+
+## 専用機器
+
+左パネルには、基本の機器のほかに次の機器があります。設定は右パネルにあり、動作中の様子は「状態(テーブル)」と機器の横のバッジで分かります。
+ロードバランサやプロキシ、VRRP、トンネルなどは専用機器以外でも「その他の機能」から使えます。
+
+| 機器 | 試せること | サンプル |
+|---|---|---|
+| ルータ 2 台 + スイッチ | R1 のケーブルを切ると R2 が仮想 IP を引き継ぐ。束ねたケーブルを 1 本切っても通信が続く | 冗長化 |
+| ロードバランサ | `curl http://10.0.0.100/` を繰り返すとサーバが変わる。サーバのケーブルを切ると外れる | ロードバランサ |
+| WAF、IDS/IPS | `curl "http://203.0.113.80/?id=1' or 1=1"` が 403 になる。`nmap -p 1-60 203.0.113.80` が検知される | セキュリティ |
+| プロキシ、ファイルサーバ | `curl http://www.games.test/` が拒否される。`curl -u taro:himitsu ftp://192.168.1.20/readme.txt` | プロキシとファイルサーバ |
+| VPN ゲートウェイ | 拠点間の ping が ESP で運ばれる。ノート PC が WireGuard で社内に入る | VPN |
+| L3 スイッチ (VXLAN) | 離れた 2 か所が 1 つの L2 ネットワークになる | VXLAN |
+| アクセスポイント、無線コントローラ、ノート PC、スマートフォン | 実行中に端末をドラッグすると電波の強さが変わり、別の AP へ移る。端末か AP を選ぶと電波の届く範囲が表示される | 無線LAN |
+| ドメインコントローラ、メールサーバ、プリンタ、IP 電話、IP-PBX、ネットワークカメラ、監視サーバ | 下の「社内 LAN 有線編」 | 社内LAN 有線編 |
+| 認証サーバ (RADIUS) | 社員の PC が名前とパスワード、または証明書で接続し、部署の VLAN に入る。AUTH1 のケーブルを切っても AUTH2 で認証できる | 社内LAN |
+
+端末の確認用コマンド: `show lb` `show proxy` `show alerts` `show vrrp` `show etherchannel` `show tunnel` `show ipsec` `show wg` `show vxlan` `show wifi` `show radius` `show guard` `show lldp` `show qos` `show syslog` `show monitor` `show voice` `show printer` `show mail` `klist` `gpresult`
+
+`nmap` は仮想ネットワーク内のアドレスだけを調べます。実際のネットワークには送りません。
+
+![無線LAN](docs/wifi.png)
+
+### 社内 LAN を試す
+
+サンプル「社内LAN」は、2 台の AP があるフロアです。
+
+* **社員 (corp)**: WPA2-Enterprise。田中さんは名前とパスワード (PEAP) で VLAN 10、鈴木さんは証明書 (EAP-TLS) で VLAN 20 に入ります。RADIUS サーバの「状態」タブで、だれがいつ接続したかを確認できます。
+* **機器 (iot)**: プリンタを MAC アドレスで確認して VLAN 40 に入れます。
+* **来客 (guest)**: スマホを選び「操作 / ログ」タブでログインします (名前 `guest`、パスワード `welcome`)。ターミナルなら `curl -d "user=guest&password=welcome" http://192.0.2.1/login` です。ログイン後は社外サイトだけに届きます。
+* **ローミング**: ノート PC を隣の部屋へドラッグすると、もう一方の AP に 802.11r で移ります。接続にかかった時間は PC の「Wi-Fi」に表示されます。
+* **壁**: 「壁を描く」で材質を選び、ドラッグで追加します。AP を選ぶと、壁を考慮した電波の範囲が表示されます。
+
+![社内LAN](docs/office.png)
+
+### 社内 LAN 有線編を試す
+
+サンプル「社内LAN 有線編」は、サーバ室と 2 つのフロアです。機器のアドレスは DC (ドメインコントローラ) の DHCP が CORE のリレー経由で配ります。
+
+* **仕事をする**: PC-tanaka を選び「操作 / ログ」の「試す」を押します。ログオン、メール、共有フォルダ、印刷がボタンで動きます。田中さんは営業部のフォルダ `sales` を開けますが、鈴木さんは拒否されます。
+* **電話**: 電話 201 を選ぶと、内線 202 にかけるボタンが出ます。通話中は遅延・欠落と音質 (MOS) が表示されます。電話は LLDP で音声 VLAN 50 を知り、後ろの PC は 802.1X で部署の VLAN に入ります。
+* **ポートの保護**: SW-1F の空きポートに、ログイン設定のない PC をつなぐと通信できません。SW-1F の Fa0/3 と Fa0/4 を、STP を切った別のスイッチでつないで輪にすると、ポートが止まります。「ポートの保護」で赤いポートを選ぶと理由と復旧ボタンが出ます。
+* **給電**: SW-2F の「電源・近隣・優先制御」で PoE の給電電力を 10 W にすると、電話とカメラの両方には足りず、片方が止まります。
+* **監視**: FILES を「切る」と、しばらくして MON のバッジが「応答なし 1」になります。MON の「操作 / ログ」の「FILES を起こす」で電源が入ります (Wake-on-LAN)。MON の「状態」タブに、全機器のログが集まります。
+* **スイッチの管理**: PC の端末で `ssh admin:pw-admin@10.0.1.2 show lldp` を実行します。ログインは DC が確かめます。
+* **ドメイン**: ログオンすると Kerberos のチケットを受け取り (`klist`)、グループポリシーでネットワークドライブ `S:` が割り当てられます (`gpresult`)。`smbclient S: -c ls` で、パスワードを送らずに共有フォルダを開けます。
+
+デスクトップ版で外部公開すると、実 PC の `ssh`・`smbclient`・`ldapsearch`・`kinit`・`scp`・`sftp`・`snmpwalk -v3`・メールソフト (SMTP / IMAP / POP3、TLS あり・なし) からも使えます。TLS の証明書はこのアプリの認証局が発行するため、相手側で信頼するか、確認を省く設定が要ります。
+
+![社内LAN 有線編](docs/company.png)
+
+## iptables
+
+IP を持つすべての機器 (PC・サーバ・ルータ・L3 スイッチなど) で、Linux と同じ規則の iptables / ip6tables / ipset が動きます。
+サンプル「iptables」は、ルータ **FW** が LAN / DMZ / WAN を分け、DMZ の Web サーバを DNAT で公開する構成です。
+
+機器を選んで右パネルの **iptables** を押す (タッチ操作では機器を長押し → 🛡 iptables) と、専用の画面が開きます。
+
+| タブ | できること |
+|---|---|
+| フロー図・シミュレーション | 出発点の機器・宛先・ポートなどを入れると、そのパケットと応答が**経路上のすべての機器**をどう通るかを判定します。各機器の iptables・ACL・ステートフル検査・NAPT・ルーティング・VLAN / STP・待ち受けの有無まで含みます。経路の機器を押すと、その中の PREROUTING → … → POSTROUTING の図、一致したルール、一致しなかった理由、NAT の変換結果を表示します。出発点に「○○ に届く」を選ぶと、この機器だけを判定します。「実際の通信」では本当に流れたパケットの経路を、「通信量」ではフックごとの通過数を表示します |
+| (同) 到達表 | 各ネットワークとこの機器の全組み合わせを、指定したポートで一度に判定。「経路全体で判定」で、途中の機器と戻りの経路も含めます |
+| ルール | テーブル・チェイン・カウンタの表示、ルールの追加・編集・並べ替え・削除、ポリシーの変更。コマンド入力のほか、フォームからも作れます |
+| ipset・経路 | ipset の作成・追加・削除、ポリシールーティング (`ip rule` / `ip route … table N`)、関係する sysctl の切り替え |
+| スクリプト | iptables / ip6tables / ipset / ip rule などのシェルスクリプト (変数・`sudo`・`sysctl`・行継続・ヒアドキュメント)、または `iptables-save` の出力を貼り付けて検証・一括適用。1 行でもエラーがあれば適用しません。「適用せずに試す」で、機器に触れずにシミュレーションできます |
+| 接続・ログ | conntrack の接続一覧、ヘルパーが予約した接続、LOG / TRACE の出力 (`dmesg`)、recent のリスト |
+
+画面上部の **IPv4 / IPv6** で iptables と ip6tables を切り替えます。
+
+シミュレーションは実際の通信と同じエンジンを複製の上で動かすため、結果が実際の動作とずれません。カウンタや接続は変わりません。
+
+ターミナルと Telnet でも次のコマンドが使えます。ターミナルには複数行をまとめて貼り付けられます。
+
+* `iptables` / `ip6tables` (`-A -I -D -R -C -L -S -F -Z -N -X -P -E`)、`iptables-save` / `iptables-restore` (`ip6tables-…` も)
+* `ipset`、`conntrack -L | -C | -F | -D | -L expect`、`nfct timeout`、`nfqueue`、`dmesg`、`sysctl`、`ip rule`、`ip route … table N`
+* ファイルとリダイレクト: `iptables-save > rules.v4`、`iptables-restore < rules.v4`、`<<EOF`、`| grep …`、`echo 1 > /proc/sys/net/ipv4/ip_forward`
+
+* **テーブル**: raw / mangle / nat / filter / security。評価順はカーネルと同じで、nat は接続の最初のパケットだけが参照します。
+* **マッチ**: tcp, udp, icmp, multiport, state, conntrack, limit, hashlimit, recent, connlimit, iprange, mac, mark, connmark, comment,
+  length, ttl, tos, dscp, pkttype, addrtype, string, time, owner, statistic, quota, connbytes, tcpmss, rpfilter,
+  set, u32, bpf, socket, helper, realm, cgroup, policy, physdev。ip6tables では icmp6, hl も
+* **ターゲット**: ACCEPT, DROP, RETURN, REJECT, LOG, NFLOG, NFQUEUE, SNAT, DNAT, MASQUERADE, REDIRECT, NETMAP, MARK, CONNMARK, TOS, DSCP, TTL,
+  TCPMSS, TRACE, TPROXY, TEE, SET, CLASSIFY, CHECKSUM, HL, CT (`--notrack --helper --zone --timeout --ctevents`)、ユーザー定義チェイン (`-j` / `-g`)
+* **conntrack**: TCP のウィンドウ検査 (範囲外は INVALID)、ゾーン、タイムアウトの変更、FTP / TFTP / IRC のヘルパーと RELATED、NAT 越しのアドレスの書き換え。
+* **ヘルパーを試す**: サーバの設定で「FTPサーバ」を有効にし、別の機器から `curl ftp://アドレス/readme.txt` (パッシブ)、`curl -P - ftp://…` (アクティブ) を実行します。データ接続を通すには `iptables -t raw -A PREROUTING -p tcp --dport 21 -j CT --helper ftp` が必要です。
+* **NFQUEUE**: 受信プログラムの代わりに `nfqueue 番号 accept | drop | off` で判定を決めます。
+* **`lo`**: `127.0.0.1`・`localhost`・`::1` は機器自身のサービスにつながり、`lo` としてルールを通ります。
+* ルールはネットワークの JSON に `iptables-save` 形式で保存されます。ipset、ポリシールーティング、sysctl、端末で作ったファイルも保存されます。
 
 ## 仮想 Web サーバとターミナル
 
@@ -161,6 +265,21 @@ try {
 }
 ```
 
+### 実機の Windows PC を仮想のドメインに参加させる
+
+本物の Windows PC (Pro / Enterprise / Education) を WireGuard で仮想ネットワークにつなぎ、仮想のドメインコントローラで管理できます。
+
+1. サンプル **「実機のドメイン参加」** を開きます。自分で作った構成でも使えます (WireGuard のある機器とドメインコントローラが必要です)。
+2. **「演習・診断」→「実機の PC をドメインに参加させる」** を開きます。ドメインコントローラの設定画面のボタンからも開けます。
+3. 画面の手順に沿って進みます。構成の確認と自動修正、PC 用の接続ファイル (`.conf`) の作成、外部接続、PC で入力するコマンドがそろっていて、済んだ手順には ✔ が付きます。
+
+参加した PC では、仮想ドメインの利用者でサインインでき、グループポリシー (ネットワークドライブ、ログオン時の知らせ、プロキシ、時刻の相手) と共有フォルダが使えます。
+
+* ふだん使う PC ではなく、試験用の PC か仮想マシンを使ってください。元に戻すコマンドも画面に出ます。
+* 接続ファイルには秘密鍵が入っています。ツールには保存されないので、作ったときに PC へ移してください。
+* 仮想ネットワークのアドレスは、実際の LAN と重ならないようにします (重なると画面に警告が出ます)。
+* **本物の Windows PC ではまだ確認していません。** 実際の WireGuard 越しに、Samba (`net ads join`、winbind、`rpcclient`)、adcli、impacket、`kinit`、`ldapsearch`、`nsupdate` で確認したものです。
+
 ### 仮想ネットワークから外部に接続する
 
 1. 外向きのデフォルトルートが「インターネット(外部)」機器へ届くようにします。「NAT + 外部公開」には PC から R1、R1 から Internet への経路が設定済みです。
@@ -168,7 +287,7 @@ try {
 3. 仮想 PC のターミナルから `curl -I https://example.com/` や `nc -zv example.com 443` を実行します。名前を使う場合は、仮想 PC の参照 DNS または R1 の「フォワーダ」に、到達可能な実環境の IPv4 DNS サーバを指定します。`dig @DNSサーバのIPv4アドレス example.com A` のサーバ部分を実際の IPv4 アドレスに置き換えると、DNS を個別に確認できます。
 4. UDP は DNS のほか、ターミナルの `udp <IPv4> <ポート> <文字列>` で試せます。宛先の UDP サービスが応答すると、返送された文字列を表示します。
 
-仮想側に直接接続または設定済みの経路があれば、そちらが優先されます。外向き中継はルートがない宛先について、実 PC の OS が持つ経路とソケットを使用します。宛先 `127.0.0.1` は実 PC のループバックです。
+仮想側に直接接続または設定済みの経路があれば、そちらが優先されます。外向き中継はルートがない宛先について、実 PC の OS が持つ経路とソケットを使用します。宛先 `127.0.0.1` は、その仮想機器が同じポートで待ち受けていなければ実 PC のループバックです。
 上部の外部接続をオフにすると、公開と外向き中継を停止します。
 
 ### プライベートエンドポイントで外部サービスに接続する
@@ -308,6 +427,7 @@ adb install android/app/build/outputs/apk/release/app-release.apk
 | 移動 / 画面移動 / 拡大 | 機器をドラッグ / 空白をドラッグ / マウスホイール |
 | 設定 | 機器をクリック → 右パネル「設定」(IP、VLAN、STP、ルート、OSPF、DNS、NAT、DHCP、ACL、サービス、外部公開) |
 | 通信の実行 | 右パネル「操作 / ログ」から ping / traceroute / nslookup / HTTP・HTTPS GET / DHCP 再取得 (宛先はホスト名でも可) |
+| iptables | IP を持つ機器を選択 → 右パネル「iptables」 |
 | ターミナル | IP を持つ機器を選択 → 右パネル「ターミナル」→ help |
 | 観察 | パケット (●) や下の一覧をクリック → 各層の詳細と機器の判断を表示 |
 | 再生制御 | Space で実行/一時停止、一時停止中は「1ステップ」 |
@@ -329,11 +449,28 @@ crates/
     dns.rs resolver.rs dnssec.rs  DNS メッセージ、権威・キャッシュサーバ、リゾルバ、DNSSEC
     tcp.rs       TCP ステートマシン
     web.rs tls.rs terminal.rs  HTTP/HTTPS、トポロジの CA、仮想ターミナル
-    nat.rs acl.rs dhcp.rs apps.rs
+    nat.rs acl.rs dhcp.rs ftp.rs apps.rs
+    lacp.rs vrrp.rs  リンク集約とゲートウェイの冗長化
+    lb.rs proxy.rs waf.rs ips.rs  ロードバランサ、プロキシ、WAF、IDS/IPS とミラーポート
+    tunnel.rs ipsec.rs wg.rs crypt.rs  GRE/IPIP/VXLAN、IKEv2 + ESP、WireGuard、暗号
+    wifi.rs      無線 LAN (電波, 壁, AP, 端末, コントローラ)
+    dot11.rs dot11crypt.rs  IEEE 802.11 のフレームと鍵・暗号 (CCMP, SAE, OWE, 802.11r)
+    eap.rs radius.rs portal.rs  802.1X の認証 (PEAP, EAP-TLS)、RADIUS、Web ログイン
+    guard.rs lldp.rs mcast.rs  有線ポートの保護、LLDP と PoE、マルチキャスト
+    leases.rs manage.rs  DHCP のサーバ・クライアント・リレー、NTP / Syslog / SNMP / mDNS
+    desk.rs krb5.rs policy.rs smb.rs smb3.rs  ログオン、Kerberos、グループポリシー、ファイル共有
+    ad.rs ldap.rs rpc.rs adrpc.rs ndr.rs gss.rs  ドメインコントローラ (ディレクトリ, MS-RPC, 署名と暗号化)
+    printing.rs mail.rs ssh.rs sftp.rs usm.rs voice.rs  印刷、メール、SSH、SNMPv3、IP 電話
+    tftp.rs scan.rs  TFTP、ポートスキャン
+    netfilter/   iptables / ip6tables / ipset (conntrack, ルールの照合, コマンド解析, 1 台と経路全体のシミュレーション)
     network.rs   離散イベントシミュレータ (イベントキュー, リンク, トレース, ログ)
     bridge.rs internet.rs  実 TCP / UDP ソケット ⇄ 仮想ネットワークの中継
-    pcap.rs presets.rs
+    pcap.rs presets.rs presets_equipment.rs
   yy-network/    GUI ライブラリ + Windows デスクトップアプリ (eframe/egui)。Web 版・Android 版も共通
+    equipment.rs 専用機器の設定画面
+    office.rs    ポートの保護・電話・業務サービスの設定画面
+    join.rs      実機の PC をドメインに参加させる案内
+    iptables.rs  iptables の画面 (フロー図, 到達表, ルール編集, スクリプト)
     files.rs     ファイルを開く・保存 (デスクトップ: ダイアログ / Web: ファイル選択とダウンロード / Android: アプリのフォルダ)
   yy-network-android/  Android の入口 (android_main)
 web/             Web 版のページ (index.html) とビルドスクリプト
@@ -344,8 +481,23 @@ android/         Android の Gradle プロジェクト (NativeActivity) とビ�
 
 ## 現時点の制限
 
-* IPv6 は手動設定のユニキャストが対象です。SLAAC、DHCPv6、IPv6 拡張ヘッダと送信元フラグメント、IPv6 の動的ルーティングは対象外です。NAT・ACL・ステートフルファイアウォールの設定は IPv4 用です。
+* IPv6 は手動設定と SLAAC のユニキャストが対象です。DHCPv6、IPv6 拡張ヘッダと送信元フラグメント、IPv6 の動的ルーティングは対象外です。機器の NAT (NAPT)・ACL・ステートフルファイアウォールの設定は IPv4 用です (IPv6 のフィルタと NAT には ip6tables を使います)。
 * DNSSEC 検証の対象は、信頼アンカーを登録した権威ゾーンへの直接問い合わせです。親ゾーンから DS をたどる委任チェーンの検証、IXFR、セカンダリの自動同期は対象外です。
+* iptables: bpf の `--object-pinned` (eBPF)、socket の `--restore-skmark`、SET の `--map-set` と ipset の `skbinfo` は未対応で、指定するとエラーになります。conntrack ヘルパーは FTP / TFTP / IRC だけです。IRC は仮想機器にアプリがないため、ヘルパーの動作だけを単体テストで確認しています。
+* 次のものは Linux と同じ書式で指定できますが、対応する仕組みが仮想機器にないため結果は決まっています。cgroup は常に 0、realm は常に 0、CLASSIFY は値を付けるだけで帯域制御はしません。physdev が一致するのは L3 スイッチの SVI に届いたパケットの入力ポートだけで、ブリッジ内の転送は iptables を通りません。
+* VRRP、IPsec、WireGuard の中を通せるのは IPv4 だけです。IPsec の認証は事前共有鍵だけで、証明書は使えません。
+* ロードバランサとサーバの間は HTTP だけです (HTTPS の再暗号化はしません)。WAF と IPS の検査は代表的な攻撃の文字列を見つけるもので、実製品のルールを網羅したものではありません。IPS は暗号化された通信の中を検査できません。
+* 無線の電波は距離と壁による減衰だけを計算し、反射や人の動きは考慮しません。減衰量は代表的な値です。速度は信号強度から決まる目安で、ビームフォーミング、複数端末への同時送信 (OFDMA / MU-MIMO)、RTS / CTS、6 GHz 帯は対象外です。
+* 無線の認証: グループ鍵の定期更新、RADIUS からの強制切断 (CoA)、WPA3-Enterprise の 192 ビットモード、グループ宛て管理フレームの保護 (BIP) は未対応です。EAP-TLS の証明書は利用者名から自動で発行され、失効は RADIUS サーバ側で利用者を無効にして行います。
+* ドメインコントローラは 1 台だけで、複製や信頼関係はありません。DNS の安全な動的更新 (GSS-TSIG)、NTLMv1、RC4 の Kerberos には対応しません。実機の Windows PC の参加は Samba などのツールで確かめたもので、本物の Windows では未確認です。仮想の共有フォルダが、参加していないドメインの NTLM の利用者を確かめる通信には、独自の拡張を使います。
+* マルチキャストの中継は、つながったネットワークの間だけです (PIM はありません)。IPv4 だけが対象です。
+* JSON には設定のほか、メールボックス、DHCP の貸し出し、印刷待ち、集めたログも保存します。通信中の接続、ARP や MAC アドレスの表、パケット一覧は保存しません。
+* コントローラと AP の通信は CAPWAP と同じポートを使う独自の形式で、暗号化 (DTLS) していません。802.11r で AP どうしが鍵を渡すメッセージも独自の形式です (規格でもメーカーごとに異なる部分です)。
+* Web ログインが転送するのは HTTP だけです。ログイン前の HTTPS はつながりません。
+* 無線の「データ」は暗号化されたまま記録されるため、パケット一覧では中身が見えません。中身は端末の `tcpdump` か、AP より先の有線側で確認します。
+* 経路全体のシミュレーションはトンネルの出口まで進みますが、外側のパケットが途中の機器を通れるかは調べません。
+* `127.0.0.1` の TCP / UDP ポートで機器自身が待ち受けておらず、外部への経路がある場合は、これまでどおり実 PC のループバックへつながります。このとき `lo` は通りません。
+* シミュレーションは ARP / NDP を省き、機器は解決できるものとして判定します。実際のネットワークへ出たあとの応答は判定できません。
 * 外部接続は IPv4 の TCP / UDP に対応しています。ICMP の ping や traceroute は仮想ネットワーク内の観察に使います。
 
 ## ライセンス

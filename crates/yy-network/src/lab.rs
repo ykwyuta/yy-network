@@ -161,7 +161,7 @@ impl LabWindow {
                 .add_enabled(self.job.is_none(), egui::Button::new("現在の設定で採点"))
                 .clicked()
             {
-                let json = lock(&app.shared).net.to_json();
+                let json = lock(&app.shared).net.config_json();
                 let (sender, receiver) = mpsc::channel();
                 let grade = move || {
                     let _ = sender.send(Network::from_json(&json).map(|net| exercise.grade(net)));
@@ -530,7 +530,7 @@ impl Snapshot {
                 ),
             );
         }
-        let mut config: Value = serde_json::from_str(&state.net.to_json()).unwrap_or(Value::Null);
+        let mut config: Value = serde_json::from_str(&state.net.config_json()).unwrap_or(Value::Null);
         if let Some(devices) = config.get_mut("devices").and_then(Value::as_object_mut) {
             for device in devices.values_mut() {
                 if let Some(ifaces) = device

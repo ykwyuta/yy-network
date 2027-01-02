@@ -22,6 +22,7 @@
 //! the pcap export opens cleanly in Wireshark.
 
 use crate::addr::{prefix_mask, Ipv4Cidr, MacAddr};
+use crate::decode::Rd;
 use crate::device::Ctx;
 use crate::ipnode::IpNode;
 use crate::network::Layer;
@@ -184,7 +185,56 @@ impl LsaHeader {
     }
 }
 
+impl LsaHeader {
+    fn decode(r: &mut Rd) -> Option<Self> {
+        let age = r.u16()?;
+        r.u8()?;
+        Some(LsaHeader { age, ls_type: r.u8()?, id: r.ip()?, adv: r.ip()?, seq: r.u32()?, checksum: r.u16()?, length: r.u16()? })
+    }
+}
+
 impl Lsa {
+    fn decode(r: &mut Rd) -> Option<Self> {
+        let h = LsaHeader::decode(r)?;
+        let mut r = Rd(r.take(usize::from(h.length).checked_sub(20)?)?);
+        let external = |x: u32| (x >> 31 == 1, x & LS_INFINITY);
+        let body = match h.ls_type {
+            1 => {
+                let flags = r.u8()?;
+                r.u8()?;
+                let n = r.u16()?;
+                let mut links = vec![];
+                for _ in 0..n {
+                    let (id, data, kind) = (r.ip()?, r.ip()?, r.u8()?);
+                    r.u8()?;
+                    let kind = match kind {
+                        1 => LinkType::P2p,
+                        2 => LinkType::Transit,
+                        3 => LinkType::Stub,
+                        _ => LinkType::Virtual,
+                    };
+                    links.push(RouterLink { kind, id, data, metric: r.u16()? });
+                }
+                LsaBody::Router { abr: flags & 1 != 0, asbr: flags & 2 != 0, links }
+            }
+            2 => LsaBody::Network { mask: r.ip()?, routers: std::iter::from_fn(|| r.ip()).collect() },
+            3 => LsaBody::Summary { mask: r.ip()?, metric: r.u32()? },
+            4 => {
+                r.u32()?;
+                LsaBody::AsbrSummary { metric: r.u32()? }
+            }
+            5 => {
+                let (mask, (e2, metric)) = (r.ip()?, external(r.u32()?));
+                LsaBody::External { mask, e2, metric }
+            }
+            7 => {
+                let (mask, (e2, metric)) = (r.ip()?, external(r.u32()?));
+                LsaBody::Nssa { mask, e2, metric, fwd: r.ip()? }
+            }
+            _ => return None,
+        };
+        Some(Lsa { age: h.age, id: h.id, adv: h.adv, seq: h.seq, body })
+    }
     pub fn ls_type(&self) -> u8 {
         match self.body {
             LsaBody::Router { .. } => 1,
@@ -561,6 +611,47 @@ impl OspfPacket {
             v.extend_from_slice(digest);
         }
         v
+    }
+
+    pub(crate) fn decode(b: &[u8]) -> Option<Self> {
+        let mut r = Rd(b);
+        r.u8()?;
+        let (kind, len) = (r.u8()?, r.u16()? as usize);
+        let (router_id, area) = (r.ip()?, r.u32()?);
+        r.u16()?;
+        let autype = r.u16()?;
+        let field: [u8; 8] = r.take(8)?.try_into().ok()?;
+        let auth = match autype {
+            1 => OspfAuthData::Simple(field),
+            2 => OspfAuthData::Md5 {
+                key_id: field[2],
+                seq: u32::from_be_bytes(field[4..].try_into().ok()?),
+                digest: b.get(len..len + 16)?.try_into().ok()?,
+            },
+            _ => OspfAuthData::None,
+        };
+        let mut r = Rd(b.get(24..len)?);
+        let headers = |r: &mut Rd| std::iter::from_fn(|| LsaHeader::decode(r)).collect();
+        let body = match kind {
+            1 => {
+                let (mask, hello, options, priority) = (r.ip()?, r.u16()?, r.u8()?, r.u8()?);
+                let (dead, dr, bdr) = (r.u32()?, r.ip()?, r.ip()?);
+                let neighbors = std::iter::from_fn(|| r.ip()).collect();
+                OspfBody::Hello(OspfHello { options, mask, hello, priority, dead, dr, bdr, neighbors })
+            }
+            2 => {
+                let (mtu, options, f, seq) = (r.u16()?, r.u8()?, r.u8()?, r.u32()?);
+                OspfBody::Dbd(OspfDbd { mtu, options, init: f & 4 != 0, more: f & 2 != 0, master: f & 1 != 0, seq, headers: headers(&mut r) })
+            }
+            3 => OspfBody::Lsr(std::iter::from_fn(|| Some((r.u32()? as u8, r.ip()?, r.ip()?))).collect()),
+            4 => {
+                let n = r.u32()?;
+                OspfBody::Lsu((0..n).map(|_| Lsa::decode(&mut r)).collect::<Option<_>>()?)
+            }
+            5 => OspfBody::Ack(headers(&mut r)),
+            _ => return None,
+        };
+        Some(OspfPacket { router_id, area, body, auth })
     }
 
     /// The packet without the MD5 digest (what the digest is computed over).
@@ -1194,6 +1285,7 @@ impl IpNode {
         p.ttl = 1;
         p.dscp = 48; // CS6, network control
         p.id = self.next_ip_id();
+        let Some(p) = self.nf_originate(ctx, i, p).map(crate::netfilter::Pkt::into_v4) else { return };
         if dst == ALL_SPF_ROUTERS {
             self.emit(ctx, i, ALL_SPF_MAC, EtherPayload::Ipv4(p));
         } else if dst == ALL_D_ROUTERS {
