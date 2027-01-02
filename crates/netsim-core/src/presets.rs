@@ -171,7 +171,8 @@ fn iptables() -> Network {
     n.link(pc2, 0, lan, 2);
     n.link(web, 0, dmz, 1);
     let r = n.ip_mut(fw).unwrap();
-    r.netfilter = crate::netfilter::parse::script(&r.netfilter, IPTABLES_SAMPLE).rules;
+    let sample = crate::netfilter::parse::script(&r.firewall(), IPTABLES_SAMPLE);
+    r.set_firewall(sample.host);
     n
 }
 

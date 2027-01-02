@@ -123,6 +123,7 @@ impl DnsRecord {
 pub enum AfterResolve {
     Ping { count: u16, size: usize, df: bool, family: Option<bool>, notify: Option<CommandSink> },
     Trace { notify: Option<CommandSink> },
+    Ftp { port: u16, path: String, active: bool, notify: Option<CommandSink> },
     Http { port: u16, path: String },
     Web { request: WebRequest, notify: Option<CommandSink> },
     Connect { port: u16, notify: Option<CommandSink> },
@@ -133,7 +134,7 @@ impl AfterResolve {
     fn notify(&self) -> Option<CommandSink> {
         match self {
             AfterResolve::Ping { notify, .. } | AfterResolve::Trace { notify } | AfterResolve::Lookup { notify, .. } => *notify,
-            AfterResolve::Web { notify, .. } | AfterResolve::Connect { notify, .. } => *notify,
+            AfterResolve::Web { notify, .. } | AfterResolve::Connect { notify, .. } | AfterResolve::Ftp { notify, .. } => *notify,
             AfterResolve::Http { .. } => None,
         }
     }
@@ -468,7 +469,12 @@ impl IpNode {
     }
 
     pub(crate) fn run_target_via(&mut self, ctx: &mut Ctx, target: &str, then: AfterResolve, server: Option<Ipv4Addr>) -> String {
-        let target = target.trim();
+        let target = match (target.trim(), &then) {
+            (t, AfterResolve::Lookup { .. }) => t,
+            ("localhost", AfterResolve::Ping { family: Some(true), .. }) => "::1",
+            ("localhost", _) => "127.0.0.1",
+            (t, _) => t,
+        };
         let (name, qtype) = match target.parse::<std::net::IpAddr>() {
             Ok(ip) => {
                 if let AfterResolve::Lookup { .. } = then {
@@ -486,7 +492,7 @@ impl IpNode {
                         }
                     }, TYPE_PTR)
                 } else {
-                    return self.execute(ctx, ip.into(), None, then);
+                    return self.execute(ctx, ip, None, then);
                 }
             }
             Err(_) => (norm(target), then.qtype()),
@@ -573,6 +579,10 @@ impl IpNode {
             }
             AfterResolve::Web { request, notify } => {
                 self.open_web(ctx, ip, request, notify);
+                String::new()
+            }
+            AfterResolve::Ftp { port, path, active, notify } => {
+                self.open_ftp(ctx, ip, port, path, active, notify);
                 String::new()
             }
             AfterResolve::Connect { port, notify } => {

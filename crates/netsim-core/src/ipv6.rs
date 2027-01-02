@@ -3,8 +3,9 @@
 use crate::addr::MacAddr;
 use crate::device::Ctx;
 use crate::ipnode::IpNode;
+use crate::netfilter::{Hook, PktType, Skb, Verdict, Way};
 use crate::network::Layer;
-use crate::packet::{checksum, EtherPayload, ProtoClass, TcpSegment, PROTO_TCP};
+use crate::packet::{checksum, EtherPayload, ProtoClass, TcpSegment, UdpDatagram, PROTO_TCP, PROTO_UDP};
 use crate::{SimTime, SEC};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -12,7 +13,7 @@ use std::fmt::{self, Write as _};
 use std::net::Ipv6Addr;
 use std::str::FromStr;
 
-const ICMP6: u8 = 58;
+pub(crate) const ICMP6: u8 = 58;
 const NEIGHBOR_LIFETIME: SimTime = 30 * SEC;
 const ND_RETRY: SimTime = SEC;
 const ND_ATTEMPTS: u8 = 3;
@@ -79,12 +80,16 @@ pub struct Ipv6Packet {
     pub src: Ipv6Addr,
     pub dst: Ipv6Addr,
     pub hop_limit: u8,
+    /// DSCP part of the traffic class.
+    #[serde(default)]
+    pub dscp: u8,
     pub payload: Ipv6Payload,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Ipv6Payload {
     Tcp(TcpSegment),
+    Udp(UdpDatagram),
     Icmp(Icmp6),
 }
 
@@ -119,7 +124,7 @@ pub enum Icmp6 {
 }
 
 impl Icmp6 {
-    fn summary(&self) -> String {
+    pub(crate) fn summary(&self) -> String {
         match self {
             Self::Echo { reply, id, seq, .. } => format!(
                 "Echo {} id={id} seq={seq}",
@@ -196,9 +201,14 @@ fn transport_sum(src: Ipv6Addr, dst: Ipv6Addr, next: u8, len: usize) -> u32 {
 }
 
 impl Ipv6Packet {
+    pub fn new(src: Ipv6Addr, dst: Ipv6Addr, payload: Ipv6Payload) -> Self {
+        Self { src, dst, hop_limit: 64, dscp: 0, payload }
+    }
+
     pub(crate) fn total_len(&self) -> usize {
         40 + match &self.payload {
             Ipv6Payload::Tcp(segment) => segment.wire_len(),
+            Ipv6Payload::Udp(u) => 8 + u.payload.len(),
             Ipv6Payload::Icmp(message) => 8 + match message {
                 Icmp6::Echo { data, .. } => data.len(),
                 Icmp6::Solicitation { .. } | Icmp6::Advertisement { .. } => 24,
@@ -215,6 +225,10 @@ impl Ipv6Packet {
                 PROTO_TCP,
                 seg.encode_checksum(transport_sum(self.src, self.dst, PROTO_TCP, seg.wire_len())),
             ),
+            Ipv6Payload::Udp(u) => {
+                let sum = transport_sum(self.src, self.dst, PROTO_UDP, 8 + u.payload.len());
+                (PROTO_UDP, u.encode_checksum(sum))
+            }
             Ipv6Payload::Icmp(icmp) => {
                 let mut data = icmp.encode();
                 let check = checksum(&data, transport_sum(self.src, self.dst, ICMP6, data.len()));
@@ -222,7 +236,7 @@ impl Ipv6Packet {
                 (ICMP6, data)
             }
         };
-        let mut header = vec![0x60, 0, 0, 0];
+        let mut header = vec![0x60 | self.dscp >> 2, (self.dscp & 3) << 6, 0, 0];
         header.extend_from_slice(&(data.len() as u16).to_be_bytes());
         header.extend_from_slice(&[next, self.hop_limit]);
         header.extend_from_slice(&self.src.octets());
@@ -234,6 +248,7 @@ impl Ipv6Packet {
     pub(crate) fn class(&self) -> ProtoClass {
         match self.payload {
             Ipv6Payload::Tcp(_) => ProtoClass::Tcp,
+            Ipv6Payload::Udp(_) => ProtoClass::Udp,
             Ipv6Payload::Icmp(_) => ProtoClass::Icmp,
         }
     }
@@ -249,6 +264,7 @@ impl Ipv6Packet {
                 s.ack,
                 s.payload.len()
             ),
+            Ipv6Payload::Udp(u) => format!("UDP {} → {} len={}", u.src_port, u.dst_port, u.payload.len()),
             Ipv6Payload::Icmp(i) => format!("ICMPv6 {}", i.summary()),
         }
     }
@@ -260,6 +276,7 @@ impl Ipv6Packet {
     pub(crate) fn layers(&self) -> Vec<(String, Vec<String>)> {
         let (next, layer) = match self.payload {
             Ipv6Payload::Tcp(_) => (PROTO_TCP, "L4 TCP"),
+            Ipv6Payload::Udp(_) => (PROTO_UDP, "L4 UDP"),
             Ipv6Payload::Icmp(_) => (ICMP6, "L3 ICMPv6"),
         };
         vec![
@@ -269,6 +286,7 @@ impl Ipv6Packet {
                     format!("送信元: {}", self.src),
                     format!("宛先: {}", self.dst),
                     format!("Hop Limit: {}", self.hop_limit),
+                    format!("DSCP: {}", self.dscp),
                     format!("Next Header: {next}"),
                 ],
             ),
@@ -288,7 +306,7 @@ impl Ipv6Packet {
 pub(crate) struct Ipv6Runtime {
     neighbors: HashMap<(usize, Ipv6Addr), (MacAddr, SimTime)>,
     pending: HashMap<(usize, Ipv6Addr), PendingNeighbor>,
-    loopback: Vec<Ipv6Packet>,
+    loopback: Vec<Skb>,
 }
 
 #[derive(Clone, Debug)]
@@ -345,8 +363,13 @@ impl IpNode {
         }
     }
 
+    /// Ours, `::1` included.
+    fn is_here6(&self, ip: Ipv6Addr) -> bool {
+        ip.is_loopback() || self.local6(ip).is_some()
+    }
+
     pub(crate) fn source6(&self, dst: Ipv6Addr) -> Option<Ipv6Addr> {
-        if is_unicast(dst) && self.local6(dst).is_some() {
+        if self.is_here6(dst) {
             return Some(dst);
         }
         self.ifaces[self.lookup6(dst)?.iface].addr6.map(|a| a.addr)
@@ -359,15 +382,16 @@ impl IpNode {
         dst: Ipv6Addr,
         seg: TcpSegment,
     ) {
-        self.send6(
-            ctx,
-            Ipv6Packet {
-                src,
-                dst,
-                hop_limit: 64,
-                payload: Ipv6Payload::Tcp(seg),
-            },
-        );
+        self.send6(ctx, Ipv6Packet::new(src, dst, Ipv6Payload::Tcp(seg)));
+    }
+
+    /// `src`: None = chosen by the route.
+    pub(crate) fn send_udp6(&mut self, ctx: &mut Ctx, src: Option<Ipv6Addr>, dst: Ipv6Addr, u: UdpDatagram) -> bool {
+        let Some(src) = src.or_else(|| self.source6(dst)) else {
+            ctx.log(Layer::L3, format!("宛先 {dst} へのIPv6ルートがない"));
+            return false;
+        };
+        self.send6(ctx, Ipv6Packet::new(src, dst, Ipv6Payload::Udp(u)))
     }
 
     pub(crate) fn send_ping6(
@@ -389,26 +413,53 @@ impl IpNode {
             seq,
             data,
         });
-        self.send6(
-            ctx,
-            Ipv6Packet {
-                src,
-                dst,
-                hop_limit,
-                payload,
-            },
-        )
+        self.send6(ctx, Ipv6Packet { hop_limit, ..Ipv6Packet::new(src, dst, payload) })
     }
 
-    fn send6(&mut self, ctx: &mut Ctx, p: Ipv6Packet) -> bool {
-        if self.local6(p.dst).is_some() {
-            self.rt.ipv6.loopback.push(p);
+    pub(crate) fn send6(&mut self, ctx: &mut Ctx, p: Ipv6Packet) -> bool {
+        let mut skb = self.nf_skb(ctx, p);
+        self.nf_take_attached(&mut skb);
+        skb.local = true;
+        let first = skb.p.v6().dst;
+        let mut hit = None;
+        if self.is_here6(first) {
+            skb.oif = Some("lo".into());
+        } else {
+            hit = self.route6(skb.mark, skb.p.v6().src, first, None);
+            let Some(hit) = &hit else {
+                ctx.log(Layer::L3, format!("宛先 {first} へのIPv6ルートがない"));
+                return false;
+            };
+            skb.oif = Some(self.ifaces[hit.iface].name.clone());
+        }
+        let mark = skb.mark;
+        if !self.nf_hook(ctx, Hook::Output, &mut skb) {
+            return false;
+        }
+        let dst = skb.p.v6().dst;
+        if self.is_here6(dst) {
+            skb.oif = Some("lo".into());
+            if !self.nf_hook(ctx, Hook::Postrouting, &mut skb) {
+                return false;
+            }
+            self.rt.ipv6.loopback.push(skb);
             return true;
         }
-        let Some(hit) = self.lookup6(p.dst) else {
-            ctx.log(Layer::L3, format!("宛先 {} へのIPv6ルートがない", p.dst));
+        if dst != first || skb.mark != mark {
+            // the destination or the mark changed: route again
+            hit = self.route6(skb.mark, skb.p.v6().src, dst, None);
+        }
+        let Some(hit) = hit else {
+            ctx.log(Layer::L3, format!("宛先 {dst} へのIPv6ルートがない"));
+            self.nf_end(ctx, &mut skb, Verdict::Drop);
             return false;
         };
+        skb.oif = Some(self.ifaces[hit.iface].name.clone());
+        if !self.nf_hook(ctx, Hook::Postrouting, &mut skb) {
+            return false;
+        }
+        self.nf_end(ctx, &mut skb, Verdict::Accept);
+        let p = skb.p.into_v6();
         if self.ifaces[hit.iface].acl_out.is_some() {
             ctx.log(Layer::Acl, "IPv6送信: 出力ACLはIPv4専用 → 破棄");
             return false;
@@ -427,7 +478,7 @@ impl IpNode {
         true
     }
 
-    fn queue6(&mut self, ctx: &mut Ctx, hit: RouteHit6, p: Ipv6Packet) {
+    pub(crate) fn queue6(&mut self, ctx: &mut Ctx, hit: RouteHit6, p: Ipv6Packet) {
         let key = (hit.iface, hit.next_hop);
         if let Some(&(mac, updated)) = self.rt.ipv6.neighbors.get(&key) {
             if ctx.now.saturating_sub(updated) < NEIGHBOR_LIFETIME {
@@ -462,17 +513,10 @@ impl IpNode {
             target,
             mac: self.ifaces[iface].mac,
         });
-        self.emit(
-            ctx,
-            iface,
-            multicast_mac(dst),
-            EtherPayload::Ipv6(Ipv6Packet {
-                src: a.addr,
-                dst,
-                hop_limit: 255,
-                payload,
-            }),
-        );
+        let p = Ipv6Packet { hop_limit: 255, ..Ipv6Packet::new(a.addr, dst, payload) };
+        if let Some(p) = self.nf_originate(ctx, iface, p) {
+            self.emit(ctx, iface, multicast_mac(dst), EtherPayload::Ipv6(p.into_v6()));
+        }
     }
 
     fn learn6(&mut self, ctx: &mut Ctx, iface: usize, ip: Ipv6Addr, mac: MacAddr) {
@@ -486,95 +530,124 @@ impl IpNode {
         }
     }
 
-    pub(crate) fn receive6(&mut self, ctx: &mut Ctx, iface: usize, mut p: Ipv6Packet) {
+    pub(crate) fn receive6(&mut self, ctx: &mut Ctx, iface: usize, p: Ipv6Packet, from: MacAddr, pkttype: PktType) {
         let Some(local) = self.ifaces[iface].addr6.filter(|a| is_unicast(a.addr)) else {
             return;
         };
         if !is_unicast(p.src) || self.ifaces[iface].acl_in.is_some() {
             return;
         }
-        match &p.payload {
-            Ipv6Payload::Icmp(Icmp6::Solicitation { target, mac }) => {
-                if p.hop_limit == 255
-                    && *target == local.addr
-                    && (p.dst == local.addr || p.dst == solicited_node(local.addr))
-                    && !mac.is_multicast()
-                {
-                    self.learn6(ctx, iface, p.src, *mac);
-                    let payload = Ipv6Payload::Icmp(Icmp6::Advertisement {
-                        target: local.addr,
-                        mac: self.ifaces[iface].mac,
-                        router: self.forwarding,
-                    });
-                    self.emit(
-                        ctx,
-                        iface,
-                        *mac,
-                        EtherPayload::Ipv6(Ipv6Packet {
-                            src: local.addr,
-                            dst: p.src,
-                            hop_limit: 255,
-                            payload,
-                        }),
-                    );
-                }
-                return;
+        let mut skb = self.nf_received(ctx, iface, from, pkttype, p);
+        if !self.nf_hook(ctx, Hook::Prerouting, &mut skb) {
+            return;
+        }
+        let p = skb.p.v6();
+        if matches!(&p.payload, Ipv6Payload::Icmp(Icmp6::Solicitation { .. } | Icmp6::Advertisement { .. })) {
+            if self.nf_hook(ctx, Hook::Input, &mut skb) {
+                self.nf_end(ctx, &mut skb, Verdict::Accept);
+                self.neighbor6(ctx, iface, local.addr, skb.p.into_v6());
             }
-            Ipv6Payload::Icmp(Icmp6::Advertisement { target, mac, .. }) => {
-                if p.hop_limit == 255
-                    && p.dst == local.addr
-                    && p.src == *target
-                    && !mac.is_multicast()
-                    && self.rt.ipv6.pending.contains_key(&(iface, *target))
-                {
-                    self.learn6(ctx, iface, *target, *mac);
-                }
-                return;
-            }
-            _ => {}
+            return;
+        }
+        if p.dst.is_loopback() {
+            ctx.log(Layer::L3, "ip6tables で宛先が ::1 に変わった → 破棄");
+            self.nf_end(ctx, &mut skb, Verdict::Drop);
+            return;
         }
         if !is_unicast(p.dst) {
             return;
         }
-        if self.local6(p.dst).is_some() {
-            let (src, dst, hop_limit) = (p.src, p.dst, p.hop_limit);
-            match p.payload {
-                Ipv6Payload::Tcp(s) => {
-                    self.tcp_segment_in(ctx, (dst.into(), s.dst_port, src.into(), s.src_port), s)
-                }
-                Ipv6Payload::Icmp(Icmp6::Echo {
-                    reply: false,
-                    id,
-                    seq,
-                    data,
-                }) => {
-                    let payload = Ipv6Payload::Icmp(Icmp6::Echo {
-                        reply: true,
-                        id,
-                        seq,
-                        data,
-                    });
-                    self.send6(
-                        ctx,
-                        Ipv6Packet {
-                            src: dst,
-                            dst: src,
-                            hop_limit: 64,
-                            payload,
-                        },
-                    );
-                }
-                Ipv6Payload::Icmp(Icmp6::Echo {
-                    reply: true,
-                    id,
-                    seq,
-                    ..
-                }) => self.ping_reply(ctx, src, id, seq, hop_limit, false),
-                Ipv6Payload::Icmp(err) => self.receive_error6(ctx, src, dst, err),
+        let ours = self.local6(p.dst).is_some();
+        if ours || matches!(self.policy6(skb.mark, p.src, p.dst, skb.iif.as_deref()), Some(Way::Local)) {
+            if self.nf_hook(ctx, Hook::Input, &mut skb) {
+                self.nf_end(ctx, &mut skb, Verdict::Accept);
+                self.socket_input6(ctx, skb);
             }
             return;
         }
+        self.forward6(ctx, local.addr, skb);
+    }
+
+    fn socket_input6(&mut self, ctx: &mut Ctx, skb: Skb) {
+        self.rt.nf.tproxy = skb.tproxy;
+        self.deliver6(ctx, skb.p.into_v6());
+        self.rt.nf.tproxy = None;
+    }
+
+    /// Neighbor Discovery.
+    fn neighbor6(&mut self, ctx: &mut Ctx, iface: usize, local: Ipv6Addr, p: Ipv6Packet) {
+        match &p.payload {
+            Ipv6Payload::Icmp(Icmp6::Solicitation { target, mac })
+                if p.hop_limit == 255
+                    && *target == local
+                    && (p.dst == local || p.dst == solicited_node(local))
+                    && !mac.is_multicast() =>
+            {
+                self.learn6(ctx, iface, p.src, *mac);
+                let payload = Ipv6Payload::Icmp(Icmp6::Advertisement {
+                    target: local,
+                    mac: self.ifaces[iface].mac,
+                    router: self.forwarding,
+                });
+                let answer = Ipv6Packet { hop_limit: 255, ..Ipv6Packet::new(local, p.src, payload) };
+                if let Some(a) = self.nf_originate(ctx, iface, answer) {
+                    self.emit(ctx, iface, *mac, EtherPayload::Ipv6(a.into_v6()));
+                }
+            }
+            Ipv6Payload::Icmp(Icmp6::Advertisement { target, mac, .. })
+                if p.hop_limit == 255
+                    && p.dst == local
+                    && p.src == *target
+                    && !mac.is_multicast()
+                    && self.rt.ipv6.pending.contains_key(&(iface, *target)) =>
+            {
+                self.learn6(ctx, iface, *target, *mac);
+            }
+            _ => {}
+        }
+    }
+
+    /// Hand a packet to our sockets.
+    pub(crate) fn deliver6(&mut self, ctx: &mut Ctx, p: Ipv6Packet) {
+        let original = p.encode();
+        let (src, dst, hop_limit) = (p.src, p.dst, p.hop_limit);
+        match p.payload {
+            Ipv6Payload::Tcp(s) => {
+                self.tcp_segment_in(ctx, (dst.into(), s.dst_port, src.into(), s.src_port), s)
+            }
+            Ipv6Payload::Udp(u) => {
+                if self.udp_probe_reply(ctx, src.into(), &u) {
+                    return;
+                }
+                if self.rt.nf.tproxy.unwrap_or(u.dst_port) == 7 && self.services.echo {
+                    ctx.log(Layer::L4, format!("UDP Echo: {} bytes を返送", u.payload.len()));
+                    let answer = UdpDatagram { src_port: u.dst_port, dst_port: u.src_port, payload: u.payload };
+                    self.send_udp6(ctx, Some(dst), src, answer);
+                    return;
+                }
+                ctx.log(Layer::L4, format!("UDPポート {} は待ち受けていない → ICMPv6 Port Unreachable", u.dst_port));
+                let original = original[..original.len().min(1232)].to_vec();
+                self.send6(ctx, Ipv6Packet::new(dst, src, Ipv6Payload::Icmp(Icmp6::Unreachable { code: 4, original })));
+            }
+            Ipv6Payload::Icmp(Icmp6::Echo { reply: false, id, seq, data }) => {
+                let payload = Ipv6Payload::Icmp(Icmp6::Echo { reply: true, id, seq, data });
+                self.send6(ctx, Ipv6Packet::new(dst, src, payload));
+            }
+            Ipv6Payload::Icmp(Icmp6::Echo { reply: true, id, seq, .. }) => {
+                self.ping_reply(ctx, src, id, seq, hop_limit, false)
+            }
+            Ipv6Payload::Icmp(err) => self.receive_error6(ctx, src, dst, err),
+        }
+    }
+
+    fn forward6(&mut self, ctx: &mut Ctx, local: Ipv6Addr, mut skb: Skb) {
+        let (mark, iif) = (skb.mark, skb.iif.clone());
+        let p = skb.p.v6();
         if !self.forwarding || p.src.is_unicast_link_local() || p.dst.is_unicast_link_local() {
+            if !self.forwarding {
+                ctx.log(Layer::L3, format!("宛先 {} は自分ではなく、IP転送は無効 → 破棄", p.dst));
+            }
+            self.nf_end(ctx, &mut skb, Verdict::Drop);
             return;
         }
         if self.stateful_firewall {
@@ -593,7 +666,7 @@ impl IpNode {
             Icmp6::TimeExceeded {
                 original: original(),
             }
-        } else if let Some(hit) = self.lookup6(p.dst) {
+        } else if let Some(hit) = self.route6(mark, p.src, p.dst, iif.as_deref()) {
             let out = &self.ifaces[hit.iface];
             if out.acl_out.is_some() {
                 ctx.log(Layer::Acl, "IPv6転送: 出力ACLはIPv4専用 → 破棄");
@@ -601,7 +674,13 @@ impl IpNode {
             }
             let mtu = u32::from(out.mtu.max(1280));
             if p.total_len() <= mtu as usize {
-                p.hop_limit -= 1;
+                skb.p.v6_mut().hop_limit -= 1;
+                skb.oif = Some(self.ifaces[hit.iface].name.clone());
+                if !self.nf_hook(ctx, Hook::Forward, &mut skb) || !self.nf_hook(ctx, Hook::Postrouting, &mut skb) {
+                    return;
+                }
+                self.nf_end(ctx, &mut skb, Verdict::Accept);
+                let p = skb.p.into_v6();
                 ctx.log(
                     Layer::L3,
                     format!(
@@ -622,24 +701,19 @@ impl IpNode {
                 original: original(),
             }
         };
-        if matches!(
-            p.payload,
-            Ipv6Payload::Tcp(_) | Ipv6Payload::Icmp(Icmp6::Echo { .. })
-        ) {
-            self.send6(
-                ctx,
-                Ipv6Packet {
-                    src: local.addr,
-                    dst: p.src,
-                    hop_limit: 64,
-                    payload: Ipv6Payload::Icmp(error),
-                },
-            );
+        let src = p.src;
+        let quiet = skb.p.quoted().is_some();
+        self.nf_end(ctx, &mut skb, Verdict::Drop);
+        if !quiet {
+            self.nf_attach(&skb);
+            self.send6(ctx, Ipv6Packet::new(local, src, Ipv6Payload::Icmp(error)));
+            self.rt.nf.attach = None;
         }
     }
 
     fn receive_error6(&mut self, ctx: &mut Ctx, src: Ipv6Addr, dst: Ipv6Addr, err: Icmp6) {
         let summary = err.summary();
+        let unreachable = matches!(err, Icmp6::Unreachable { .. });
         let (original, ttl, mtu) = match err {
             Icmp6::Unreachable { original, .. } => (original, false, None),
             Icmp6::PacketTooBig { mtu, original } => (original, false, Some(mtu)),
@@ -652,20 +726,23 @@ impl IpNode {
         let word = |i| u16::from_be_bytes([original[i], original[i + 1]]);
         if original[6] == ICMP6 && original[40] == 128 {
             self.ping_error(ctx, src, word(44), word(46), ttl, &summary);
-        } else if let (PROTO_TCP, Some(mtu)) = (original[6], mtu) {
+        } else if original[6] == PROTO_TCP {
             let peer = Ipv6Addr::from(<[u8; 16]>::try_from(&original[24..40]).unwrap());
-            self.tcp_path_mtu(
-                ctx,
-                (dst.into(), word(40), peer.into(), word(42)),
-                mtu.max(1280) as usize,
-            );
+            let key = (dst.into(), word(40), peer.into(), word(42));
+            match mtu {
+                Some(mtu) => self.tcp_path_mtu(ctx, key, mtu.max(1280) as usize),
+                None if unreachable => self.tcp_unreachable(ctx, key, &summary),
+                None => {}
+            }
         }
     }
 
     pub(crate) fn tick6(&mut self, ctx: &mut Ctx) {
-        for p in std::mem::take(&mut self.rt.ipv6.loopback) {
-            if let Some(iface) = self.local6(p.dst) {
-                self.receive6(ctx, iface, p);
+        for mut skb in std::mem::take(&mut self.rt.ipv6.loopback) {
+            (skb.iif, skb.oif) = (Some("lo".into()), None);
+            if self.nf_hook(ctx, Hook::Prerouting, &mut skb) && self.nf_hook(ctx, Hook::Input, &mut skb) {
+                self.nf_end(ctx, &mut skb, Verdict::Accept);
+                self.socket_input6(ctx, skb);
             }
         }
         self.rt

@@ -699,6 +699,10 @@ fn pseudo_sum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, len: usize) -> u32 {
 
 impl UdpDatagram {
     pub fn encode(&self, src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
+        self.encode_checksum(pseudo_sum(src, dst, PROTO_UDP, 8 + self.payload.len()))
+    }
+
+    pub(crate) fn encode_checksum(&self, pseudo: u32) -> Vec<u8> {
         let len = 8 + self.payload.len();
         let mut b = Vec::with_capacity(len);
         b.extend_from_slice(&self.src_port.to_be_bytes());
@@ -706,7 +710,7 @@ impl UdpDatagram {
         b.extend_from_slice(&(len as u16).to_be_bytes());
         b.extend_from_slice(&[0, 0]);
         b.extend_from_slice(&self.payload);
-        let mut c = checksum(&b, pseudo_sum(src, dst, PROTO_UDP, len));
+        let mut c = checksum(&b, pseudo);
         if c == 0 {
             c = 0xffff;
         }
@@ -768,6 +772,7 @@ pub fn proto_name(p: u8) -> &'static str {
         PROTO_ICMP => "ICMP",
         PROTO_TCP => "TCP",
         PROTO_UDP => "UDP",
+        58 => "ICMPv6",
         89 => "OSPF",
         _ => "?",
     }

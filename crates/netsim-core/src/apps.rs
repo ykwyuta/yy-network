@@ -15,6 +15,9 @@ pub enum App {
     Echo,
     Web(Box<crate::web::WebConnection>),
     TcpProbe { output: Option<crate::terminal::CommandSink>, started: crate::SimTime },
+    Ftp(crate::ftp::FtpServer),
+    FtpClient(Box<crate::ftp::FtpClient>),
+    FtpData(crate::ftp::FtpData),
     /// Telnet-style device console (TCP 23).
     Cli(CliState),
     /// Socket bridged to a real OS TCP connection.

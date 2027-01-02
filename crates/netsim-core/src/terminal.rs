@@ -9,7 +9,7 @@ use crate::web::WebRequest;
 use crate::{fmt_time, SimTime};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandSink {
@@ -114,8 +114,11 @@ pub(crate) const HELP: &str = "Linux ネットワークコマンド\n\
   ping [-4|-6] [-c 回数] [-s サイズ] <IP|名前> | traceroute [-n] <IP|名前> | tracepath <IP|名前>\n\
   dig [@IPv4] <名前> [種別] | dig -x <IP> | nslookup <名前|IP> | host <名前|IP>\n\
   curl [-I|-i] <http(s)://URL> | wget -O - <http(s)://URL>\n\
-  nc -zv <IP|名前> <ポート> | udp <IPv4> <ポート> <文字列> | tcpdump [-n] [-i IF] [-c 件数] | clear\n\
-  iptables (-h で使い方) | iptables-save [-c] [-t テーブル] | conntrack -L | dmesg | sysctl [-w] net.ipv4.ip_forward[=1]\n";
+  nc -zv <IP|名前> <ポート> | udp <IP> <ポート> <文字列> | tcpdump [-n] [-i IF] [-c 件数] | clear\n\
+  curl ftp://<IP|名前>/<ファイル> (-P - でアクティブモード)\n\
+  iptables | ip6tables (-h で使い方) | iptables-save | iptables-restore (< ファイル または <<EOF) | ipset | nfqueue\n\
+  conntrack -L [expect] | dmesg | sysctl [-a] [-w] 名前[=値] | nfct timeout | ip rule | ip route add … table N\n\
+  パイプ (| grep など)・リダイレクト (> ファイル)・cat / ls / rm も使えます\n";
 
 impl IpNode {
     pub fn terminal_command(&mut self, ctx: &mut Ctx, command: &str) {
@@ -129,7 +132,11 @@ impl IpNode {
         }
         self.rt
             .terminal
-            .push(&format!("{} $ {command}", ctx.dev_name));
+            .push(&if self.in_heredoc(CommandSink::Terminal) {
+                format!("> {command}")
+            } else {
+                format!("{} $ {command}", ctx.dev_name)
+            });
         let mut words = command.split_whitespace();
         if words.next() == Some("tcpdump") {
             let result = self.start_capture(words);
@@ -251,18 +258,18 @@ impl IpNode {
                 )
             }
             ["udp", address, port, data @ ..] if !data.is_empty() => {
-                let target = address.parse::<Ipv4Addr>().ok().zip(port.parse::<u16>().ok());
+                let target = address.parse::<IpAddr>().ok().zip(port.parse::<u16>().ok());
                 let Some((address, port)) = target.filter(|(_, p)| *p > 0) else {
-                    return Some(("使い方: udp <IPv4> <ポート> <文字列>".into(), false));
+                    return Some(("使い方: udp <IP> <ポート> <文字列>".into(), false));
                 };
                 let data = data.join(" ").into_bytes();
                 if data.len() > 65_507 {
                     return Some(("UDPペイロードが長すぎます".into(), false));
                 }
-                self.udp_probe(ctx, std::net::SocketAddrV4::new(address, port), data, sink);
+                self.udp_probe(ctx, std::net::SocketAddr::new(address, port), data, sink);
                 (String::new(), true)
             }
-            ["udp", ..] => ("使い方: udp <IPv4> <ポート> <文字列>".into(), false),
+            ["udp", ..] => ("使い方: udp <IP> <ポート> <文字列>".into(), false),
             ["nc" | "netcat", ..] => ("使い方: nc -zv <IP|名前> <ポート>".into(), false),
             _ => return None,
         };
@@ -312,7 +319,13 @@ impl IpNode {
     }
 
     fn linux_interfaces(&self, ctx: &Ctx, link_only: bool, ipv6: Option<bool>) -> String {
-        let mut output = String::new();
+        let mut output = String::from("1: lo: <UP> mtu 65536\n    link/loopback 00:00:00:00:00:00\n");
+        if !link_only && ipv6 != Some(true) {
+            output.push_str("    inet 127.0.0.1/8\n");
+        }
+        if !link_only && ipv6 != Some(false) {
+            output.push_str("    inet6 ::1/128\n");
+        }
         for (i, iface) in self.ifaces.iter().enumerate() {
             let carrier = iface.port.and_then(|port| ctx.port_up.get(port)).copied();
             let state = if !iface.enabled {
@@ -325,7 +338,7 @@ impl IpNode {
             let _ = writeln!(
                 output,
                 "{}: {}: <{state}> mtu {}",
-                i + 1,
+                i + 2,
                 iface.name,
                 iface.mtu
             );
@@ -346,8 +359,14 @@ impl IpNode {
 
     fn terminal_curl(&mut self, ctx: &mut Ctx, sink: CommandSink, args: &[&str]) -> (String, bool) {
         let (mut head, mut headers, mut target) = (false, false, None);
-        for arg in args {
+        let mut active = false;
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
             match *arg {
+                "-P" | "--ftp-port" => {
+                    args.next();
+                    active = true;
+                }
                 "-I" | "--head" => head = true,
                 "-i" | "--include" => headers = true,
                 "-s" | "--silent" | "-S" | "--show-error" => {}
@@ -358,6 +377,9 @@ impl IpNode {
         let Some(target) = target else {
             return ("使い方: curl [-I|-i] <http(s)://URL>".into(), false);
         };
+        if let Some(rest) = target.strip_prefix("ftp://") {
+            return self.ftp_start(ctx, sink, rest, active);
+        }
         match WebRequest::parse(target) {
             Ok(mut request) => {
                 request.head = head;
@@ -415,6 +437,7 @@ impl IpNode {
         let mut result = String::from("プロトコル  状態    ローカルアドレス\n");
         for (enabled, port, name) in [
             (self.services.echo, 7, "echo"),
+            (self.services.ftp, crate::ftp::FTP_PORT, "ftp"),
             (self.services.telnet, 23, "telnet"),
             (self.services.dns, 53, "dns"),
             (self.services.http, crate::web::HTTP_PORT, "http"),

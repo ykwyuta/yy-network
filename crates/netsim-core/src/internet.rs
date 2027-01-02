@@ -51,7 +51,7 @@ struct IncomingUdp {
 
 #[derive(Debug)]
 struct UdpProbe {
-    target: SocketAddrV4,
+    target: SocketAddr,
     sink: CommandSink,
     expires: SimTime,
 }
@@ -351,7 +351,7 @@ impl IpNode {
     pub(crate) fn udp_probe(
         &mut self,
         ctx: &mut Ctx,
-        target: SocketAddrV4,
+        target: SocketAddr,
         data: Vec<u8>,
         sink: CommandSink,
     ) {
@@ -364,12 +364,14 @@ impl IpNode {
                 expires: ctx.now + UDP_PROBE_TIMEOUT,
             },
         );
-        if !self.send_socket_datagram(
-            ctx,
-            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port),
-            target,
-            data,
-        ) {
+        let sent = match target {
+            SocketAddr::V4(t) => self.send_socket_datagram(ctx, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port), t, data),
+            SocketAddr::V6(t) => {
+                let u = UdpDatagram { src_port: port, dst_port: t.port(), payload: data };
+                self.send_udp6(ctx, None, *t.ip(), u)
+            }
+        };
+        if !sent {
             self.rt.internet.probes.remove(&port);
             self.ping_line(ctx, Some(sink), format!("{target}: UDP 送信失敗"));
             self.finish_cli_later(Some(sink));
@@ -379,13 +381,13 @@ impl IpNode {
     pub(crate) fn udp_probe_reply(
         &mut self,
         ctx: &mut Ctx,
-        p: &Ipv4Packet,
+        src: IpAddr,
         u: &UdpDatagram,
     ) -> bool {
         let Some(probe) = self.rt.internet.probes.get(&u.dst_port) else {
             return false;
         };
-        let target = SocketAddrV4::new(p.src, u.src_port);
+        let target = SocketAddr::new(src, u.src_port);
         if probe.target != target {
             return false;
         }

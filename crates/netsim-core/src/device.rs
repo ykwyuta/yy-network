@@ -312,7 +312,9 @@ impl Device {
             let pv = PortView { names: &names, macs: &macs, up: &up };
             if let Some((vlan, f)) = sw.receive(ctx, port, &pv, &svis, frame) {
                 if let Some(ip) = &mut self.ip {
+                    ip.rt.nf.physin = Some(names[port].clone());
                     ip.receive_svi(ctx, vlan, f);
+                    ip.rt.nf.physin = None;
                 }
             }
         } else if let Some(ip) = &mut self.ip {

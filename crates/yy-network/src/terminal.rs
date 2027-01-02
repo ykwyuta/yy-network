@@ -22,6 +22,8 @@ struct Input {
     history: VecDeque<String>,
     position: Option<usize>,
     draft: String,
+    /// Lines of a pasted script still to run.
+    queue: VecDeque<String>,
 }
 
 impl Input {
@@ -46,6 +48,15 @@ impl Input {
             .position
             .map(|i| self.history[i].clone())
             .unwrap_or_else(|| self.draft.clone());
+    }
+
+    /// Several lines at once (a script, a here-document): run them in turn,
+    /// as a real terminal does. An unfinished last line stays in the field.
+    fn paste(&mut self, text: &str) {
+        let text = format!("{}{}", self.text, text.replace("\r\n", "\n"));
+        let (lines, rest) = text.rsplit_once('\n').unwrap_or(("", &text));
+        self.queue.extend(lines.lines().map(str::to_string));
+        self.text = rest.to_string();
     }
 
     fn submit(&mut self) -> Option<String> {
@@ -237,6 +248,20 @@ impl TerminalWindow {
                     }
                 }
                 let enter = has_focus && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if has_focus {
+                    let pasted = ui.input_mut(|i| {
+                        let at = i.events.iter().position(
+                            |e| matches!(e, egui::Event::Paste(t) if t.trim_end().contains('\n')),
+                        )?;
+                        match i.events.remove(at) {
+                            egui::Event::Paste(t) => Some(t),
+                            _ => None,
+                        }
+                    });
+                    if let Some(text) = pasted {
+                        input.paste(&text);
+                    }
+                }
                 // no arrow keys on a phone: buttons recall the history
                 let phone = crate::util::is_phone(ui.ctx());
                 let buttons = match (tight, phone) {
@@ -268,7 +293,14 @@ impl TerminalWindow {
                         input.recall(false);
                     }
                 }
-                if !busy && (enter || clicked) {
+                if !busy && submit.is_none() {
+                    // the rest of a pasted script, one line at a time
+                    submit = input.queue.pop_front();
+                    if submit.is_some() {
+                        ui.ctx().request_repaint();
+                    }
+                }
+                if !busy && submit.is_none() && (enter || clicked) {
                     submit = input.submit();
                     editor.request_focus();
                 }
@@ -359,5 +391,13 @@ mod tests {
         frame(vec![button(false), egui::Event::PointerGone]);
         frame(Vec::new());
         assert!(!ctx.egui_wants_keyboard_input());
+    }
+
+    #[test]
+    fn pasted_lines_run_in_turn() {
+        let mut i = Input { text: "iptables-restore ".into(), ..Default::default() };
+        i.paste("<<EOF\r\n*filter\r\nCOMMIT\r\nEOF\r\nhost");
+        assert_eq!(i.queue, ["iptables-restore <<EOF", "*filter", "COMMIT", "EOF"]);
+        assert_eq!(i.text, "host");
     }
 }

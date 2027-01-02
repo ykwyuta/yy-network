@@ -31,6 +31,7 @@ pub mod dhcp;
 pub mod dns;
 pub mod dnssec;
 pub mod frag;
+pub mod ftp;
 mod internet;
 pub mod ipnode;
 pub mod nat;

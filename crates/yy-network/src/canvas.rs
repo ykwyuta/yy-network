@@ -460,7 +460,7 @@ pub fn show(app: &mut YyApp, ui: &mut egui::Ui) {
         if d.ip.as_ref().map(|i| i.services.dns).unwrap_or(false) {
             badge("DNS", util::proto_color(netsim_core::packet::ProtoClass::Dns), 1.0);
         }
-        if d.ip.as_ref().is_some_and(|i| !i.netfilter.is_empty()) {
+        if d.ip.as_ref().is_some_and(|i| !i.netfilter.is_empty() || !i.linux.v6.is_empty()) {
             badge("iptables", util::layer_color(netsim_core::Layer::Acl), 2.0);
         }
         painter.text(

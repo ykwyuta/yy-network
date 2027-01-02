@@ -708,6 +708,8 @@ fn ip_config(
         }
         ui.checkbox(&mut ip.services.telnet, "Telnetコンソール (TCP 23)");
         ui.checkbox(&mut ip.services.echo, "Echoサーバ (TCP/UDP 7)");
+        ui.checkbox(&mut ip.services.ftp, "FTPサーバ (TCP 21)")
+            .on_hover_text("ほかの機器の端末から curl ftp://アドレス/readme.txt で取得できます");
         ui.checkbox(&mut ip.services.dns, "DNSサーバ (UDP 53)");
         ui.label("HTTP / HTTPS で表示するメッセージ");
         ui.text_edit_multiline(&mut ip.services.http_message);
@@ -810,8 +812,9 @@ fn ip_config(
         egui::CollapsingHeader::new(RichText::new("ACL / ファイアウォール").strong()).default_open(!ip.acls.is_empty()).show(ui, |ui| {
             ui.checkbox(&mut ip.stateful_firewall, "ステートフル検査 (許可した通信の戻りパケットを自動で許可)");
             ui.label(RichText::new("上から順に評価し、最初に一致したルールを適用。どれにも一致しなければ拒否 (暗黙のdeny)。IFの ACL in/out に割り当てて使います。").small().weak());
-            if !ip.netfilter.is_empty() {
-                ui.label(format!("ほかに iptables のルールが {} 件あります (上の「iptables」ボタン)", ip.netfilter.rule_count()));
+            let rules = ip.netfilter.rule_count() + ip.linux.v6.rule_count();
+            if rules > 0 {
+                ui.label(format!("ほかに iptables のルールが {rules} 件あります (上の「iptables」ボタン)"));
             }
             let mut del_acl = None;
             for (ai, acl) in ip.acls.iter_mut().enumerate() {

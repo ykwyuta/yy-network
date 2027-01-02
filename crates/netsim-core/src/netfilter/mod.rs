@@ -1,4 +1,4 @@
-//! Linux netfilter / iptables (IPv4).
+//! Linux netfilter: iptables (IPv4), ip6tables (IPv6), ipset and conntrack.
 //!
 //! * [`Netfilter`] is the configuration: the five tables with their chains.
 //!   It is saved with the network as `iptables-save` text.
@@ -9,22 +9,32 @@
 //! * [`sim`] runs the very same engine on a copy of both, so that a rule set
 //!   can be tried without sending a packet.
 
+mod code;
 pub mod conntrack;
 pub mod engine;
+pub mod ipset;
 pub mod parse;
+pub mod path;
+mod pkt;
+pub mod route;
 mod rule;
+pub mod shell;
 pub mod sim;
 mod stack;
 
-pub use conntrack::{CtEntry, CtInfo, Dir, Tuple};
+pub(crate) use stack::Way;
+pub use conntrack::{CtConfig, CtEntry, CtInfo, CtTemplate, CtTimeout, Dir, Expect, Tuple};
 pub use engine::{NfEnv, Skb, Step, StepKind, Traversal, Verdict};
+pub use ipset::{IpSet, IpSets, SetRef};
+pub use pkt::{Pkt, PROTO_ICMPV6};
+pub use shell::{Host, Linux};
 pub use rule::*;
 
 use crate::addr::MacAddr;
 use crate::SimTime;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
 /// The points where the kernel hands a packet to the tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -104,12 +114,14 @@ impl Table {
 /// The configured rule set of one device.
 #[derive(Clone, Debug)]
 pub struct Netfilter {
+    /// Rules of ip6tables.
+    pub v6: bool,
     pub tables: Vec<Table>,
 }
 
 impl Default for Netfilter {
     fn default() -> Self {
-        Netfilter { tables: TABLES.iter().map(|t| Table::new(t)).collect() }
+        Netfilter { v6: false, tables: TABLES.iter().map(|t| Table::new(t)).collect() }
     }
 }
 
@@ -120,6 +132,22 @@ impl PartialEq for Netfilter {
 }
 
 impl Netfilter {
+    pub fn new(v6: bool) -> Self {
+        Netfilter { v6, ..Default::default() }
+    }
+    fn rules(&self) -> impl Iterator<Item = &Rule> {
+        self.tables.iter().flat_map(|t| &t.chains).flat_map(|c| &c.rules)
+    }
+    /// How many rules name this ipset.
+    pub fn set_references(&self, name: &str) -> usize {
+        self.rules().map(|r| r.spec.sets().iter().filter(|s| **s == name).count()).sum()
+    }
+    /// A rule looks at the local sockets.
+    pub(crate) fn uses_sockets(&self) -> bool {
+        self.rules().any(|r| {
+            matches!(r.spec.target, Target::TProxy { .. }) || r.spec.matches.iter().any(|m| matches!(m, Match::Socket { .. }))
+        })
+    }
     pub fn table(&self, name: &str) -> Option<&Table> {
         self.tables.iter().find(|t| t.name == name)
     }
@@ -136,7 +164,7 @@ impl Netfilter {
     /// Connection tracking is loaded once something needs it.
     pub fn uses_conntrack(&self) -> bool {
         self.table("nat").is_some_and(|t| !t.untouched())
-            || self.tables.iter().flat_map(|t| &t.chains).flat_map(|c| &c.rules).any(|r| r.spec.needs_conntrack())
+            || self.rules().any(|r| r.spec.needs_conntrack())
     }
     pub fn zero(&mut self) {
         for c in self.tables.iter_mut().flat_map(|t| &mut t.chains) {
@@ -208,6 +236,14 @@ impl<'de> Deserialize<'de> for Netfilter {
     }
 }
 
+/// For `serde(deserialize_with)`: ip6tables rules.
+pub(crate) fn restore6<'de, D: Deserializer<'de>>(d: D) -> Result<Netfilter, D::Error> {
+    let lines = Vec::<String>::deserialize(d)?;
+    let mut nf = Netfilter::new(true);
+    parse::restore(&mut nf, &lines.join("\n"), false, false).map_err(serde::de::Error::custom)?;
+    Ok(nf)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Bucket {
     pub tokens: f64,
@@ -224,8 +260,8 @@ pub struct RecentEntry {
 #[derive(Clone, Debug, Default)]
 pub struct NfRuntime {
     pub ct: conntrack::Conntrack,
-    pub hashlimit: HashMap<(String, [u32; 4]), Bucket>,
-    pub recent: BTreeMap<String, BTreeMap<Ipv4Addr, RecentEntry>>,
+    pub hashlimit: HashMap<(String, [u128; 4]), Bucket>,
+    pub recent: BTreeMap<String, BTreeMap<IpAddr, RecentEntry>>,
     /// Kernel log (`dmesg`): LOG and TRACE targets.
     pub klog: VecDeque<(SimTime, String)>,
     /// The last packets that went through the tables.
@@ -235,7 +271,15 @@ pub struct NfRuntime {
     /// Connection a locally generated error or reset belongs to.
     pub(crate) attach: Option<(u64, Dir)>,
     /// Errors about our own rejected packets, delivered on the next tick.
-    pub(crate) local_in: Vec<crate::packet::Ipv4Packet>,
+    pub(crate) local_in: Vec<Pkt>,
+    /// Port a TPROXY rule redirected the packet being delivered to.
+    pub(crate) tproxy: Option<u16>,
+    /// Switch port of the frame being received.
+    pub(crate) physin: Option<String>,
+    pub(crate) heredocs: Vec<(crate::terminal::CommandSink, stack::HereDoc)>,
+    /// NFQUEUE listeners and what they answer.
+    pub queues: BTreeMap<u16, bool>,
+    pub queued: BTreeMap<u16, u64>,
     /// Traffic seen per hook and table.
     pub seen: BTreeMap<(Hook, &'static str), u64>,
 }

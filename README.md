@@ -35,7 +35,7 @@
 | L3 | **IPv4 フラグメント**: MTU に応じた分割、宛先での再構成、DF 設定時の ICMP Fragmentation Needed |
 | L3/L4 | NAPT (PAT) と静的 NAT (ポートフォワード)、NAT テーブルのタイムアウト、NAT 越しの ICMP エラー変換 |
 | L3/L4 | ACL (permit/deny, プロトコル, 送信元/宛先, ポート範囲, 暗黙の deny)、ステートフルファイアウォール |
-| L3/L4 | **iptables (Linux netfilter)**: 5 テーブル × 5 フック、conntrack、NAT、主な拡張マッチ / ターゲット、`iptables` / `iptables-save` / `conntrack` コマンド。**適用前のシミュレーション**とフロー図・到達表による可視化 |
+| L3/L4 | **iptables / ip6tables / ipset (Linux netfilter)**: 5 テーブル × 5 フック、conntrack (ヘルパー・ウィンドウ検査)、NAT、TPROXY、ポリシールーティング、`iptables-save` / `-restore` / `conntrack` などのコマンド。**適用前のシミュレーション**とフロー図・到達表による可視化 |
 | L4 | TCP (3 ウェイハンドシェイク、シーケンス/確認応答番号、MSS、スロースタート、輻輳回避と高速再送、RTO、受信ウィンドウ、Path MTU Discovery、FIN による切断、RST)、UDP |
 | L7 | **DNS** (RFC 1035 形式, 名前圧縮対応): A / AAAA / NS / CNAME / SOA / PTR / MX / TXT、権威ゾーン (ゾーン内の不存在には NXDOMAIN + SOA、子ゾーンへの**委任 = リファーラル + グルー**、ゾーン内 CNAME の追跡)、**キャッシュサーバ** (フォワーダ方式 または **ルートヒントからの反復問い合わせ**、TTL 付きキャッシュと否定キャッシュ)、逆引き (in-addr.arpa / ip6.arpa)、UDP 応答の切り詰めに対する TCP フォールバック、許可クライアントへの AXFR、DNSSEC 署名と直接の信頼アンカーによる検証、DHCP による DNS サーバ配布。ping / traceroute / HTTP / Telnet コンソールで**ホスト名が使えます** |
 | L7 | DHCP (DISCOVER/OFFER/REQUEST/ACK, 実フォーマット)、HTTP / HTTPS サーバとクライアント、Linux 風ターミナル、Echo サーバ、Telnet コンソール (show ip route / show arp / show ip ospf neighbor / show ip ospf database / show ip ospf interface / show dns / ping / traceroute / nslookup -type=MX …) |
@@ -91,30 +91,41 @@
 
 ## iptables
 
-IP を持つすべての機器 (PC・サーバ・ルータ・L3 スイッチなど) で、Linux と同じ規則の iptables が動きます。
+IP を持つすべての機器 (PC・サーバ・ルータ・L3 スイッチなど) で、Linux と同じ規則の iptables / ip6tables / ipset が動きます。
 サンプル「iptables」は、ルータ **FW** が LAN / DMZ / WAN を分け、DMZ の Web サーバを DNAT で公開する構成です。
 
 機器を選んで右パネルの **iptables** を押す (タッチ操作では機器を長押し → 🛡 iptables) と、専用の画面が開きます。
 
 | タブ | できること |
 |---|---|
-| フロー図・シミュレーション | 送信元・宛先・ポートなどを入れると、そのパケットが PREROUTING → … → POSTROUTING をどう通るかを図に表示。一致したルール、一致しなかった理由、NAT の変換結果、**応答が戻れるか**まで確認できます。「実際の通信」では本当に流れたパケットの経路を、「通信量」ではフックごとの通過数を表示します |
-| (同) 到達表 | 各ネットワークとこの機器の全組み合わせを、指定したポートで一度に判定 |
+| フロー図・シミュレーション | 出発点の機器・宛先・ポートなどを入れると、そのパケットと応答が**経路上のすべての機器**をどう通るかを判定します。各機器の iptables・ACL・ステートフル検査・NAPT・ルーティング・VLAN / STP・待ち受けの有無まで含みます。経路の機器を押すと、その中の PREROUTING → … → POSTROUTING の図、一致したルール、一致しなかった理由、NAT の変換結果を表示します。出発点に「○○ に届く」を選ぶと、この機器だけを判定します。「実際の通信」では本当に流れたパケットの経路を、「通信量」ではフックごとの通過数を表示します |
+| (同) 到達表 | 各ネットワークとこの機器の全組み合わせを、指定したポートで一度に判定。「経路全体で判定」で、途中の機器と戻りの経路も含めます |
 | ルール | テーブル・チェイン・カウンタの表示、ルールの追加・編集・並べ替え・削除、ポリシーの変更。コマンド入力のほか、フォームからも作れます |
-| スクリプト | iptables コマンドのシェルスクリプト (変数・`sudo`・`sysctl`・行継続)、または `iptables-save` の出力を貼り付けて検証・一括適用。1 行でもエラーがあれば適用しません。「適用せずに試す」で、機器に触れずにシミュレーションできます |
-| 接続・ログ | conntrack の接続一覧、LOG / TRACE の出力 (`dmesg`)、recent のリスト |
+| ipset・経路 | ipset の作成・追加・削除、ポリシールーティング (`ip rule` / `ip route … table N`)、関係する sysctl の切り替え |
+| スクリプト | iptables / ip6tables / ipset / ip rule などのシェルスクリプト (変数・`sudo`・`sysctl`・行継続・ヒアドキュメント)、または `iptables-save` の出力を貼り付けて検証・一括適用。1 行でもエラーがあれば適用しません。「適用せずに試す」で、機器に触れずにシミュレーションできます |
+| 接続・ログ | conntrack の接続一覧、ヘルパーが予約した接続、LOG / TRACE の出力 (`dmesg`)、recent のリスト |
+
+画面上部の **IPv4 / IPv6** で iptables と ip6tables を切り替えます。
 
 シミュレーションは実際の通信と同じエンジンを複製の上で動かすため、結果が実際の動作とずれません。カウンタや接続は変わりません。
 
-ターミナルと Telnet でも `iptables` (`-A -I -D -R -C -L -S -F -Z -N -X -P -E`)、`iptables-save`、`conntrack -L | -C | -F`、`dmesg`、
-`sysctl -w net.ipv4.ip_forward=1` が使えます。
+ターミナルと Telnet でも次のコマンドが使えます。ターミナルには複数行をまとめて貼り付けられます。
+
+* `iptables` / `ip6tables` (`-A -I -D -R -C -L -S -F -Z -N -X -P -E`)、`iptables-save` / `iptables-restore` (`ip6tables-…` も)
+* `ipset`、`conntrack -L | -C | -F | -D | -L expect`、`nfct timeout`、`nfqueue`、`dmesg`、`sysctl`、`ip rule`、`ip route … table N`
+* ファイルとリダイレクト: `iptables-save > rules.v4`、`iptables-restore < rules.v4`、`<<EOF`、`| grep …`、`echo 1 > /proc/sys/net/ipv4/ip_forward`
 
 * **テーブル**: raw / mangle / nat / filter / security。評価順はカーネルと同じで、nat は接続の最初のパケットだけが参照します。
 * **マッチ**: tcp, udp, icmp, multiport, state, conntrack, limit, hashlimit, recent, connlimit, iprange, mac, mark, connmark, comment,
-  length, ttl, tos, dscp, pkttype, addrtype, string, time, owner, statistic, quota, connbytes, tcpmss, rpfilter
+  length, ttl, tos, dscp, pkttype, addrtype, string, time, owner, statistic, quota, connbytes, tcpmss, rpfilter,
+  set, u32, bpf, socket, helper, realm, cgroup, policy, physdev。ip6tables では icmp6, hl も
 * **ターゲット**: ACCEPT, DROP, RETURN, REJECT, LOG, NFLOG, NFQUEUE, SNAT, DNAT, MASQUERADE, REDIRECT, NETMAP, MARK, CONNMARK, TOS, DSCP, TTL,
-  TCPMSS, CT --notrack / NOTRACK, TRACE、ユーザー定義チェイン (`-j` / `-g`)
-* ルールはネットワークの JSON に `iptables-save` 形式で保存されます。
+  TCPMSS, TRACE, TPROXY, TEE, SET, CLASSIFY, CHECKSUM, HL, CT (`--notrack --helper --zone --timeout --ctevents`)、ユーザー定義チェイン (`-j` / `-g`)
+* **conntrack**: TCP のウィンドウ検査 (範囲外は INVALID)、ゾーン、タイムアウトの変更、FTP / TFTP / IRC のヘルパーと RELATED、NAT 越しのアドレスの書き換え。
+* **ヘルパーを試す**: サーバの設定で「FTPサーバ」を有効にし、別の機器から `curl ftp://アドレス/readme.txt` (パッシブ)、`curl -P - ftp://…` (アクティブ) を実行します。データ接続を通すには `iptables -t raw -A PREROUTING -p tcp --dport 21 -j CT --helper ftp` が必要です。
+* **NFQUEUE**: 受信プログラムの代わりに `nfqueue 番号 accept | drop | off` で判定を決めます。
+* **`lo`**: `127.0.0.1`・`localhost`・`::1` は機器自身のサービスにつながり、`lo` としてルールを通ります。
+* ルールはネットワークの JSON に `iptables-save` 形式で保存されます。ipset、ポリシールーティング、sysctl、端末で作ったファイルも保存されます。
 
 ## 仮想 Web サーバとターミナル
 
@@ -196,7 +207,7 @@ try {
 3. 仮想 PC のターミナルから `curl -I https://example.com/` や `nc -zv example.com 443` を実行します。名前を使う場合は、仮想 PC の参照 DNS または R1 の「フォワーダ」に、到達可能な実環境の IPv4 DNS サーバを指定します。`dig @DNSサーバのIPv4アドレス example.com A` のサーバ部分を実際の IPv4 アドレスに置き換えると、DNS を個別に確認できます。
 4. UDP は DNS のほか、ターミナルの `udp <IPv4> <ポート> <文字列>` で試せます。宛先の UDP サービスが応答すると、返送された文字列を表示します。
 
-仮想側に直接接続または設定済みの経路があれば、そちらが優先されます。外向き中継はルートがない宛先について、実 PC の OS が持つ経路とソケットを使用します。宛先 `127.0.0.1` は実 PC のループバックです。
+仮想側に直接接続または設定済みの経路があれば、そちらが優先されます。外向き中継はルートがない宛先について、実 PC の OS が持つ経路とソケットを使用します。宛先 `127.0.0.1` は、その仮想機器が同じポートで待ち受けていなければ実 PC のループバックです。
 上部の外部接続をオフにすると、公開と外向き中継を停止します。
 
 ### プライベートエンドポイントで外部サービスに接続する
@@ -358,8 +369,8 @@ crates/
     dns.rs resolver.rs dnssec.rs  DNS メッセージ、権威・キャッシュサーバ、リゾルバ、DNSSEC
     tcp.rs       TCP ステートマシン
     web.rs tls.rs terminal.rs  HTTP/HTTPS、トポロジの CA、仮想ターミナル
-    nat.rs acl.rs dhcp.rs apps.rs
-    netfilter/   iptables (conntrack, ルールの照合, コマンド解析, シミュレーション)
+    nat.rs acl.rs dhcp.rs ftp.rs apps.rs
+    netfilter/   iptables / ip6tables / ipset (conntrack, ルールの照合, コマンド解析, 1 台と経路全体のシミュレーション)
     network.rs   離散イベントシミュレータ (イベントキュー, リンク, トレース, ログ)
     bridge.rs internet.rs  実 TCP / UDP ソケット ⇄ 仮想ネットワークの中継
     pcap.rs presets.rs
@@ -375,10 +386,12 @@ android/         Android の Gradle プロジェクト (NativeActivity) とビ�
 
 ## 現時点の制限
 
-* IPv6 は手動設定のユニキャストが対象です。SLAAC、DHCPv6、IPv6 拡張ヘッダと送信元フラグメント、IPv6 の動的ルーティングは対象外です。NAT・ACL・ステートフルファイアウォールの設定は IPv4 用です。
+* IPv6 は手動設定のユニキャストが対象です。SLAAC、DHCPv6、IPv6 拡張ヘッダと送信元フラグメント、IPv6 の動的ルーティングは対象外です。機器の NAT (NAPT)・ACL・ステートフルファイアウォールの設定は IPv4 用です (IPv6 のフィルタと NAT には ip6tables を使います)。
 * DNSSEC 検証の対象は、信頼アンカーを登録した権威ゾーンへの直接問い合わせです。親ゾーンから DS をたどる委任チェーンの検証、IXFR、セカンダリの自動同期は対象外です。
-* iptables は IPv4 のみで、`ip6tables` には対応していません。ipset (`-m set`)、u32、bpf、cgroup、policy、socket、physdev、helper の各マッチ、TEE / TPROXY / CLASSIFY、conntrack ヘルパー (FTP など)、TCP ウィンドウの検査も対象外で、未対応のものを指定するとエラーになります。NFQUEUE には受信プログラムがないため、`--queue-bypass` がなければ破棄します。`127.0.0.1` 宛ては実 PC への接続に使うので、`lo` を通るのは機器自身のアドレス宛ての通信です。
-* iptables のシミュレーションは、その機器 1 台での判定です。同じ機器の ACL / NAPT 設定と、経路の途中にあるほかの機器は評価しません。
+* iptables: bpf の `--object-pinned` (eBPF)、socket の `--restore-skmark`、SET の `--map-set` と ipset の `skbinfo` は未対応で、指定するとエラーになります。conntrack ヘルパーは FTP / TFTP / IRC だけです。TFTP と IRC は仮想機器にアプリがないため、ヘルパーの動作だけを単体テストで確認しています。
+* 次のものは Linux と同じ書式で指定できますが、対応する仕組みが仮想機器にないため結果は決まっています。policy は常に「IPsec なし」、cgroup は常に 0、realm は常に 0、CLASSIFY は値を付けるだけで帯域制御はしません。physdev が一致するのは L3 スイッチの SVI に届いたパケットの入力ポートだけで、ブリッジ内の転送は iptables を通りません。
+* `127.0.0.1` の TCP / UDP ポートで機器自身が待ち受けておらず、外部への経路がある場合は、これまでどおり実 PC のループバックへつながります。このとき `lo` は通りません。
+* シミュレーションは ARP / NDP を省き、機器は解決できるものとして判定します。実際のネットワークへ出たあとの応答は判定できません。
 * 外部接続は IPv4 の TCP / UDP に対応しています。ICMP の ping や traceroute は仮想ネットワーク内の観察に使います。
 
 ## ライセンス

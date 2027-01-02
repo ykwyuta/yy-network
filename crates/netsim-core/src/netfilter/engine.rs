@@ -1,34 +1,55 @@
 //! Moves one packet through the netfilter hooks.
 
-use super::conntrack::{CtInfo, Dir, Manip, NatRange};
+use super::conntrack::{CtConfig, CtInfo, CtTemplate, Dir, Manip, NatRange};
+use super::ipset::{IpSets, Meta};
+use super::pkt::{bits, from_bits, is_icmp, PROTO_ICMPV6};
 use super::*;
 use crate::addr::Ipv4Cidr;
+use crate::ipv6::Ipv6Cidr;
 use crate::network::Layer;
 use crate::packet::*;
 use std::cmp::Ordering;
+
+/// An interface as the tables see it.
+#[derive(Clone, Debug, Default)]
+pub struct EnvIface {
+    pub name: String,
+    pub v4: Option<Ipv4Cidr>,
+    pub v6: Option<Ipv6Cidr>,
+    pub mtu: u16,
+}
 
 /// What the tables can see of the device.
 #[derive(Clone, Debug, Default)]
 pub struct NfEnv {
     pub now: SimTime,
-    /// name, address, MTU, enabled
-    pub ifaces: Vec<(String, Option<Ipv4Cidr>, u16)>,
+    pub ifaces: Vec<EnvIface>,
+    pub ct: CtConfig,
+    /// A connected socket takes this packet; true: a transparent one.
+    pub socket: Option<bool>,
+    /// Ports with a listening service.
+    pub listen: Vec<(u8, u16)>,
 }
 
 impl NfEnv {
-    fn addr_of(&self, name: &str) -> Option<Ipv4Addr> {
-        self.ifaces.iter().find(|i| i.0 == name).and_then(|i| i.1).map(|a| a.addr)
+    fn addr_of(&self, name: &str, v6: bool) -> Option<IpAddr> {
+        let i = self.ifaces.iter().find(|i| i.name == name)?;
+        if v6 { i.v6.map(|a| a.addr.into()) } else { i.v4.map(|a| a.addr.into()) }
     }
     /// Index into ADDR_TYPES.
-    pub(crate) fn addr_type(&self, ip: Ipv4Addr, only: Option<&str>) -> usize {
-        let mut on = self.ifaces.iter().filter(|i| only.is_none_or(|n| n == i.0)).filter_map(|i| i.1);
+    pub(crate) fn addr_type(&self, ip: IpAddr, only: Option<&str>) -> usize {
+        let mut on = self.ifaces.iter().filter(|i| only.is_none_or(|n| n == i.name));
+        let broadcast = |ip: IpAddr| match ip {
+            IpAddr::V4(ip) => ip.is_broadcast() || self.ifaces.iter().filter_map(|i| i.v4).any(|a| a.prefix < 31 && a.broadcast() == ip),
+            _ => false,
+        };
         if ip.is_unspecified() {
             0
         } else if ip.is_multicast() {
             5
-        } else if ip == Ipv4Addr::BROADCAST || self.ifaces.iter().filter_map(|i| i.1).any(|a| a.prefix < 31 && a.broadcast() == ip) {
+        } else if broadcast(ip) {
             3
-        } else if ip.is_loopback() || on.any(|a| a.addr == ip) {
+        } else if ip.is_loopback() || on.any(|i| i.v4.is_some_and(|a| a.addr == ip) || i.v6.is_some_and(|a| a.addr == ip)) {
             2
         } else {
             1
@@ -101,11 +122,22 @@ impl Traversal {
 /// A packet with the metadata the kernel keeps beside it.
 #[derive(Clone, Debug)]
 pub struct Skb {
-    pub p: Ipv4Packet,
+    pub p: Pkt,
     pub iif: Option<String>,
     pub oif: Option<String>,
     pub mark: u32,
     pub mac: Option<MacAddr>,
+    /// Switch port it came in through, on a layer 3 switch.
+    pub physin: Option<String>,
+    /// What `-j CT` chose before the connection exists.
+    pub(super) tmpl: CtTemplate,
+    /// Deliver to this local port without changing the packet.
+    pub tproxy: Option<u16>,
+    /// Hosts that get a copy (TEE).
+    pub tee: Vec<(Pkt, IpAddr, Option<String>)>,
+    pub class: Option<(u16, u16)>,
+    /// The helper has seen it.
+    pub(super) helped: bool,
     pub pkttype: PktType,
     /// Sent by this host.
     pub local: bool,
@@ -125,27 +157,37 @@ pub struct Skb {
     pub(crate) cause: Option<u64>,
 }
 
-/// One-line description of an IPv4 packet.
-pub fn describe(p: &Ipv4Packet) -> String {
-    let (s, d) = (p.src, p.dst);
-    match p.l4() {
-        Some(IpPayload::Tcp(t)) => format!("TCP {s}:{} → {d}:{} [{}]", t.src_port, t.dst_port, t.flags.names()),
-        Some(IpPayload::Udp(u)) => format!("UDP {s}:{} → {d}:{}", u.src_port, u.dst_port),
-        Some(IpPayload::Icmp(i)) => {
-            let k = match i {
-                IcmpPacket::EchoRequest { id, .. } => format!("Echo要求 id={id}"),
-                IcmpPacket::EchoReply { id, .. } => format!("Echo応答 id={id}"),
-                IcmpPacket::DestUnreachable { code, .. } => unreach_name(*code).to_string(),
-                IcmpPacket::TimeExceeded { .. } => "TTL超過".to_string(),
-            };
-            format!("ICMP {s} → {d} {k}")
-        }
-        _ => format!("{} {s} → {d}", proto_name(p.payload.proto())),
+/// One-line description of a packet.
+pub fn describe(p: &Pkt) -> String {
+    let (s, d) = (p.src(), p.dst());
+    if let Some((a, b)) = p.ports() {
+        let end = std::net::SocketAddr::new;
+        return match p.tcp() {
+            Some(t) => format!("TCP {} → {} [{}]", end(s, a), end(d, b), t.flags.names()),
+            None => format!("UDP {} → {}", end(s, a), end(d, b)),
+        };
     }
+    let kind = match p {
+        _ if p.echo().is_some() => {
+            let (id, _, reply) = p.echo().unwrap();
+            format!("Echo{} id={id}", if reply { "応答" } else { "要求" })
+        }
+        Pkt::V4(p) => match &p.payload {
+            IpPayload::Icmp(IcmpPacket::DestUnreachable { code, .. }) => unreach_name(*code).to_string(),
+            IpPayload::Icmp(_) => "TTL超過".into(),
+            _ => String::new(),
+        },
+        Pkt::V6(p) => match &p.payload {
+            crate::ipv6::Ipv6Payload::Icmp(i) => i.summary(),
+            _ => String::new(),
+        },
+    };
+    format!("{} {s} → {d} {kind}", proto_name(p.proto())).trim_end().into()
 }
 
 impl Skb {
-    pub fn new(p: Ipv4Packet) -> Self {
+    pub fn new(p: impl Into<Pkt>) -> Self {
+        let p = p.into();
         let before = describe(&p);
         Skb {
             p,
@@ -153,6 +195,12 @@ impl Skb {
             oif: None,
             mark: 0,
             mac: None,
+            physin: None,
+            tmpl: CtTemplate::default(),
+            tproxy: None,
+            tee: vec![],
+            class: None,
+            helped: false,
             pkttype: PktType::Unicast,
             local: false,
             rpf: (true, true),
@@ -168,8 +216,11 @@ impl Skb {
         }
     }
     /// A packet that the tables never see.
-    pub(crate) fn bypass(p: Ipv4Packet) -> Self {
+    pub(crate) fn bypass(p: impl Into<Pkt>) -> Self {
         Skb { off: true, ..Skb::new(p) }
+    }
+    pub(super) fn meta(&self, now: SimTime) -> Meta<'_> {
+        Meta { mac: self.mac, mark: self.mark, iif: self.iif.as_deref(), oif: self.oif.as_deref(), now }
     }
     pub fn info(&self) -> CtInfo {
         self.force.or(self.info).unwrap_or_default()
@@ -211,6 +262,7 @@ impl Skb {
 pub struct Engine<'a> {
     pub rules: &'a mut Netfilter,
     pub rt: &'a mut NfRuntime,
+    pub sets: &'a mut IpSets,
     pub env: &'a NfEnv,
     /// Lines for the device's log.
     pub logs: Vec<(Layer, String)>,
@@ -224,8 +276,8 @@ enum Flow {
 }
 
 impl<'a> Engine<'a> {
-    pub fn new(rules: &'a mut Netfilter, rt: &'a mut NfRuntime, env: &'a NfEnv) -> Self {
-        Engine { rules, rt, env, logs: vec![] }
+    pub fn new(rules: &'a mut Netfilter, rt: &'a mut NfRuntime, sets: &'a mut IpSets, env: &'a NfEnv) -> Self {
+        Engine { rules, rt, sets, env, logs: vec![] }
     }
 
     /// Everything registered at `hook`, in the kernel's priority order.
@@ -247,7 +299,14 @@ impl<'a> Engine<'a> {
             }
         }
         if matches!(hook, Hook::Input | Hook::Postrouting) {
-            if let Some((id, _)) = skb.ct {
+            if let Some((id, dir)) = skb.ct {
+                // (errors and NEW connections have nothing to say yet)
+                if !std::mem::replace(&mut skb.helped, true) && skb.p.quoted().is_none() {
+                    if let Some(text) = self.rt.ct.help(id, dir, &mut skb.p, self.env.now) {
+                        self.logs.push((Layer::Nat, text.clone()));
+                        skb.note(Some(hook), StepKind::Conntrack, text, "");
+                    }
+                }
                 if !self.rt.ct.confirm(id) {
                     skb.note(Some(hook), StepKind::Conntrack, "同じ組の接続が先に登録された → 破棄", "");
                     return Verdict::Drop;
@@ -262,7 +321,7 @@ impl<'a> Engine<'a> {
         if skb.info.is_some() || !loaded {
             return;
         }
-        let (info, ct) = self.rt.ct.track(&skb.p, self.env.now);
+        let (info, ct, why) = self.rt.ct.track(&skb.p, self.env.now, &self.env.ct, &skb.tmpl);
         (skb.info, skb.ct) = (Some(info), ct);
         let detail = match ct.and_then(|(id, d)| self.rt.ct.entries.get(&id).map(|e| (e, d))) {
             Some((e, d)) => format!(
@@ -272,8 +331,11 @@ impl<'a> Engine<'a> {
                 e.orig.text(),
                 if e.orig.proto == PROTO_TCP { format!(" TCP {}", e.tcp.name()) } else { String::new() }
             ),
-            None => "対応する接続がなく、新しい接続の始まりでもない".into(),
+            None => why.into(),
         };
+        if info == CtInfo::Invalid {
+            self.logs.push((Layer::Nat, format!("conntrack: INVALID ({why})")));
+        }
         skb.note(Some(hook), StepKind::Conntrack, format!("conntrack: {}", skb.info().name()), detail);
     }
 
@@ -287,7 +349,7 @@ impl<'a> Engine<'a> {
             Manip::Src => e.src_done,
             Manip::Dst => e.dst_done,
         });
-        if skb.info == Some(CtInfo::New) && !done {
+        if matches!(skb.info, Some(CtInfo::New | CtInfo::Related)) && skb.p.quoted().is_none() && !done {
             // only the first packet of a connection consults the nat table
             match self.table(hook, "nat", skb) {
                 Verdict::Accept => {}
@@ -365,7 +427,7 @@ impl<'a> Engine<'a> {
                 }
                 return if accept { Verdict::Accept } else { Verdict::Drop };
             };
-            let r = rule.eval(skb, self.env, self.rt);
+            let r = rule.eval(skb, self.env, self.rt, self.sets);
             let name = chain.name.clone();
             let n = ri + 1;
             if let Err(why) = r {
@@ -441,10 +503,10 @@ impl<'a> Engine<'a> {
         match self.rt.ct.setup_nat(id, range, m, rnd) {
             Ok(Some((a, b))) => {
                 let (x, y) = if m == Manip::Src { (a.src, b.src) } else { (a.dst, b.dst) };
-                let t = if a.proto == PROTO_ICMP && m == Manip::Dst {
+                let t = if is_icmp(a.proto) && m == Manip::Dst {
                     format!("{} → {}", x.0, y.0)
-                } else if matches!(a.proto, PROTO_TCP | PROTO_UDP | PROTO_ICMP) {
-                    format!("{}:{} → {}:{}", x.0, x.1, y.0, y.1)
+                } else if matches!(a.proto, PROTO_TCP | PROTO_UDP | PROTO_ICMP | PROTO_ICMPV6) {
+                    format!("{} → {}", std::net::SocketAddr::new(x.0, x.1), std::net::SocketAddr::new(y.0, y.1))
                 } else {
                     format!("{} → {}", x.0, y.0)
                 };
@@ -476,11 +538,22 @@ impl<'a> Engine<'a> {
                 self.rt.kernel_log(self.env.now, format!("[nflog:{group}] {line}"));
                 (Flow::Next, format!("nflog グループ {group} に記録 → 次のルールへ"))
             }
-            Target::NfQueue { num, bypass: true } => (Flow::Verdict(Verdict::Accept), format!("キュー {num} に受信プログラムがない → 許可")),
-            Target::NfQueue { num, .. } => (Flow::Verdict(Verdict::Drop), format!("キュー {num} に受信プログラムがない → 破棄")),
+            Target::NfQueue { num, last, bypass } => {
+                let flow = bits(skb.p.src()) ^ bits(skb.p.dst());
+                let num = num + (flow % (u128::from(last - num) + 1)) as u16;
+                match (self.rt.queues.get(&num).copied(), bypass) {
+                    (Some(accept), _) => {
+                        *self.rt.queued.entry(num).or_default() += 1;
+                        let v = if accept { Verdict::Accept } else { Verdict::Drop };
+                        (Flow::Verdict(v), format!("キュー {num} の受信プログラムが{}と回答", if accept { "許可" } else { "破棄" }))
+                    }
+                    (None, true) => (Flow::Verdict(Verdict::Accept), format!("キュー {num} に受信プログラムがない → 許可")),
+                    (None, false) => (Flow::Verdict(Verdict::Drop), format!("キュー {num} に受信プログラムがない → 破棄")),
+                }
+            }
             Target::Snat(n) => self.bind(skb, range(n), Manip::Src),
             Target::Dnat(n) => self.bind(skb, range(n), Manip::Dst),
-            Target::Masquerade(n) => match skb.oif.as_deref().and_then(|o| self.env.addr_of(o)) {
+            Target::Masquerade(n) => match skb.oif.as_deref().and_then(|o| self.env.addr_of(o, skb.p.is_v6())) {
                 Some(ip) => self.bind(skb, NatRange { ips: Some((ip, ip)), ..range(n) }, Manip::Src),
                 // loopback has 127.0.0.1, and local traffic needs no masquerading
                 None if skb.oif.as_deref() == Some("lo") => (Flow::Verdict(Verdict::Accept), "lo では変換しない".into()),
@@ -488,8 +561,9 @@ impl<'a> Engine<'a> {
             },
             Target::Redirect(n) => {
                 let ip = match hook {
-                    Hook::Output => Some(Ipv4Addr::LOCALHOST),
-                    _ => skb.iif.as_deref().and_then(|i| self.env.addr_of(i)),
+                    Hook::Output if skb.p.is_v6() => Some(std::net::Ipv6Addr::LOCALHOST.into()),
+                    Hook::Output => Some(std::net::Ipv4Addr::LOCALHOST.into()),
+                    _ => skb.iif.as_deref().and_then(|i| self.env.addr_of(i, skb.p.is_v6())),
                 };
                 match ip {
                     Some(ip) => self.bind(skb, NatRange { ips: Some((ip, ip)), ..range(n) }, Manip::Dst),
@@ -498,8 +572,8 @@ impl<'a> Engine<'a> {
             }
             Target::Netmap(n) => {
                 let m = if matches!(hook, Hook::Prerouting | Hook::Output) { Manip::Dst } else { Manip::Src };
-                let old = if m == Manip::Src { skb.p.src } else { skb.p.dst };
-                let ip = Ipv4Addr::from(u32::from(n.addr) | (u32::from(old) & !n.mask));
+                let old = if m == Manip::Src { skb.p.src() } else { skb.p.dst() };
+                let ip = from_bits(n.addr, bits(n.addr) | (bits(old) & !n.mask));
                 self.bind(skb, NatRange { ips: Some((ip, ip)), ports: None, random: false }, m)
             }
             Target::Mark { value, mask } => {
@@ -519,51 +593,112 @@ impl<'a> Engine<'a> {
                 (Flow::Next, format!("mark = {:#x}, connmark = {:#x} → 次のルールへ", skb.mark, e.mark))
             }
             Target::Tos { value, mask } => {
-                let tos = ((skb.p.dscp << 2) & !mask) ^ value;
-                skb.p.dscp = tos >> 2;
+                let tos = ((skb.p.dscp() << 2) & !mask) ^ value;
+                *skb.p.dscp_mut() = tos >> 2;
                 (Flow::Next, format!("TOS = {tos:#04x} → 次のルールへ"))
             }
             Target::Dscp(v) => {
-                skb.p.dscp = *v;
+                *skb.p.dscp_mut() = *v;
                 (Flow::Next, format!("DSCP = {v:#04x} → 次のルールへ"))
             }
-            Target::Ttl(op, n) => {
-                let old = skb.p.ttl;
-                skb.p.ttl = match op {
+            Target::Ttl(_, op, n) => {
+                let old = skb.p.ttl();
+                *skb.p.ttl_mut() = match op {
                     Ordering::Equal => *n,
                     Ordering::Less => old.saturating_sub(*n),
                     Ordering::Greater => old.saturating_add(*n),
                 };
-                (Flow::Next, format!("TTL {old} → {} → 次のルールへ", skb.p.ttl))
+                (Flow::Next, format!("TTL {old} → {} → 次のルールへ", skb.p.ttl()))
             }
             Target::TcpMss(want) => {
                 let mtu = |n: &Option<String>| {
                     let n = n.as_deref()?;
-                    self.env.ifaces.iter().find(|i| i.0 == n).map(|i| i.2)
+                    self.env.ifaces.iter().find(|i| i.name == n).map(|i| i.mtu)
                 };
                 let path = [mtu(&skb.iif), mtu(&skb.oif)].into_iter().flatten().min().unwrap_or(1500);
-                let IpPayload::Tcp(s) = &mut skb.p.payload else { return (Flow::Next, String::new()) };
+                let header = if skb.p.is_v6() { 60 } else { 40 };
+                let Some(s) = skb.p.tcp_mut() else { return (Flow::Next, String::new()) };
                 let old = s.mss;
                 let new = match want {
                     Some(n) => *n,
                     // clamping never raises the value
-                    None => (path.saturating_sub(40)).min(old.unwrap_or(536)),
+                    None => path.saturating_sub(header).min(old.unwrap_or(536)),
                 };
                 // like the kernel: --set-mss does not increase it either
                 s.mss = Some(old.map_or(new, |o| o.min(new)));
                 (Flow::Next, format!("MSS {} → {} → 次のルールへ", old.map_or("なし".into(), |o| o.to_string()), s.mss.unwrap_or(0)))
             }
-            Target::NoTrack { .. } => {
-                if skb.info.is_none() {
-                    skb.info = Some(CtInfo::Untracked);
-                }
-                (Flow::Next, "この接続は追跡しない (UNTRACKED) → 次のルールへ".into())
-            }
+            Target::NoTrack => self.ct_target(&CtSpec { notrack: true, ..Default::default() }, skb),
+            Target::Ct(c) => self.ct_target(c, skb),
             Target::Trace => {
                 skb.trace = true;
                 (Flow::Next, "以降のルールをカーネルログに記録 → 次のルールへ".into())
             }
+            Target::Tee { gateway, oif } => {
+                skb.tee.push((skb.p.clone(), *gateway, oif.clone()));
+                (Flow::Next, format!("複製を {gateway} へ送る → 次のルールへ"))
+            }
+            Target::Classify(a, b) => {
+                skb.class = Some((*a, *b));
+                (Flow::Next, format!("優先度クラス {a:x}:{b:x} を付ける → 次のルールへ"))
+            }
+            Target::TProxy { port, value, mask, .. } => {
+                let proto = skb.p.proto();
+                if self.env.socket.is_none() && !self.env.listen.contains(&(proto, *port)) {
+                    return (Flow::Verdict(Verdict::Drop), format!("ポート {port} で待ち受けるソケットがない → 破棄"));
+                }
+                skb.mark = (skb.mark & !mask) ^ value;
+                skb.tproxy = Some(*port);
+                (Flow::Verdict(Verdict::Accept), format!("宛先を変えずに自機のポート {port} へ (mark = {:#x})", skb.mark))
+            }
+            Target::Set { add, del, exist, timeout } => {
+                let meta = skb.meta(self.env.now);
+                let mut done = vec![];
+                if let Some(r) = add {
+                    match self.sets.add_packet(r, &skb.p, &meta, *exist, *timeout) {
+                        Some(e) => done.push(format!("{} に {e} を追加", r.name)),
+                        None => done.push(format!("{} に登録済みか追加できない", r.name)),
+                    }
+                }
+                if let Some(r) = del {
+                    match self.sets.del_packet(r, &skb.p, &meta) {
+                        Some(e) => done.push(format!("{} から {e} を削除", r.name)),
+                        None => done.push(format!("{} にない", r.name)),
+                    }
+                }
+                (Flow::Next, format!("ipset {} → 次のルールへ", done.join("、")))
+            }
+            Target::Checksum => (Flow::Next, "チェックサムを計算 → 次のルールへ".into()),
         }
+    }
+
+    fn ct_target(&mut self, c: &CtSpec, skb: &mut Skb) -> (Flow, String) {
+        if skb.info.is_some() {
+            return (Flow::Next, "追跡済み → 次のルールへ".into());
+        }
+        if c.notrack {
+            skb.info = Some(CtInfo::Untracked);
+            return (Flow::Next, "この接続は追跡しない (UNTRACKED) → 次のルールへ".into());
+        }
+        let mut done = vec![];
+        if let Some(z) = &c.zone {
+            let id = z.id.unwrap_or(skb.mark as u16);
+            skb.tmpl.zone = match z.only {
+                None => (id, id),
+                Some(Dir::Original) => (id, 0),
+                Some(Dir::Reply) => (0, id),
+            };
+            done.push(format!("ゾーン {id}"));
+        }
+        if let Some(h) = &c.helper {
+            skb.tmpl.helper = Some(h.clone());
+            done.push(format!("ヘルパー {h}"));
+        }
+        if let Some(t) = &c.timeout {
+            skb.tmpl.timeout = Some(t.clone());
+            done.push(format!("タイムアウト {t}"));
+        }
+        (Flow::Next, format!("conntrack に{}を指定 → 次のルールへ", done.join("・")))
     }
 
     fn trace_line(&mut self, table: &str, chain: &str, kind: &str, n: usize, skb: &Skb) {
@@ -575,40 +710,40 @@ impl<'a> Engine<'a> {
 /// The text the LOG target writes.
 fn kernel_line(prefix: &str, hook: Hook, skb: &Skb, options: &[String]) -> String {
     let p = &skb.p;
-    let tos = p.dscp << 2;
+    let tos = p.dscp() << 2;
     let mut s = format!("{prefix}IN={} OUT={} ", skb.iif.as_deref().unwrap_or(""), skb.oif.as_deref().unwrap_or(""));
+    if let Some(port) = &skb.physin {
+        s.push_str(&format!("PHYSIN={port} "));
+    }
     if let (Some(mac), Hook::Prerouting | Hook::Input | Hook::Forward) = (skb.mac, hook) {
         s.push_str(&format!("MAC={mac} "));
     }
-    s.push_str(&format!(
-        "SRC={} DST={} LEN={} TOS={:#04x} PREC={:#04x} TTL={} ID={} {}PROTO={} ",
-        p.src,
-        p.dst,
-        p.total_len(),
-        tos & 0x1e,
-        tos & 0xe0,
-        p.ttl,
-        p.id,
-        if p.df { "DF " } else { "" },
-        proto_name(p.payload.proto())
-    ));
-    match p.l4() {
-        Some(IpPayload::Tcp(t)) => {
-            s.push_str(&format!("SPT={} DPT={} ", t.src_port, t.dst_port));
-            if options.iter().any(|o| o == "--log-tcp-sequence") {
-                s.push_str(&format!("SEQ={} ACK={} ", t.seq, t.ack));
-            }
-            s.push_str(&format!("WINDOW={} RES=0x00 {} URGP=0 ", t.window, t.flags.names().replace(',', " ")));
+    s.push_str(&format!("SRC={} DST={} LEN={} ", p.src(), p.dst(), p.total_len()));
+    s.push_str(&match p {
+        Pkt::V4(p) => format!(
+            "TOS={:#04x} PREC={:#04x} TTL={} ID={} {}",
+            tos & 0x1e,
+            tos & 0xe0,
+            p.ttl,
+            p.id,
+            if p.df { "DF " } else { "" }
+        ),
+        Pkt::V6(p) => format!("TC={tos} HOPLIMIT={} FLOWLBL=0 ", p.hop_limit),
+    });
+    s.push_str(&format!("PROTO={} ", proto_name(p.proto())));
+    if let Some(t) = p.tcp() {
+        s.push_str(&format!("SPT={} DPT={} ", t.src_port, t.dst_port));
+        if options.iter().any(|o| o == "--log-tcp-sequence") {
+            s.push_str(&format!("SEQ={} ACK={} ", t.seq, t.ack));
         }
-        Some(IpPayload::Udp(u)) => s.push_str(&format!("SPT={} DPT={} LEN={} ", u.src_port, u.dst_port, u.payload.len() + 8)),
-        Some(IpPayload::Icmp(i)) => {
-            let (ty, code) = rule::icmp_type(p).unwrap_or_default();
-            s.push_str(&format!("TYPE={ty} CODE={code} "));
-            if let IcmpPacket::EchoRequest { id, seq, .. } | IcmpPacket::EchoReply { id, seq, .. } = i {
-                s.push_str(&format!("ID={id} SEQ={seq} "));
-            }
+        s.push_str(&format!("WINDOW={} RES=0x00 {} URGP=0 ", t.window, t.flags.names().replace(',', " ")));
+    } else if let Some(u) = p.udp() {
+        s.push_str(&format!("SPT={} DPT={} LEN={} ", u.src_port, u.dst_port, u.payload.len() + 8));
+    } else if let Some((ty, code)) = p.icmp_type() {
+        s.push_str(&format!("TYPE={ty} CODE={code} "));
+        if let Some((id, seq, _)) = p.echo() {
+            s.push_str(&format!("ID={id} SEQ={seq} "));
         }
-        _ => {}
     }
     if options.iter().any(|o| o == "--log-uid") && skb.local {
         s.push_str("UID=0 GID=0 ");

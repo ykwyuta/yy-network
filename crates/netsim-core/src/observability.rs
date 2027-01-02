@@ -51,6 +51,7 @@ impl Flow {
             EtherPayload::Ipv6(p) => {
                 let (proto, from, to) = match &p.payload {
                     Ipv6Payload::Tcp(s) => (6, s.src_port, s.dst_port),
+                    Ipv6Payload::Udp(s) => (17, s.src_port, s.dst_port),
                     Ipv6Payload::Icmp(Icmp6::Echo { id, .. }) => (58, *id, *id),
                     Ipv6Payload::Icmp(
                         Icmp6::TimeExceeded { .. }

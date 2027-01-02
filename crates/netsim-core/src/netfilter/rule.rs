@@ -1,14 +1,17 @@
 //! Rules: match extensions, targets, their evaluation and their
 //! `iptables-save` spelling.
 
+use super::code::{Bpf, U32};
 use super::conntrack::{CtInfo, Dir};
 use super::engine::{NfEnv, Skb};
+use super::ipset::{IpSets, SetRef};
+use super::pkt::{bits, from_bits, mask};
 use super::{Bucket, NfRuntime, PktType};
 use crate::addr::MacAddr;
-use crate::packet::*;
 use crate::{SimTime, SEC};
+use std::cmp::Ordering;
 use std::fmt::Write as _;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
 /// A possibly negated value (`! --option value`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,25 +33,32 @@ impl<T> Not<T> {
     }
 }
 
+/// An address with a mask (any mask, like the kernel; IPv4 uses the low bits).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Net {
-    pub addr: Ipv4Addr,
-    pub mask: u32,
+    pub addr: IpAddr,
+    pub mask: u128,
 }
 
 impl Net {
-    pub fn contains(&self, ip: Ipv4Addr) -> bool {
-        u32::from(ip) & self.mask == u32::from(self.addr) & self.mask
+    pub fn host(addr: IpAddr) -> Self {
+        Net { addr, mask: mask(addr.is_ipv6(), 128) }
+    }
+    pub fn is_host(&self) -> bool {
+        *self == Net::host(self.addr)
+    }
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        ip.is_ipv6() == self.addr.is_ipv6() && bits(ip) & self.mask == bits(self.addr) & self.mask
     }
 }
 
 impl std::fmt::Display for Net {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.mask.leading_ones();
-        if n + self.mask.trailing_zeros() == 32 || self.mask == 0 {
+        let n = self.mask.count_ones() as u8;
+        if mask(self.addr.is_ipv6(), n) == self.mask {
             write!(f, "{}/{n}", self.addr)
         } else {
-            write!(f, "{}/{}", self.addr, Ipv4Addr::from(self.mask))
+            write!(f, "{}/{}", self.addr, from_bits(self.addr, self.mask))
         }
     }
 }
@@ -93,6 +103,18 @@ pub(crate) const ICMP_TYPES: [(&str, u8, u8); 27] = [
     ("ping", 8, 255), ("router-advertisement", 9, 255), ("router-solicitation", 10, 255), ("time-exceeded", 11, 255),
     ("ttl-exceeded", 11, 255), ("ttl-zero-during-transit", 11, 0), ("ttl-zero-during-reassembly", 11, 1),
     ("parameter-problem", 12, 255), ("timestamp-request", 13, 255), ("timestamp-reply", 14, 255), ("address-mask-request", 17, 255),
+];
+
+/// (name, type, code) for ICMPv6.
+pub(crate) const ICMP6_TYPES: [(&str, u8, u8); 28] = [
+    ("destination-unreachable", 1, 255), ("no-route", 1, 0), ("communication-prohibited", 1, 1), ("beyond-scope", 1, 2),
+    ("address-unreachable", 1, 3), ("port-unreachable", 1, 4), ("failed-policy", 1, 5), ("reject-route", 1, 6),
+    ("packet-too-big", 2, 255), ("time-exceeded", 3, 255), ("ttl-exceeded", 3, 255), ("ttl-zero-during-transit", 3, 0),
+    ("ttl-zero-during-reassembly", 3, 1), ("parameter-problem", 4, 255), ("bad-header", 4, 0), ("unknown-header-type", 4, 1),
+    ("unknown-option", 4, 2), ("echo-request", 128, 255), ("ping", 128, 255), ("echo-reply", 129, 255), ("pong", 129, 255),
+    ("router-solicitation", 133, 255), ("router-advertisement", 134, 255), ("neighbour-solicitation", 135, 255),
+    ("neighbor-solicitation", 135, 255), ("neighbour-advertisement", 136, 255), ("neighbor-advertisement", 136, 255),
+    ("redirect", 137, 255),
 ];
 
 /// A packet rate: `amount` per `unit` seconds.
@@ -159,24 +181,26 @@ pub enum PortSide {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Match {
     Tcp { sport: Option<Not<Ports>>, dport: Option<Not<Ports>>, flags: Option<Not<(u8, u8)>>, option: Option<Not<u8>> },
     Udp { sport: Option<Not<Ports>>, dport: Option<Not<Ports>> },
-    Icmp(Not<(u8, u8)>),
+    /// `icmp` or `icmp6` (true).
+    Icmp(bool, Not<(u8, u8)>),
     Multiport(PortSide, Not<Vec<Ports>>),
     Ct(CtMatch),
     Limit { rate: Rate, burst: u32 },
-    HashLimit { name: String, upto: bool, rate: Rate, burst: u32, mode: [bool; 4], srcmask: u8, dstmask: u8 },
+    HashLimit { name: String, upto: bool, rate: Rate, burst: u32, mode: [bool; 4], srcmask: Option<u8>, dstmask: Option<u8> },
     Recent { op: Not<RecentOp>, seconds: Option<u32>, hitcount: Option<u32>, rttl: bool, name: String, rsource: bool },
     ConnLimit { upto: bool, n: u32, mask: u8, saddr: bool },
-    IpRange { src: Option<Not<(Ipv4Addr, Ipv4Addr)>>, dst: Option<Not<(Ipv4Addr, Ipv4Addr)>> },
+    IpRange { src: Option<Not<(IpAddr, IpAddr)>>, dst: Option<Not<(IpAddr, IpAddr)>> },
     Mac(Not<MacAddr>),
     Mark(Not<(u32, u32)>),
     ConnMark(Not<(u32, u32)>),
     Comment(String),
     Length(Not<(u32, u32)>),
-    /// Less than / equal / greater than.
-    Ttl(std::cmp::Ordering, Not<u8>),
+    /// `ttl` or `hl` (true): less than / equal / greater than.
+    Ttl(bool, Ordering, Not<u8>),
     Tos(Not<(u8, u8)>),
     Dscp(Not<u8>),
     PktType(Not<PktType>),
@@ -190,6 +214,31 @@ pub enum Match {
     ConnBytes { range: Not<(u64, u64)>, dir: Option<Dir>, mode: u8 },
     TcpMss(Not<(u32, u32)>),
     RpFilter { loose: bool, invert: bool },
+    Set {
+        set: Not<SetRef>,
+        /// `--return-nomatch`
+        nomatch: bool,
+        /// `! --update-counters`
+        quiet: bool,
+        packets: Option<Not<(Ordering, u64)>>,
+        bytes: Option<Not<(Ordering, u64)>>,
+    },
+    U32(Not<U32>),
+    Bpf(Bpf),
+    Cgroup(Not<Cgroup>),
+    /// IPsec policy. There is no IPsec here, so only `--pol none` applies.
+    Policy { inbound: bool, none: bool, options: Vec<String> },
+    Socket { transparent: bool, nowildcard: bool },
+    PhysDev { pin: Option<Not<IfName>>, pout: Option<Not<IfName>>, is_in: Option<bool>, is_out: Option<bool>, bridged: Option<bool> },
+    /// The helper that announced this connection.
+    Helper(Not<String>),
+    Realm(Not<(u32, u32)>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cgroup {
+    Class(u32),
+    Path(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +251,13 @@ pub enum RejectWith {
     HostProhibited,
     AdminProhibited,
     TcpReset,
+    // ip6tables
+    NoRoute,
+    AdminProhibited6,
+    Addr6,
+    Port6,
+    PolicyFail,
+    RejectRoute,
 }
 
 impl RejectWith {
@@ -215,20 +271,52 @@ impl RejectWith {
         (RejectWith::AdminProhibited, "icmp-admin-prohibited", 13),
         (RejectWith::TcpReset, "tcp-reset", 255),
     ];
+    pub const ALL6: [(RejectWith, &'static str, u8); 7] = [
+        (RejectWith::NoRoute, "icmp6-no-route", 0),
+        (RejectWith::AdminProhibited6, "icmp6-adm-prohibited", 1),
+        (RejectWith::Addr6, "icmp6-addr-unreachable", 3),
+        (RejectWith::Port6, "icmp6-port-unreachable", 4),
+        (RejectWith::PolicyFail, "icmp6-policy-fail", 5),
+        (RejectWith::RejectRoute, "icmp6-reject-route", 6),
+        (RejectWith::TcpReset, "tcp-reset", 255),
+    ];
+    fn entry(self) -> (RejectWith, &'static str, u8) {
+        *Self::ALL.iter().chain(&Self::ALL6).find(|x| x.0 == self).unwrap()
+    }
     pub fn name(self) -> &'static str {
-        Self::ALL.iter().find(|x| x.0 == self).unwrap().1
+        self.entry().1
     }
     pub fn code(self) -> u8 {
-        Self::ALL.iter().find(|x| x.0 == self).unwrap().2
+        self.entry().2
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NatSpec {
-    pub ips: Option<(Ipv4Addr, Ipv4Addr)>,
+    pub ips: Option<(IpAddr, IpAddr)>,
     pub ports: Option<Ports>,
     pub random: bool,
     pub persistent: bool,
+}
+
+/// `-j CT`
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct CtSpec {
+    pub notrack: bool,
+    pub helper: Option<String>,
+    pub zone: Option<Zone>,
+    pub timeout: Option<String>,
+    /// `--ctevents` / `--expevents`: kept, but nobody listens here.
+    pub events: Option<String>,
+    pub expevents: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Zone {
+    /// None: the packet mark.
+    pub id: Option<u16>,
+    /// Only for the original (`--zone-orig`) or the reply direction.
+    pub only: Option<Dir>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -244,7 +332,8 @@ pub enum Target {
     Reject(RejectWith),
     Log { prefix: String, level: u8, options: Vec<String> },
     NfLog { prefix: String, group: u16 },
-    NfQueue { num: u16, bypass: bool },
+    /// `--queue-balance` spreads connections over num..=last.
+    NfQueue { num: u16, last: u16, bypass: bool },
     Snat(NatSpec),
     Dnat(NatSpec),
     Masquerade(NatSpec),
@@ -256,13 +345,22 @@ pub enum Target {
     ConnMarkRestore { nf: u32, ct: u32 },
     Tos { value: u8, mask: u8 },
     Dscp(u8),
-    /// Set / decrement / increment.
-    Ttl(std::cmp::Ordering, u8),
+    /// `TTL` or `HL` (true): set / decrement / increment.
+    Ttl(bool, Ordering, u8),
     /// None: clamp to the path MTU.
     TcpMss(Option<u16>),
-    /// `-j CT --notrack` or the older `-j NOTRACK`.
-    NoTrack { ct: bool },
+    Ct(CtSpec),
+    /// The older spelling of `-j CT --notrack`.
+    NoTrack,
     Trace,
+    /// Send a copy to another host on the link.
+    Tee { gateway: IpAddr, oif: Option<String> },
+    /// Priority for the queueing discipline (major:minor).
+    Classify(u16, u16),
+    TProxy { port: u16, ip: Option<IpAddr>, value: u32, mask: u32 },
+    Set { add: Option<SetRef>, del: Option<SetRef>, exist: bool, timeout: Option<u64> },
+    /// `--checksum-fill`: checksums are always right here.
+    Checksum,
 }
 
 impl Target {
@@ -292,11 +390,17 @@ impl Target {
             Target::ConnMarkSet { .. } | Target::ConnMarkSave { .. } | Target::ConnMarkRestore { .. } => "CONNMARK",
             Target::Tos { .. } => "TOS",
             Target::Dscp(_) => "DSCP",
-            Target::Ttl(..) => "TTL",
+            Target::Ttl(false, ..) => "TTL",
+            Target::Ttl(..) => "HL",
             Target::TcpMss(_) => "TCPMSS",
-            Target::NoTrack { ct: true } => "CT",
-            Target::NoTrack { .. } => "NOTRACK",
+            Target::Ct(_) => "CT",
+            Target::NoTrack => "NOTRACK",
             Target::Trace => "TRACE",
+            Target::Tee { .. } => "TEE",
+            Target::Classify(..) => "CLASSIFY",
+            Target::TProxy { .. } => "TPROXY",
+            Target::Set { .. } => "SET",
+            Target::Checksum => "CHECKSUM",
         }
     }
     /// The options after `-j NAME`, with a leading space.
@@ -306,13 +410,12 @@ impl Target {
             let port = n.ports.map(|(a, b)| if a == b { a.to_string() } else { format!("{a}-{b}") });
             match (n.ips, port) {
                 (Some((a, b)), p) => {
-                    let _ = write!(s, " {flag} {a}");
-                    if a != b {
-                        let _ = write!(s, "-{b}");
-                    }
-                    if let Some(p) = p {
-                        let _ = write!(s, ":{p}");
-                    }
+                    let ips = if a == b { a.to_string() } else { format!("{a}-{b}") };
+                    let _ = match p {
+                        Some(p) if a.is_ipv6() => write!(s, " {flag} [{ips}]:{p}"),
+                        Some(p) => write!(s, " {flag} {ips}:{p}"),
+                        None => write!(s, " {flag} {ips}"),
+                    };
                 }
                 (None, Some(p)) => {
                     let _ = write!(s, " {flag} {p}");
@@ -352,8 +455,9 @@ impl Target {
                 }
                 s
             }
-            Target::NfQueue { num, bypass } => {
-                format!(" --queue-num {num}{}", if *bypass { " --queue-bypass" } else { "" })
+            Target::NfQueue { num, last, bypass } => {
+                let q = if num == last { format!(" --queue-num {num}") } else { format!(" --queue-balance {num}:{last}") };
+                q + if *bypass { " --queue-bypass" } else { "" }
             }
             Target::Snat(n) => nat("--to-source", n),
             Target::Dnat(n) => {
@@ -371,17 +475,65 @@ impl Target {
             Target::ConnMarkRestore { nf, ct } => format!(" --restore-mark --nfmask {nf:#x} --ctmask {ct:#x}"),
             Target::Tos { value, mask } => format!(" --set-tos {value:#04x}/{mask:#04x}"),
             Target::Dscp(v) => format!(" --set-dscp {v:#04x}"),
-            Target::Ttl(op, n) => format!(
-                " --ttl-{} {n}",
+            Target::Ttl(v6, op, n) => format!(
+                " --{}-{} {n}",
+                if *v6 { "hl" } else { "ttl" },
                 match op {
-                    std::cmp::Ordering::Less => "dec",
-                    std::cmp::Ordering::Equal => "set",
-                    std::cmp::Ordering::Greater => "inc",
+                    Ordering::Less => "dec",
+                    Ordering::Equal => "set",
+                    Ordering::Greater => "inc",
                 }
             ),
             Target::TcpMss(Some(n)) => format!(" --set-mss {n}"),
             Target::TcpMss(None) => " --clamp-mss-to-pmtu".into(),
-            Target::NoTrack { ct: true } => " --notrack".into(),
+            Target::Ct(c) => {
+                let mut s = String::new();
+                if c.notrack {
+                    s.push_str(" --notrack");
+                }
+                let text = |s: &mut String, flag: &str, v: &Option<String>| {
+                    if let Some(v) = v {
+                        let _ = write!(s, " {flag} {}", quote(v));
+                    }
+                };
+                text(&mut s, "--helper", &c.helper);
+                text(&mut s, "--ctevents", &c.events);
+                text(&mut s, "--expevents", &c.expevents);
+                if let Some(z) = &c.zone {
+                    let flag = match z.only {
+                        None => "--zone",
+                        Some(Dir::Original) => "--zone-orig",
+                        Some(Dir::Reply) => "--zone-reply",
+                    };
+                    let _ = write!(s, " {flag} {}", z.id.map_or("mark".into(), |i| i.to_string()));
+                }
+                text(&mut s, "--timeout", &c.timeout);
+                s
+            }
+            Target::Tee { gateway, oif } => {
+                format!(" --gateway {gateway}{}", oif.as_ref().map(|o| format!(" --oif {o}")).unwrap_or_default())
+            }
+            Target::Classify(a, b) => format!(" --set-class {a:x}:{b:x}"),
+            Target::TProxy { port, ip, value, mask } => {
+                let ip = ip.map(|i| format!(" --on-ip {i}")).unwrap_or_default();
+                format!(" --on-port {port}{ip} --tproxy-mark {value:#x}/{mask:#x}")
+            }
+            Target::Set { add, del, exist, timeout } => {
+                let mut s = String::new();
+                for (flag, r) in [("--add-set", add), ("--del-set", del)] {
+                    if let Some(r) = r {
+                        let _ = write!(s, " {flag} {r}");
+                    }
+                }
+                if *exist {
+                    s.push_str(" --exist");
+                }
+                if let Some(t) = timeout {
+                    let _ = write!(s, " --timeout {t}");
+                }
+                s
+            }
+            Target::Checksum => " --checksum-fill".into(),
             _ => String::new(),
         }
     }
@@ -413,7 +565,7 @@ pub struct RuleSpec {
 pub struct IfName(pub String);
 
 impl IfName {
-    fn hit(&self, name: Option<&str>) -> bool {
+    pub(super) fn hit(&self, name: Option<&str>) -> bool {
         let name = name.unwrap_or("");
         match self.0.strip_suffix('+') {
             Some(p) => name.starts_with(p),
@@ -455,6 +607,7 @@ pub(crate) fn proto_arg(p: u8) -> String {
         47 => "gre".into(),
         50 => "esp".into(),
         51 => "ah".into(),
+        58 => "ipv6-icmp".into(),
         89 => "ospf".into(),
         112 => "vrrp".into(),
         132 => "sctp".into(),
@@ -487,12 +640,21 @@ fn mark_arg(v: u32, m: u32) -> String {
     }
 }
 
+fn order(o: Ordering) -> &'static str {
+    match o {
+        Ordering::Less => "lt",
+        Ordering::Equal => "eq",
+        Ordering::Greater => "gt",
+    }
+}
+
 impl Match {
     pub fn module(&self) -> &'static str {
         match self {
             Match::Tcp { .. } => "tcp",
             Match::Udp { .. } => "udp",
-            Match::Icmp(_) => "icmp",
+            Match::Icmp(false, _) => "icmp",
+            Match::Icmp(..) => "icmp6",
             Match::Multiport(..) => "multiport",
             Match::Ct(c) if c.legacy => "state",
             Match::Ct(_) => "conntrack",
@@ -506,7 +668,8 @@ impl Match {
             Match::ConnMark(_) => "connmark",
             Match::Comment(_) => "comment",
             Match::Length(_) => "length",
-            Match::Ttl(..) => "ttl",
+            Match::Ttl(false, ..) => "ttl",
+            Match::Ttl(..) => "hl",
             Match::Tos(_) => "tos",
             Match::Dscp(_) => "dscp",
             Match::PktType(_) => "pkttype",
@@ -519,6 +682,15 @@ impl Match {
             Match::ConnBytes { .. } => "connbytes",
             Match::TcpMss(_) => "tcpmss",
             Match::RpFilter { .. } => "rpfilter",
+            Match::Set { .. } => "set",
+            Match::U32(_) => "u32",
+            Match::Bpf(_) => "bpf",
+            Match::Cgroup(_) => "cgroup",
+            Match::Policy { .. } => "policy",
+            Match::Socket { .. } => "socket",
+            Match::PhysDev { .. } => "physdev",
+            Match::Helper(_) => "helper",
+            Match::Realm(_) => "realm",
         }
     }
 
@@ -543,13 +715,13 @@ impl Match {
                 opt!(sport, |p: &Ports| format!("--sport {}", ports(*p)));
                 opt!(dport, |p: &Ports| format!("--dport {}", ports(*p)));
             }
-            Match::Icmp(t) => {
+            Match::Icmp(v6, t) => {
                 let v = match t.v {
                     (255, _) => "any".into(),
                     (a, 255) => a.to_string(),
                     (a, b) => format!("{a}/{b}"),
                 };
-                let _ = write!(s, " {}--icmp-type {v}", t.bang());
+                let _ = write!(s, " {}--{} {v}", t.bang(), if *v6 { "icmpv6-type" } else { "icmp-type" });
             }
             Match::Multiport(side, l) => {
                 let f = match side {
@@ -586,11 +758,10 @@ impl Match {
                     let _ = write!(s, " --hashlimit-mode {}", m.join(","));
                 }
                 let _ = write!(s, " --hashlimit-name {}", quote(name));
-                if *srcmask != 32 {
-                    let _ = write!(s, " --hashlimit-srcmask {srcmask}");
-                }
-                if *dstmask != 32 {
-                    let _ = write!(s, " --hashlimit-dstmask {dstmask}");
+                for (flag, m) in [("src", srcmask), ("dst", dstmask)] {
+                    if let Some(m) = m {
+                        let _ = write!(s, " --hashlimit-{flag}mask {m}");
+                    }
                 }
             }
             Match::Recent { op, seconds, hitcount, rttl, name, rsource } => {
@@ -621,8 +792,8 @@ impl Match {
                 );
             }
             Match::IpRange { src, dst } => {
-                opt!(src, |r: &(Ipv4Addr, Ipv4Addr)| format!("--src-range {}-{}", r.0, r.1));
-                opt!(dst, |r: &(Ipv4Addr, Ipv4Addr)| format!("--dst-range {}-{}", r.0, r.1));
+                opt!(src, |r: &(IpAddr, IpAddr)| format!("--src-range {}-{}", r.0, r.1));
+                opt!(dst, |r: &(IpAddr, IpAddr)| format!("--dst-range {}-{}", r.0, r.1));
             }
             Match::Mac(m) => {
                 let _ = write!(s, " {}--mac-source {}", m.bang(), m.v);
@@ -636,13 +807,9 @@ impl Match {
             Match::Length(l) => {
                 let _ = write!(s, " {}--length {}", l.bang(), range32(l.v.0, l.v.1));
             }
-            Match::Ttl(op, v) => {
-                let o = match op {
-                    std::cmp::Ordering::Less => "lt",
-                    std::cmp::Ordering::Equal => "eq",
-                    std::cmp::Ordering::Greater => "gt",
-                };
-                let _ = write!(s, " {}--ttl-{o} {}", v.bang(), v.v);
+            Match::Ttl(v6, op, v) => {
+                let name = if *v6 { "hl" } else { "ttl" };
+                let _ = write!(s, " {}--{name}-{} {}", v.bang(), order(*op), v.v);
             }
             Match::Tos(t) => {
                 let _ = write!(s, " {}--tos {:#04x}/{:#04x}", t.bang(), t.v.0, t.v.1);
@@ -728,14 +895,66 @@ impl Match {
                     s.push_str(" --invert");
                 }
             }
+            Match::Set { set, nomatch, quiet, packets, bytes } => {
+                let _ = write!(s, " {}--match-set {}", set.bang(), set.v);
+                if *nomatch {
+                    s.push_str(" --return-nomatch");
+                }
+                if *quiet {
+                    s.push_str(" ! --update-counters");
+                }
+                for (n, c) in [("packets", packets), ("bytes", bytes)] {
+                    opt!(c, |c: &(Ordering, u64)| format!("--{n}-{} {}", order(c.0), c.1));
+                }
+            }
+            Match::U32(u) => {
+                let _ = write!(s, " {}--u32 {}", u.bang(), quote(&u.v.text));
+            }
+            Match::Bpf(b) => {
+                let _ = write!(s, " --bytecode {}", quote(&b.text));
+            }
+            Match::Cgroup(c) => {
+                let _ = match &c.v {
+                    Cgroup::Class(n) => write!(s, " {}--cgroup {n}", c.bang()),
+                    Cgroup::Path(p) => write!(s, " {}--path {}", c.bang(), quote(p)),
+                };
+            }
+            Match::Policy { inbound, none, options } => {
+                let _ = write!(s, " --dir {} --pol {}", if *inbound { "in" } else { "out" }, if *none { "none" } else { "ipsec" });
+                for o in options {
+                    let _ = write!(s, " {o}");
+                }
+            }
+            Match::Socket { transparent, nowildcard } => {
+                for (on, n) in [(transparent, "transparent"), (nowildcard, "nowildcard")] {
+                    if *on {
+                        let _ = write!(s, " --{n}");
+                    }
+                }
+            }
+            Match::PhysDev { pin, pout, is_in, is_out, bridged } => {
+                opt!(pin, |n: &IfName| format!("--physdev-in {}", n.0));
+                opt!(pout, |n: &IfName| format!("--physdev-out {}", n.0));
+                for (v, n) in [(is_in, "is-in"), (is_out, "is-out"), (bridged, "is-bridged")] {
+                    if let Some(v) = v {
+                        let _ = write!(s, " {}--physdev-{n}", if *v { "" } else { "! " });
+                    }
+                }
+            }
+            Match::Helper(h) => {
+                let _ = write!(s, " {}--helper {}", h.bang(), quote(&h.v));
+            }
+            Match::Realm(r) => {
+                let _ = write!(s, " {}--realm {}", r.bang(), mark_arg(r.v.0, r.v.1));
+            }
         }
         s
     }
 
     /// Ok, or what the packet has instead.
-    fn eval(&self, skb: &Skb, env: &NfEnv, rt: &mut NfRuntime, st: &mut RuleState) -> Result<(), String> {
+    fn eval(&self, skb: &Skb, env: &NfEnv, rt: &mut NfRuntime, sets: &mut IpSets, st: &mut RuleState) -> Result<(), String> {
         let p = &skb.p;
-        let pair = tcp_udp_ports(p);
+        let pair = p.ports();
         let port = |side: &Option<Not<Ports>>, dst: bool| -> Result<(), String> {
             let Some(n) = side else { return Ok(()) };
             let name = if dst { "--dport" } else { "--sport" };
@@ -746,7 +965,7 @@ impl Match {
         let check = |ok: bool, why: &dyn Fn() -> String| if ok { Ok(()) } else { Err(why()) };
         match self {
             Match::Tcp { sport, dport, flags, option } => {
-                let Some(IpPayload::Tcp(t)) = p.l4() else { return Err("TCPヘッダがない".into()) };
+                let Some(t) = p.tcp() else { return Err("TCPヘッダがない".into()) };
                 port(sport, false)?;
                 port(dport, true)?;
                 if let Some(f) = flags {
@@ -759,14 +978,14 @@ impl Match {
                 Ok(())
             }
             Match::Udp { sport, dport } => {
-                if !matches!(p.l4(), Some(IpPayload::Udp(_))) {
+                if p.udp().is_none() {
                     return Err("UDPヘッダがない".into());
                 }
                 port(sport, false)?;
                 port(dport, true)
             }
-            Match::Icmp(n) => {
-                let Some((ty, code)) = icmp_type(p) else { return Err("ICMPヘッダがない".into()) };
+            Match::Icmp(v6, n) => {
+                let Some((ty, code)) = p.icmp_type().filter(|_| *v6 == p.is_v6()) else { return Err("ICMPヘッダがない".into()) };
                 let hit = n.v.0 == 255 || (n.v.0 == ty && (n.v.1 == 255 || n.v.1 == code));
                 check(n.ok(hit), &|| format!("--icmp-type: パケットは {ty}/{code}"))
             }
@@ -816,7 +1035,7 @@ impl Match {
                     }
                 }
                 if let Some(n) = &c.status {
-                    let have = if e.seen_reply { 4 } else { 0 } | if e.assured { 8 } else { 0 } | if e.confirmed { 16 } else { 0 };
+                    let have = if e.master.is_some() { 2 } else { 0 } | if e.seen_reply { 4 } else { 0 } | if e.assured { 8 } else { 0 } | if e.confirmed { 16 } else { 0 };
                     let have = if have == 0 { 1 } else { have };
                     check(n.ok(n.v & have != 0), &|| format!("--ctstatus: 接続は {}", names(have, &CT_STATUS)))?;
                 }
@@ -835,12 +1054,13 @@ impl Match {
             }
             Match::HashLimit { name, upto, rate, burst, mode, srcmask, dstmask } => {
                 let (s, d) = pair.unwrap_or_default();
-                let on = |i: usize, v: u32| if mode[i] { v } else { 0 };
+                let on = |i: usize, v: u128| if mode[i] { v } else { 0 };
+                let v6 = p.is_v6();
                 let key = [
-                    on(0, u32::from(p.src) & crate::addr::prefix_mask(*srcmask)),
-                    on(1, u32::from(s)),
-                    on(2, u32::from(p.dst) & crate::addr::prefix_mask(*dstmask)),
-                    on(3, u32::from(d)),
+                    on(0, bits(p.src()) & mask(v6, srcmask.unwrap_or(128))),
+                    on(1, s.into()),
+                    on(2, bits(p.dst()) & mask(v6, dstmask.unwrap_or(128))),
+                    on(3, d.into()),
                 ];
                 let mut fresh = false;
                 let b = rt.hashlimit.entry((name.clone(), key)).or_insert_with(|| {
@@ -853,12 +1073,12 @@ impl Match {
                 })
             }
             Match::Recent { op, seconds, hitcount, rttl, name, rsource } => {
-                let ip = if *rsource { p.src } else { p.dst };
+                let ip = if *rsource { p.src() } else { p.dst() };
                 let list = rt.recent.entry(name.clone()).or_default();
                 let hit = match op.v {
                     RecentOp::Set => {
                         let e = list.entry(ip).or_default();
-                        e.ttl = p.ttl;
+                        e.ttl = p.ttl();
                         e.stamps.push_back(env.now);
                         while e.stamps.len() > 20 {
                             e.stamps.pop_front();
@@ -866,7 +1086,7 @@ impl Match {
                         true
                     }
                     RecentOp::Remove => list.remove(&ip).is_some(),
-                    RecentOp::Rcheck | RecentOp::Update => match list.get_mut(&ip).filter(|e| !*rttl || e.ttl == p.ttl) {
+                    RecentOp::Rcheck | RecentOp::Update => match list.get_mut(&ip).filter(|e| !*rttl || e.ttl == p.ttl()) {
                         None => false,
                         Some(e) => {
                             let since = seconds.map_or(0, |s| env.now.saturating_sub(u64::from(s) * SEC));
@@ -874,7 +1094,7 @@ impl Match {
                             let hit = hits >= hitcount.unwrap_or(1).max(1);
                             if hit && op.v == RecentOp::Update {
                                 e.stamps.push_back(env.now);
-                                e.ttl = p.ttl;
+                                e.ttl = p.ttl();
                                 while e.stamps.len() > 20 {
                                     e.stamps.pop_front();
                                 }
@@ -885,22 +1105,20 @@ impl Match {
                 };
                 check(op.ok(hit), &|| format!("recent {name}: {ip} は条件に合わない"))
             }
-            Match::ConnLimit { upto, n, mask, saddr } => {
-                let m = crate::addr::prefix_mask(*mask);
-                let of = |ip: Ipv4Addr| u32::from(ip) & m;
-                let me = if *saddr { p.src } else { p.dst };
+            Match::ConnLimit { upto, n, mask: width, saddr } => {
+                let net = Net { addr: if *saddr { p.src() } else { p.dst() }, mask: mask(p.is_v6(), *width) };
                 let mine = skb.ct.map(|c| c.0);
                 let others = rt.ct.confirmed().filter(|e| {
                     use super::conntrack::TcpCt;
                     Some(e.id) != mine
                         && !matches!(e.tcp, TcpCt::TimeWait | TcpCt::Close)
-                        && of(if *saddr { e.orig.src.0 } else { e.orig.dst.0 }) == of(me)
+                        && net.contains(if *saddr { e.orig.src.0 } else { e.orig.dst.0 })
                 });
                 let count = others.count() as u32 + 1;
                 check((count <= *n) == *upto, &|| format!("connlimit: 現在 {count} 接続"))
             }
             Match::IpRange { src, dst } => {
-                for (r, ip) in [(src, p.src), (dst, p.dst)] {
+                for (r, ip) in [(src, p.src()), (dst, p.dst())] {
                     if let Some(n) = r {
                         check(n.ok(n.v.0 <= ip && ip <= n.v.1), &|| format!("iprange: パケットは {ip}"))?;
                     }
@@ -923,12 +1141,12 @@ impl Match {
                 let n = p.total_len() as u32;
                 check(l.ok(l.v.0 <= n && n <= l.v.1), &|| format!("--length: パケットは {n}"))
             }
-            Match::Ttl(op, v) => check(v.ok(p.ttl.cmp(&v.v) == *op), &|| format!("ttl: パケットは {}", p.ttl)),
+            Match::Ttl(_, op, v) => check(v.ok(p.ttl().cmp(&v.v) == *op), &|| format!("TTL: パケットは {}", p.ttl())),
             Match::Tos(t) => {
-                let tos = p.dscp << 2;
+                let tos = p.dscp() << 2;
                 check(t.ok(tos & t.v.1 == t.v.0), &|| format!("--tos: パケットは {tos:#04x}"))
             }
-            Match::Dscp(d) => check(d.ok(p.dscp == d.v), &|| format!("--dscp: パケットは {:#04x}", p.dscp)),
+            Match::Dscp(d) => check(d.ok(p.dscp() == d.v), &|| format!("--dscp: パケットは {:#04x}", p.dscp())),
             Match::PktType(t) => check(t.ok(skb.pkttype == t.v), &|| format!("--pkt-type: パケットは {}", skb.pkttype.name())),
             Match::AddrType { src, dst, limit_in, limit_out } => {
                 let limit = match (limit_in, limit_out) {
@@ -936,7 +1154,7 @@ impl Match {
                     (_, true) => skb.oif.as_deref(),
                     _ => None,
                 };
-                for (r, ip, name) in [(src, p.src, "--src-type"), (dst, p.dst, "--dst-type")] {
+                for (r, ip, name) in [(src, p.src(), "--src-type"), (dst, p.dst(), "--dst-type")] {
                     if let Some(n) = r {
                         let t = env.addr_type(ip, limit);
                         check(n.ok(n.v & (1 << t) != 0), &|| format!("{name}: {ip} は {}", ADDR_TYPES[t]))?;
@@ -1002,38 +1220,80 @@ impl Match {
                 check(range.ok(range.v.0 <= v && v <= range.v.1), &|| format!("connbytes: 現在 {v}"))
             }
             Match::TcpMss(m) => {
-                let mss = match p.l4() {
-                    Some(IpPayload::Tcp(t)) => t.mss,
-                    _ => None,
-                };
-                let Some(v) = mss else { return Err("MSSオプションがない".into()) };
+                let Some(v) = p.tcp().and_then(|t| t.mss) else { return Err("MSSオプションがない".into()) };
                 check(m.ok(m.v.0 <= u32::from(v) && u32::from(v) <= m.v.1), &|| format!("--mss: パケットは {v}"))
             }
             Match::RpFilter { loose, invert } => {
                 let ok = if *loose { skb.rpf.1 } else { skb.rpf.0 };
                 check(ok != *invert, &|| format!("rpfilter: 逆方向の経路検査は{}", if ok { "合格" } else { "不合格" }))
             }
+            Match::Set { set, nomatch, quiet, packets, bytes } => {
+                let meta = skb.meta(env.now);
+                let hit = sets.lookup(&set.v, p, &meta);
+                let mut ok = false;
+                if let Some((i, e)) = hit {
+                    let s = &mut sets.sets[i];
+                    let counters = s.counters;
+                    let e = &mut s.entries[e];
+                    ok = e.nomatch == *nomatch;
+                    if ok && counters {
+                        for (c, v) in [(packets, e.pkts), (bytes, e.bytes)] {
+                            if let Some(c) = c {
+                                ok &= c.ok(v.cmp(&c.v.1) == c.v.0);
+                            }
+                        }
+                        if !*quiet {
+                            e.pkts += 1;
+                            e.bytes += p.total_len() as u64;
+                        }
+                    }
+                }
+                check(set.ok(ok), &|| format!("ipset {}: {}", set.v.name, if ok { "含まれている" } else { "含まれていない" }))
+            }
+            Match::U32(u) => check(u.ok(u.v.eval(&p.encode())), &|| "u32: 条件に合わない".into()),
+            Match::Bpf(b) => check(b.eval(&p.encode()), &|| "bpf: プログラムが 0 を返した".into()),
+            Match::Cgroup(c) => {
+                if !skb.local {
+                    return Err("cgroup: 自分のプロセスのパケットではない".into());
+                }
+                let hit = match &c.v {
+                    Cgroup::Class(n) => *n == 0,
+                    Cgroup::Path(p) => p.trim_matches('/').is_empty(),
+                };
+                check(c.ok(hit), &|| "cgroup: プロセスはルートの cgroup (classid 0) にいる".into())
+            }
+            Match::Policy { none, .. } => check(*none, &|| "policy: このパケットは IPsec を通っていない".into()),
+            Match::Socket { transparent, nowildcard } => match env.socket {
+                // (the services listen on every address)
+                None if *nowildcard && !*transparent && pair.is_some_and(|(_, d)| env.listen.contains(&(p.proto(), d))) => Ok(()),
+                None => Err("socket: このパケットを受け取る接続中のソケットがない".into()),
+                Some(t) => check(t || !*transparent, &|| "socket: ソケットは透過 (IP_TRANSPARENT) ではない".into()),
+            },
+            Match::PhysDev { pin, pout, is_in, is_out, bridged } => {
+                let dev = skb.physin.as_deref();
+                if let Some(n) = pin {
+                    check(n.ok(n.v.hit(dev)), &|| format!("--physdev-in: 入力ポートは {}", dev.unwrap_or("なし")))?;
+                }
+                if let Some(n) = pout {
+                    check(n.ok(false), &|| "--physdev-out: ブリッジのポートからは出ない".into())?;
+                }
+                for (want, have, n) in [(is_in, dev.is_some(), "is-in"), (is_out, false, "is-out"), (bridged, false, "is-bridged")] {
+                    if let Some(w) = want {
+                        check(*w == have, &|| format!("--physdev-{n}: 条件に合わない"))?;
+                    }
+                }
+                Ok(())
+            }
+            Match::Helper(h) => {
+                let Some(e) = skb.ct.and_then(|(id, _)| rt.ct.entries.get(&id)) else {
+                    return Err("conntrack エントリがない".into());
+                };
+                let name = e.master.map(|m| m.1);
+                let hit = name.is_some_and(|n| h.v.is_empty() || n == h.v);
+                check(name.is_some() && h.ok(hit), &|| format!("helper: {}", name.unwrap_or("ヘルパーが予約した接続ではない")))
+            }
+            Match::Realm(r) => check(r.ok(r.v.0 == 0), &|| "realm: 経路の realm は 0".into()),
         }
-    }
-}
-
-pub(crate) fn tcp_udp_ports(p: &Ipv4Packet) -> Option<(u16, u16)> {
-    match p.l4()? {
-        IpPayload::Tcp(t) => Some((t.src_port, t.dst_port)),
-        IpPayload::Udp(u) => Some((u.src_port, u.dst_port)),
-        _ => None,
-    }
-}
-
-pub(crate) fn icmp_type(p: &Ipv4Packet) -> Option<(u8, u8)> {
-    match p.l4()? {
-        IpPayload::Icmp(i) => Some(match i {
-            IcmpPacket::EchoRequest { .. } => (8, 0),
-            IcmpPacket::EchoReply { .. } => (0, 0),
-            IcmpPacket::DestUnreachable { code, .. } => (3, *code),
-            IcmpPacket::TimeExceeded { .. } => (11, 0),
-        }),
-        _ => None,
     }
 }
 
@@ -1041,11 +1301,25 @@ impl RuleSpec {
     pub fn needs_conntrack(&self) -> bool {
         matches!(
             self.target,
-            Target::ConnMarkSet { .. } | Target::ConnMarkSave { .. } | Target::ConnMarkRestore { .. } | Target::NoTrack { .. }
+            Target::ConnMarkSet { .. } | Target::ConnMarkSave { .. } | Target::ConnMarkRestore { .. } | Target::NoTrack | Target::Ct(_)
         ) || self
             .matches
             .iter()
-            .any(|m| matches!(m, Match::Ct(_) | Match::ConnLimit { .. } | Match::ConnMark(_) | Match::ConnBytes { .. }))
+            .any(|m| matches!(m, Match::Ct(_) | Match::ConnLimit { .. } | Match::ConnMark(_) | Match::ConnBytes { .. } | Match::Helper(_)))
+    }
+
+    /// The sets this rule names.
+    pub fn sets(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = Vec::new();
+        for m in &self.matches {
+            if let Match::Set { set, .. } = m {
+                v.push(&set.v.name);
+            }
+        }
+        if let Target::Set { add, del, .. } = &self.target {
+            v.extend([add, del].into_iter().flatten().map(|r| r.name.as_str()));
+        }
+        v
     }
 
     /// Everything after the chain name, as `iptables-save` writes it.
@@ -1097,7 +1371,7 @@ impl RuleSpec {
                 Match::Multiport(..) => format!("multiport {}", a.replace("--", "")),
                 Match::Comment(c) => format!("/* {c} */"),
                 Match::Ct(_) => a.replace("--", ""),
-                Match::Icmp(_) => a.replace("--icmp-type ", "icmptype "),
+                Match::Icmp(..) => a.replace("--icmp-type ", "icmptype ").replace("--icmpv6-type ", "ipv6-icmptype "),
                 _ => format!("{} {}", m.module(), a.replace("--", "")),
             };
             let _ = write!(s, "{} ", text.trim());
@@ -1114,16 +1388,16 @@ impl RuleSpec {
 
 impl Rule {
     /// Does the packet match? Err: the first condition that failed.
-    pub(crate) fn eval(&mut self, skb: &Skb, env: &NfEnv, rt: &mut NfRuntime) -> Result<(), String> {
+    pub(crate) fn eval(&mut self, skb: &Skb, env: &NfEnv, rt: &mut NfRuntime, sets: &mut IpSets) -> Result<(), String> {
         let (r, p) = (&self.spec, &skb.p);
         if let Some(n) = &r.src {
-            if !n.ok(n.v.contains(p.src)) {
-                return Err(format!("-s: パケットは {}", p.src));
+            if !n.ok(n.v.contains(p.src())) {
+                return Err(format!("-s: パケットは {}", p.src()));
             }
         }
         if let Some(n) = &r.dst {
-            if !n.ok(n.v.contains(p.dst)) {
-                return Err(format!("-d: パケットは {}", p.dst));
+            if !n.ok(n.v.contains(p.dst())) {
+                return Err(format!("-d: パケットは {}", p.dst()));
             }
         }
         if let Some(n) = &r.iif {
@@ -1137,19 +1411,19 @@ impl Rule {
             }
         }
         if let Some(n) = &r.proto {
-            let v = p.payload.proto();
+            let v = p.proto();
             if !n.ok(n.v == v) {
                 return Err(format!("-p: パケットは {}", proto_arg(v)));
             }
         }
         if let Some(neg) = r.frag {
-            let later = matches!(&p.payload, IpPayload::Fragment(f) if f.offset > 0);
+            let later = p.later_fragment();
             if later == neg {
                 return Err("-f: フラグメントの条件に合わない".into());
             }
         }
         for m in &self.spec.matches {
-            m.eval(skb, env, rt, &mut self.st)?;
+            m.eval(skb, env, rt, sets, &mut self.st)?;
         }
         Ok(())
     }

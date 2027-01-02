@@ -2,18 +2,18 @@
 
 use netsim_core::netfilter::parse::{iptables, script, split};
 use netsim_core::netfilter::sim::{SimPacket, SimProto};
-use netsim_core::netfilter::{CtInfo, Hook, Netfilter, Verdict};
+use netsim_core::netfilter::{CtInfo, Hook, Host, Netfilter, Verdict};
 use netsim_core::network::Network;
 use netsim_core::packet::TcpFlags;
 use netsim_core::{presets, SEC};
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
 fn run(n: &mut Network, secs: u64) {
     let t = n.rt.now + secs * SEC;
     n.advance_to(t);
 }
 
-fn ip(s: &str) -> Ipv4Addr {
+fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
 
@@ -343,15 +343,15 @@ fn fragments_are_tracked() {
 
 #[test]
 fn scripts() {
-    let base = Netfilter::default();
+    let base = Host::default();
     let s = script(&base, presets::IPTABLES_SAMPLE);
     assert_eq!(s.errors().count(), 0, "{:#?}", s.errors().collect::<Vec<_>>());
-    assert_eq!(s.forwarding, Some(true));
-    assert!(s.rules.rule_count() > 10);
-    let s = script(&base, "X=eth0\niptables -A INPUT \\\n  -i ${X} -j DROP\niptables -A INPUT -j OOPS\nrm -rf /\n");
+    assert!(s.host.forwarding);
+    assert!(s.host.v4.rule_count() > 10);
+    let s = script(&base, "X=eth0\niptables -A INPUT \\\n  -i ${X} -j DROP\niptables -A INPUT -j OOPS\nreboot\n");
     let e: Vec<usize> = s.errors().map(|l| l.line).collect();
     assert_eq!(e, [4, 5]);
-    assert_eq!(s.rules.rule_count(), 1);
+    assert_eq!(s.host.v4.rule_count(), 1);
     let s = script(&base, "*filter\n:INPUT DROP [0:0]\n-A INPUT -j ACCEPT\nCOMMIT\n");
     assert_eq!(s.errors().count(), 0);
     let s = script(&base, "*filter\n:INPUT DROP [0:0]\n-A INPUT -j WHAT\nCOMMIT\n");
@@ -379,8 +379,8 @@ fn simulation_agrees_with_the_network() {
     let mut n = presets::build("iptables");
     let fw = n.device_by_name("FW").unwrap();
     let node = n.ip_mut(fw).unwrap();
-    let rules = node.netfilter.clone();
-    let go = |p: &SimPacket| node.nf_simulate(&rules, true, p, 0, false);
+    let rules = node.firewall();
+    let go = |p: &SimPacket| node.nf_simulate(&rules, p, 0, false).unwrap();
 
     let r = go(&sim(Some("Gi0/0"), "203.0.113.50", "203.0.113.1", 80));
     assert!(r.works(), "{}", r.summary);
@@ -405,10 +405,11 @@ fn simulation_agrees_with_the_network() {
     assert!(r.packet.before.contains("203.0.113.1:50000"));
     let r = go(&sim(None, "0.0.0.0", "192.168.10.1", 23));
     assert!(r.works(), "{}", r.summary);
-    assert!(!node.nf_simulate(&rules, false, &sim(Some("Gi0/1"), "192.168.10.11", "203.0.113.80", 80), 0, false).works());
+    let off = Host { forwarding: false, ..rules.clone() };
+    assert!(!node.nf_simulate(&off, &sim(Some("Gi0/1"), "192.168.10.11", "203.0.113.80", 80), 0, false).unwrap().works());
 
     // nothing above left a trace on the device
-    assert_eq!(node.netfilter.save(None, true), rules.save(None, true));
+    assert_eq!(node.netfilter.save(None, true), rules.v4.save(None, true));
     assert!(node.rt.nf.ct.is_empty());
 }
 
