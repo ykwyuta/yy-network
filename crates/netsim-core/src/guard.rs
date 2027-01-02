@@ -76,6 +76,8 @@ pub struct PortGuard {
     pub violation: Violation,
     /// DHCP servers and routers are behind this port.
     pub trusted: bool,
+    /// Priority given to everything that comes in here.
+    pub dscp: Option<u8>,
     pub bpdu_guard: bool,
     pub root_guard: bool,
     /// Broadcast and multicast frames per second (0: no limit).
@@ -175,7 +177,7 @@ pub struct GuardRuntime {
 
 static PLAIN: PortGuard = PortGuard {
     dot1x: false, mab: false, guest_vlan: None, fail_vlan: None, critical_vlan: None, max_macs: 0, sticky: false, macs: vec![], violation: Violation::Shutdown,
-    trusted: false, bpdu_guard: false, root_guard: false, storm_pps: 0, storm_shutdown: false, isolated: false, voice_vlan: None, no_poe: false,
+    trusted: false, dscp: None, bpdu_guard: false, root_guard: false, storm_pps: 0, storm_shutdown: false, isolated: false, voice_vlan: None, no_poe: false,
 };
 
 impl Guard {

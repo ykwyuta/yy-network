@@ -225,6 +225,8 @@ pub struct Port {
     pub fault: Option<Fault>,
     #[serde(skip)]
     pub link: Option<LinkId>,
+    #[serde(skip)]
+    pub count: crate::manage::Counters,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -279,6 +281,9 @@ pub struct Device {
     /// A magic packet switches it on again.
     #[serde(default)]
     pub wake_on_lan: bool,
+    /// Send important packets first.
+    #[serde(default)]
+    pub qos: bool,
     /// Needs power from the cable and gets none.
     #[serde(skip)]
     pub starved: bool,
@@ -342,6 +347,7 @@ impl Device {
                 kind: PortKind::Cable,
                 fault: None,
                 link: None,
+                count: Default::default(),
             })
             .collect();
         if dtype == DeviceType::VpnGateway {
@@ -433,6 +439,7 @@ impl Device {
                     let mut i = L3Iface::svi(1, MacAddr::generate(id, 0));
                     i.dhcp_client = true;
                     node.ifaces.push(i);
+                    node.voice.phone = true;
                 }
                 DeviceType::Laptop | DeviceType::Smartphone => {
                     for (i, p) in ports.iter().enumerate() {
@@ -450,6 +457,11 @@ impl Device {
                     node.ifaces.push(L3Iface::physical(&ports[0].name, 0, ports[0].mac));
                     node.services = Services { telnet: true, ..Default::default() };
                     node.radius.enabled = dtype == DeviceType::RadiusServer;
+                    node.voice.pbx = dtype == DeviceType::Pbx;
+                    if dtype == DeviceType::MonitorServer {
+                        (node.manage.syslog_server, node.manage.ntp_server) = (true, true);
+                        node.manage.community = "public".into();
+                    }
                 }
             }
             node
@@ -464,6 +476,7 @@ impl Device {
             off: false,
             wake_on_lan: false,
             starved: false,
+            qos: dtype == DeviceType::IpPhone,
         }
     }
 
@@ -494,7 +507,7 @@ impl Device {
         let i = self.ports.len();
         let name = self.dtype.port_name(i);
         let mac = MacAddr::generate(self.id, i as u32 + 1);
-        self.ports.push(Port { name: name.clone(), mac, enabled: true, kind: PortKind::Cable, fault: None, link: None });
+        self.ports.push(Port { name: name.clone(), mac, enabled: true, kind: PortKind::Cable, fault: None, link: None, count: Default::default() });
         if let Some(sw) = &mut self.switch {
             sw.modes.push(Default::default());
             sw.stp.ports.push(Default::default());
@@ -597,6 +610,13 @@ impl Device {
             return;
         }
         let mut frame = frame;
+        if let Some(v) = self.switch.as_ref().and_then(|s| s.guard.port(port).dscp) {
+            match &mut frame.payload {
+                EtherPayload::Ipv4(p) => p.dscp = v,
+                EtherPayload::Ipv6(p) => p.dscp = v,
+                _ => {}
+            }
+        }
         if self.ips.is_some() {
             let Some(f) = self.ips_receive(ctx, port, frame) else { return self.flush_ip(ctx) };
             frame = f;
@@ -641,6 +661,7 @@ impl Device {
         self.wifi_tick(ctx);
         self.guard_tick(ctx);
         self.lldp_tick(ctx);
+        self.manage_tick(ctx);
         let names = self.port_names();
         let up = self.switch_up(ctx);
         let macs = self.port_macs();
@@ -660,6 +681,7 @@ impl Device {
         }
         for p in &mut self.ports {
             p.fault = None;
+            p.count = Default::default();
         }
         self.lldp = crate::lldp::Lldp::new(self.lldp.enabled);
         if let Some(s) = &mut self.dot1x {
@@ -669,6 +691,7 @@ impl Device {
             sw.mac_table.clear();
             sw.stp_rt = Default::default();
             sw.guard.rt = Default::default();
+            sw.snooping = Default::default();
         }
         if let Some(a) = &mut self.ap {
             a.rt = Default::default();

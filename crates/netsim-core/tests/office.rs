@@ -271,3 +271,196 @@ fn hosts_make_their_own_ipv6_address() {
     assert!(ok(&mut n, pc, "2001:db8:10::1"), "{}", dump(&n));
     let _ = SEC;
 }
+
+#[test]
+fn one_dhcp_server_for_all_networks() {
+    let (mut n, core, sw, srv) = campus();
+    n.ip_mut(core).unwrap().dhcp_pools.clear();
+    for i in 1..4 {
+        n.ip_mut(core).unwrap().ifaces[i].dhcp_relay = vec!["10.0.1.11".parse().unwrap()];
+    }
+    let (a, b) = (host(&mut n, DeviceType::Pc, "PC A", "", ""), host(&mut n, DeviceType::Printer, "PRN", "", ""));
+    let fixed = n.devices[&b].ports[0].mac;
+    for (i, d) in [a, b].into_iter().enumerate() {
+        n.connect((d, 0), (sw, i)).unwrap();
+        n.devices.get_mut(&sw).unwrap().switch.as_mut().unwrap().modes[i] = PortMode::Access { vlan: 10 };
+    }
+    let squatter = host(&mut n, DeviceType::Pc, "SQUATTER", "10.0.10.100/24", "10.0.10.1");
+    n.connect((squatter, 0), (sw, 2)).unwrap();
+    n.devices.get_mut(&sw).unwrap().switch.as_mut().unwrap().modes[2] = PortMode::Access { vlan: 10 };
+    let ip = n.ip_mut(srv).unwrap();
+    ip.dhcp_pools.push(DhcpPool {
+        subnet: "10.0.10.0/24".parse().ok(), start: "10.0.10.100".parse().unwrap(), end: "10.0.10.120".parse().unwrap(), dns: "10.0.1.11".parse().ok(), lease_secs: 20,
+        reserved: vec![(fixed, "10.0.10.50".parse().unwrap())], excluded: vec!["10.0.10.101".parse().unwrap()], domain: "corp.example".into(), register_dns: true, ..Default::default()
+    });
+    ip.services.dns = true;
+    ip.dns_zones = vec!["corp.example".into()];
+    n.start_dhcp_clients();
+    run(&mut n, 8000);
+    // .100 is taken, .101 is not to be used
+    assert_eq!(addr_of(&mut n, a), "10.0.10.102", "{}", dump(&n));
+    assert_eq!(addr_of(&mut n, b), "10.0.10.50");
+    assert!(logged(&n, "%DUPADDR"));
+    // names: short ones belong to the domain from DHCP
+    assert!(ok(&mut n, a, "prn"), "{}", dump(&n));
+    // the lease goes on as long as the server answers
+    run(&mut n, 60_000);
+    assert_eq!(addr_of(&mut n, a), "10.0.10.102");
+    assert!(logged(&n, "の貸出を更新"));
+    n.switch_power(srv, false);
+    run(&mut n, 30_000);
+    assert_eq!(addr_of(&mut n, a), "");
+}
+
+#[test]
+fn updates_reach_another_dns_server_if_it_allows_them() {
+    for allowed in [true, false] {
+        let (mut n, core, sw, srv) = campus();
+        let ip = n.ip_mut(srv).unwrap();
+        (ip.services.dns, ip.dns_zones, ip.dns_updates) = (true, vec!["corp.example".into()], allowed);
+        let p = &mut n.ip_mut(core).unwrap().dhcp_pools[0];
+        (p.dns, p.domain, p.register_dns) = ("10.0.1.11".parse().ok(), "corp.example".into(), true);
+        let a = host(&mut n, DeviceType::Pc, "PC-A", "", "");
+        n.connect((a, 0), (sw, 0)).unwrap();
+        n.start_dhcp_clients();
+        run(&mut n, 3000);
+        assert_eq!(ok(&mut n, a, "pc-a.corp.example"), allowed, "{}", dump(&n));
+    }
+}
+
+#[test]
+fn clocks_messages_and_measurements() {
+    let (mut n, core, sw, _) = campus();
+    let mon = host(&mut n, DeviceType::MonitorServer, "MON", "10.0.1.20/24", "10.0.1.1");
+    let pc = host(&mut n, DeviceType::Pc, "PC", "10.0.1.50/24", "10.0.1.1");
+    n.connect((mon, 0), (core, 2)).unwrap();
+    n.connect((pc, 0), (sw, 0)).unwrap();
+    n.ip_mut(mon).unwrap().manage.watch = vec!["10.0.1.2".parse().unwrap(), "10.0.1.50".parse().unwrap()];
+    let m = &mut n.ip_mut(sw).unwrap().manage;
+    (m.clock_error_ms, m.community) = (-90_000, "public".into());
+    (m.ntp_from, m.syslog_to, m.trap_to) = ("10.0.1.20".parse().ok(), "10.0.1.20".parse().ok(), "10.0.1.20".parse().ok());
+    guard(&mut n, sw, 0, |g| g.bpdu_guard = true);
+    run(&mut n, 15_000);
+    let now = n.rt.now;
+    let wrong = n.ip_mut(sw).unwrap().clock(now) - n.ip_mut(mon).unwrap().clock(now);
+    assert!(wrong.abs() <= 2, "{wrong} {}", n.ip_mut(sw).unwrap().show_ntp(now));
+    let walk = sh(&mut n, mon, "snmpwalk -v2c -c public 10.0.1.2 ifOperStatus");
+    assert!(walk.contains("ifOperStatus.1 = INTEGER: 1") && walk.contains("ifOperStatus.2 = INTEGER: 2"), "{walk}");
+    assert!(sh(&mut n, mon, "snmpget -v2c -c public 10.0.1.2 sysName.0").contains("STRING: SW"));
+    assert!(sh(&mut n, mon, "snmpget -v2c -c wrong 10.0.1.2 sysName.0").contains("タイムアウト"));
+    // the PC is switched off
+    n.switch_power(pc, false);
+    run(&mut n, 45_000);
+    let (log, watch) = (n.ip_mut(mon).unwrap().show_syslog(), sh(&mut n, mon, "show monitor"));
+    assert!(log.contains("%LINK-3: Fa0/1 がリンクダウン") && log.contains("[SNMPトラップ]") && log.contains("応答しない"), "{log}");
+    assert!(watch.contains("停止") && watch.contains("正常") && watch.contains("SW"), "{watch}");
+    // and woken up over the network
+    n.devices.get_mut(&pc).unwrap().wake_on_lan = true;
+    let mac = n.devices[&pc].ports[0].mac;
+    sh(&mut n, mon, &format!("wakeonlan {mac}"));
+    run(&mut n, 25_000);
+    assert!(n.ip_mut(mon).unwrap().show_syslog().contains("復旧"));
+}
+
+#[test]
+fn names_without_a_server() {
+    let (mut n, core, sw, _) = campus();
+    let (a, b) = (host(&mut n, DeviceType::Pc, "A", "10.0.1.50/24", "10.0.1.1"), host(&mut n, DeviceType::Printer, "PRN1", "10.0.1.51/24", "10.0.1.1"));
+    n.connect((a, 0), (sw, 0)).unwrap();
+    n.connect((b, 0), (core, 1)).unwrap();
+    assert!(!ok(&mut n, a, "prn1.local"));
+    n.ip_mut(b).unwrap().manage.mdns = true;
+    assert!(ok(&mut n, a, "prn1.local"), "{}", dump(&n));
+}
+
+#[test]
+fn pictures_go_only_where_somebody_watches() {
+    let (mut n, core, sw, _) = campus();
+    let cam = host(&mut n, DeviceType::Camera, "CAM", "10.0.10.9/24", "10.0.10.1");
+    let (a, b) = (host(&mut n, DeviceType::Pc, "A", "10.0.1.50/24", "10.0.1.1"), host(&mut n, DeviceType::Pc, "B", "10.0.1.51/24", "10.0.1.1"));
+    for (i, d) in [cam, a, b].into_iter().enumerate() {
+        n.connect((d, 0), (sw, i)).unwrap();
+    }
+    for d in [sw, core] {
+        n.devices.get_mut(&d).unwrap().switch.as_mut().unwrap().igmp_snooping = true;
+    }
+    n.devices.get_mut(&sw).unwrap().switch.as_mut().unwrap().modes[0] = PortMode::Access { vlan: 10 };
+    n.ip_mut(core).unwrap().mcast.routing = true;
+    n.ip_mut(cam).unwrap().mcast.stream = Some(netsim_core::mcast::Stream { group: "239.1.1.1".parse().unwrap(), port: 5004, kbps: 500 });
+    run(&mut n, 2000);
+    sh(&mut n, a, "mcast join 239.1.1.1");
+    run(&mut n, 5000);
+    let show = sh(&mut n, a, "mcast show");
+    assert!(show.contains("10.0.10.9 → 239.1.1.1") && show.contains("欠落 0"), "{show}\n{}", dump(&n));
+    let count = |n: &Network, d: DeviceId| n.devices[&d].ports[0].count.rx;
+    assert!(count(&n, a) > 100 && count(&n, b) < 40, "{} {}", count(&n, a), count(&n, b));
+    sh(&mut n, a, "mcast leave 239.1.1.1");
+    run(&mut n, 4000);
+    let before = count(&n, a);
+    run(&mut n, 2000);
+    assert!(count(&n, a) < before + 10);
+}
+
+/// Two phones at both ends of a slow line.
+fn telephones(qos: bool) -> (Network, DeviceId, DeviceId, DeviceId) {
+    let (mut n, core, sw, _) = campus();
+    let pbx = host(&mut n, DeviceType::Pbx, "PBX", "10.0.1.30/24", "10.0.1.1");
+    n.connect((pbx, 0), (core, 1)).unwrap();
+    let phones = [(core, 2, "201"), (sw, 0, "202")].map(|(d, p, number)| {
+        let t = add(&mut n, DeviceType::IpPhone, number);
+        n.connect((t, 0), (d, p)).unwrap();
+        let v = &mut n.ip_mut(t).unwrap().voice;
+        (v.number, v.password, v.server) = (number.into(), format!("pw{number}"), "10.0.1.30".parse().ok());
+        t
+    });
+    n.ip_mut(pbx).unwrap().voice.extensions =
+        ["201", "202"].map(|x| netsim_core::voice::Extension { number: x.into(), password: format!("pw{x}"), name: String::new() }).into();
+    for d in [core, sw] {
+        n.devices.get_mut(&d).unwrap().qos = qos;
+    }
+    n.start_dhcp_clients();
+    run(&mut n, 12_000);
+    (n, phones[0], phones[1], sw)
+}
+
+#[test]
+fn phones_ring_and_priority_keeps_them_clear() {
+    let (mut n, a, b, _) = telephones(false);
+    let good = sh(&mut n, a, "call 202 3");
+    assert!(good.contains("良好") && good.contains("欠落 0.0%"), "{good}\n{}", dump(&n));
+    assert!(n.ip_mut(b).unwrap().show_voice(0).contains("相手が切りました"));
+    assert!(sh(&mut n, a, "call 299").contains("使われていません"));
+    n.ip_mut(b).unwrap().voice.auto_answer = false;
+    sh(&mut n, a, "call 202 0");
+    run(&mut n, 2000);
+    sh(&mut n, b, "answer");
+    run(&mut n, 1000);
+    assert!(n.ip_mut(a).unwrap().show_voice(0).contains("通話中"));
+    sh(&mut n, a, "hangup");
+    run(&mut n, 500);
+    assert!(n.ip_mut(b).unwrap().rt.voice.call.is_none());
+
+    // a big download over the same slow line
+    let score = |qos| {
+        let (mut n, a, _, sw) = telephones(qos);
+        let uplink = n.devices[&sw].ports[7].link.unwrap();
+        let l = n.links.get_mut(&uplink).unwrap();
+        (l.bandwidth_mbps, l.queue_frames) = (2.0, 60);
+        let pc = host(&mut n, DeviceType::Pc, "PC", "10.0.1.50/24", "10.0.1.1");
+        let web = host(&mut n, DeviceType::Server, "WEB", "10.0.1.60/24", "10.0.1.1");
+        let core = n.device_by_name("CORE").unwrap();
+        n.connect((pc, 0), (sw, 1)).unwrap();
+        n.connect((web, 0), (core, 3)).unwrap();
+        for _ in 0..4 {
+            n.http_get_path(pc, "10.0.1.60", 80, "/download/3000000");
+        }
+        run(&mut n, 2000);
+        let b = n.device_by_name("202").unwrap();
+        sh(&mut n, a, "call 202 6");
+        let s = n.ip_mut(b).unwrap().show_voice(0);
+        let line = s.lines().find(|l| l.contains("MOS")).unwrap_or_else(|| panic!("{s}")).to_string();
+        line.split("MOS ").nth(1).unwrap()[..3].parse::<f64>().unwrap()
+    };
+    let (plain, first) = (score(false), score(true));
+    assert!(first > 4.0 && plain < 3.6, "{plain} {first}");
+}

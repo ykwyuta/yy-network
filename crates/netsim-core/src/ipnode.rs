@@ -6,7 +6,7 @@ use crate::addr::{Ipv4Cidr, MacAddr};
 use crate::apps::{self, App, AppAction, CliState};
 use crate::bridge::BridgeOut;
 use crate::device::Ctx;
-use crate::dhcp::{self, DhcpMessage};
+use crate::dhcp::DhcpMessage;
 use crate::ipv6::{Ipv6Cidr, Ipv6Runtime, StaticRoute6};
 use crate::nat::{self, NatSide, NatTable, PortForward};
 use crate::netfilter::{Hook, Linux, Netfilter, NfRuntime, PktType, Skb, Verdict};
@@ -217,27 +217,6 @@ struct Pending {
     cause: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum DhcpClientState {
-    Selecting,
-    Requesting { server: Ipv4Addr, offered: Ipv4Addr },
-    Bound,
-}
-
-#[derive(Clone, Debug)]
-struct DhcpClient {
-    state: DhcpClientState,
-    xid: u32,
-    next_retry: SimTime,
-}
-
-#[derive(Clone, Debug)]
-pub struct Lease {
-    pub ip: Ipv4Addr,
-    pub expires: SimTime,
-    pub iface: usize,
-}
-
 #[derive(Clone, Debug)]
 pub struct PingSession {
     pub id: u16,
@@ -268,8 +247,14 @@ pub struct IpRuntime {
     pub flows: HashMap<FlowKey, SimTime>,
     pub conns: HashMap<ConnKey, (TcpConn, App)>,
     pub pings: Vec<PingSession>,
-    dhcp_clients: HashMap<usize, DhcpClient>,
-    pub leases: HashMap<MacAddr, Lease>,
+    pub(crate) dhcp_clients: HashMap<usize, crate::leases::Client>,
+    pub leases: HashMap<MacAddr, crate::leases::Lease>,
+    /// Addresses clients refused, with the time until they stay unused.
+    pub(crate) declined: HashMap<Ipv4Addr, SimTime>,
+    /// Our addresses that somebody else uses too.
+    pub(crate) conflicts: HashMap<Ipv4Addr, SimTime>,
+    /// Ports that wait for the answer to a DNS update.
+    pub(crate) updates: std::collections::BTreeSet<u16>,
     ip_id: u16,
     next_ephemeral: u16,
     rng: u64,
@@ -299,9 +284,12 @@ pub struct IpRuntime {
     pub(crate) ipsec: crate::ipsec::IpsecRuntime,
     pub(crate) tftp: Vec<crate::tftp::Transfer>,
     pub(crate) scan: Option<crate::scan::Scan>,
-    /// IPv4 reassembly buffers.
+    pub manage: crate::manage::ManageRuntime,
+    pub mcast: crate::mcast::McastRuntime,
+    pub voice: crate::voice::VoiceRuntime,
     /// Just switched on: ask for an address at the first tick.
     pub(crate) restarted: bool,
+    /// IPv4 reassembly buffers.
     pub(crate) frags: HashMap<crate::frag::FragKey, crate::frag::FragBuf>,
 }
 
@@ -348,6 +336,13 @@ pub struct IpNode {
     /// RADIUS server.
     #[serde(default, skip_serializing_if = "crate::radius::RadiusServer::is_default")]
     pub radius: crate::radius::RadiusServer,
+    /// Time, messages, measurements.
+    #[serde(default, skip_serializing_if = "crate::manage::Manage::is_default")]
+    pub manage: crate::manage::Manage,
+    #[serde(default, skip_serializing_if = "crate::mcast::Mcast::is_default")]
+    pub mcast: crate::mcast::Mcast,
+    #[serde(default, skip_serializing_if = "crate::voice::Voice::is_default")]
+    pub voice: crate::voice::Voice,
     /// Forward proxy.
     #[serde(default, skip_serializing_if = "crate::proxy::ProxyConfig::is_default")]
     pub proxy: crate::proxy::ProxyConfig,
@@ -383,6 +378,9 @@ pub struct IpNode {
     pub dns_signing_seed: Option<String>,
     #[serde(default)]
     pub dns_trust_anchors: Vec<crate::resolver::DnsTrustAnchor>,
+    /// Let DHCP servers add names (RFC 2136).
+    #[serde(default)]
+    pub dns_updates: bool,
     /// Upstream server for names we are not authoritative for.
     #[serde(default)]
     pub dns_forwarder: Option<Ipv4Addr>,
@@ -598,7 +596,10 @@ impl IpNode {
         if frame.dst == crate::vrrp::VRRP_MAC && !vrrp {
             return;
         }
-        if frame.dst != my_mac && !frame.dst.is_broadcast() && !ospf_mc && !rip_mc && !vrrp {
+        if frame.dst != my_mac && !frame.dst.is_broadcast() && !ospf_mc && !rip_mc && !vrrp && !self.wants_group(frame.dst) {
+            if frame.dst.is_multicast() {
+                return; // (the card does not even look at other groups)
+            }
             ctx.log(
                 Layer::L2,
                 format!("宛先MAC {} は自分({})宛てではない → NICで破棄", frame.dst, my_mac),
@@ -625,6 +626,9 @@ impl IpNode {
 
     fn handle_arp(&mut self, ctx: &mut Ctx, ifx: usize, a: ArpPacket) {
         let my = self.ifaces[ifx].addr;
+        if my.is_some_and(|m| m.addr == a.sender_ip) && a.sender_mac != self.ifaces[ifx].mac {
+            return self.address_conflict(ctx, ifx, a.sender_mac);
+        }
         let extra = self.extra_ips().any(|x| x == (ifx, a.target_ip));
         let for_me = extra || my.map(|m| m.addr == a.target_ip).unwrap_or(false);
         let known = self.rt.arp.contains_key(&a.sender_ip);
@@ -736,6 +740,9 @@ impl IpNode {
             return;
         }
         if p.dst.is_multicast() {
+            if self.multicast_input(ctx, ifx, p) {
+                return;
+            }
             if (p.dst == crate::ospf::ALL_SPF_ROUTERS || p.dst == crate::ospf::ALL_D_ROUTERS)
                 && self.ospf.enabled
                 && self.ifaces[ifx].ospf
@@ -1070,6 +1077,9 @@ impl IpNode {
                 }
                 IcmpPacket::EchoReply { id, seq, .. } => {
                     let (id, seq) = (*id, *seq);
+                    if self.watch_reply(ctx, p.src, id) {
+                        return;
+                    }
                     self.ping_reply(ctx, p.src, id, seq, p.ttl, false);
                 }
                 IcmpPacket::TimeExceeded { original } | IcmpPacket::DestUnreachable { original, .. } => {
@@ -1109,6 +1119,9 @@ impl IpNode {
                 }
             },
             IpPayload::Udp(u) => {
+                if self.rt.updates.remove(&u.dst_port) {
+                    return;
+                }
                 if !bcast && (self.internet_udp_reply(ctx, &p, u) || self.udp_probe_reply(ctx, p.src.into(), u)) {
                     return;
                 }
@@ -1125,7 +1138,7 @@ impl IpNode {
                 if self.rip_input(ctx, ifx, &p, u) {
                     return;
                 }
-                if !bcast && (self.tftp_input(ctx, &p, u) || self.ipsec_udp(ctx, ifx, &p, u) || self.wg_input(ctx, &p, u) || self.vxlan_input(ctx, &p, u) || self.capwap_input(&p, u) || self.radius_input(ctx, &p, u)) {
+                if !bcast && (self.tftp_input(ctx, &p, u) || self.ipsec_udp(ctx, ifx, &p, u) || self.wg_input(ctx, &p, u) || self.vxlan_input(ctx, &p, u) || self.capwap_input(&p, u) || self.radius_input(ctx, &p, u) || self.manage_input(ctx, &p, u) || self.voice_input(ctx, &p, u)) {
                     return;
                 }
                 if !bcast && self.dns_udp_input(ctx, &p, u) {
@@ -1549,6 +1562,12 @@ impl IpNode {
             }
             return (output, false, busy);
         }
+        if let Some((mut output, busy)) = self.office_command(ctx, sink, &words) {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            return (output, false, busy);
+        }
         let now = ctx.now;
         let out = match words.as_slice() {
             [] => String::new(),
@@ -1637,6 +1656,13 @@ impl IpNode {
             _ => format!("不明なコマンド: {line}  ('help' で一覧)\n"),
         };
         (out, false, false)
+    }
+
+    /// Commands of the office services.
+    fn office_command(&mut self, ctx: &mut Ctx, sink: CommandSink, words: &[&str]) -> Option<(String, bool)> {
+        self.manage_command(ctx, sink, words)
+            .or_else(|| self.mcast_command(ctx, words).map(|s| (s, false)))
+            .or_else(|| self.voice_command(ctx, sink, words))
     }
 
     // ------------------------------------------------------------------
@@ -1983,177 +2009,13 @@ impl IpNode {
     }
 
     // ------------------------------------------------------------------
-    // DHCP
-    // ------------------------------------------------------------------
-
-    /// Start asking for an address unless that is already going on.
-    pub(crate) fn dhcp_ensure(&mut self, ctx: &mut Ctx) {
-        let i = self.ifaces.iter().position(|i| i.dhcp_client && i.addr.is_none());
-        if let Some(i) = i.filter(|i| !self.rt.dhcp_clients.contains_key(i)) {
-            self.dhcp_start(ctx, i);
-        }
-    }
-
-    pub fn dhcp_start(&mut self, ctx: &mut Ctx, ifx: usize) {
-        if ifx >= self.ifaces.len() {
-            return;
-        }
-        self.ifaces[ifx].dhcp_client = true;
-        self.ifaces[ifx].addr = None;
-        let xid = self.rand();
-        self.rt.dhcp_clients.insert(ifx, DhcpClient { state: DhcpClientState::Selecting, xid, next_retry: ctx.now + 4 * SEC });
-        ctx.log(Layer::App, format!("DHCP: {} でアドレス取得を開始 → DHCPDISCOVER をブロードキャスト", self.ifaces[ifx].name));
-        let m = DhcpMessage::new(1, dhcp::DISCOVER, xid, self.ifaces[ifx].mac);
-        self.dhcp_send_client(ctx, ifx, m);
-    }
-
-    fn dhcp_send_client(&mut self, ctx: &mut Ctx, ifx: usize, m: DhcpMessage) {
-        let mut p = Ipv4Packet::new(
-            Ipv4Addr::UNSPECIFIED,
-            Ipv4Addr::BROADCAST,
-            IpPayload::Udp(UdpDatagram { src_port: 68, dst_port: 67, payload: m.encode() }),
-        );
-        p.id = self.next_ip_id();
-        self.emit(ctx, ifx, MacAddr::BROADCAST, EtherPayload::Ipv4(p));
-    }
-
-    fn dhcp_client_input(&mut self, ctx: &mut Ctx, ifx: usize, m: DhcpMessage) {
-        let Some(cl) = self.rt.dhcp_clients.get(&ifx).cloned() else { return };
-        if m.xid != cl.xid || m.chaddr != self.ifaces[ifx].mac {
-            return;
-        }
-        match (&cl.state, m.msg_type) {
-            (DhcpClientState::Selecting, dhcp::OFFER) => {
-                let server = m.server_id.unwrap_or(Ipv4Addr::UNSPECIFIED);
-                ctx.log(Layer::App, format!("DHCPOFFER受信: {} (サーバ {server}) → DHCPREQUEST を送信", m.yiaddr));
-                let mut r = DhcpMessage::new(1, dhcp::REQUEST, cl.xid, self.ifaces[ifx].mac);
-                r.requested_ip = Some(m.yiaddr);
-                r.server_id = m.server_id;
-                self.rt.dhcp_clients.insert(
-                    ifx,
-                    DhcpClient {
-                        state: DhcpClientState::Requesting { server, offered: m.yiaddr },
-                        xid: cl.xid,
-                        next_retry: ctx.now + 4 * SEC,
-                    },
-                );
-                self.dhcp_send_client(ctx, ifx, r);
-            }
-            (DhcpClientState::Requesting { .. }, dhcp::ACK) => {
-                let prefix = m.subnet_mask.map(|mk| u32::from(mk).count_ones() as u8).unwrap_or(24);
-                self.ifaces[ifx].addr = Some(Ipv4Cidr::new(m.yiaddr, prefix));
-                if let Some(gw) = m.router {
-                    self.set_default_gateway(Some(gw));
-                }
-                if m.dns.is_some() {
-                    self.dns_server = m.dns;
-                }
-                ctx.log(
-                    Layer::App,
-                    format!(
-                        "DHCPACK受信: {} を {}/{prefix} に設定, ゲートウェイ {}",
-                        self.ifaces[ifx].name,
-                        m.yiaddr,
-                        m.router.map(|g| g.to_string()).unwrap_or("-".into())
-                    ),
-                );
-                if let Some(c) = self.rt.dhcp_clients.get_mut(&ifx) {
-                    c.state = DhcpClientState::Bound;
-                }
-            }
-            (_, dhcp::NAK) => {
-                ctx.log(Layer::App, "DHCPNAK受信 → 再取得");
-                self.dhcp_start(ctx, ifx);
-            }
-            _ => {}
-        }
-    }
-
-    fn dhcp_server_input(&mut self, ctx: &mut Ctx, ifx: usize, m: DhcpMessage) {
-        let ifname = self.ifaces[ifx].name.clone();
-        let Some(pool) = self.dhcp_pools.iter().find(|p| p.iface == ifname).cloned() else { return };
-        let Some(my) = self.ifaces[ifx].addr else { return };
-        if m.op != 1 {
-            return;
-        }
-        let reply = |s: &Self, t: u8, ip: Ipv4Addr| {
-            let mut r = DhcpMessage::new(2, t, m.xid, m.chaddr);
-            r.yiaddr = ip;
-            r.siaddr = my.addr;
-            r.server_id = Some(my.addr);
-            r.subnet_mask = Some(my.mask());
-            r.router = pool.gateway.or(Some(my.addr));
-            r.dns = pool.dns;
-            r.lease_secs = Some(pool.lease_secs);
-            let _ = s;
-            r
-        };
-        match m.msg_type {
-            dhcp::DISCOVER => {
-                let Some(ip) = self.dhcp_allocate(&pool, m.chaddr, ifx) else {
-                    ctx.log(Layer::App, format!("DHCPサーバ({ifname}): プールが枯渇"));
-                    return;
-                };
-                ctx.log(Layer::App, format!("DHCPサーバ({ifname}): DISCOVER from {} → OFFER {ip}", m.chaddr));
-                let r = reply(self, dhcp::OFFER, ip);
-                self.dhcp_send_server(ctx, ifx, my.addr, r);
-            }
-            dhcp::REQUEST => {
-                if m.server_id.map(|s| s != my.addr).unwrap_or(false) {
-                    ctx.log(Layer::App, format!("DHCPサーバ({ifname}): 他サーバ宛のREQUEST → 無視"));
-                    return;
-                }
-                let Some(req) = m.requested_ip.or((!m.ciaddr.is_unspecified()).then_some(m.ciaddr)) else { return };
-                let in_pool = u32::from(req) >= u32::from(pool.start) && u32::from(req) <= u32::from(pool.end);
-                let taken = self.rt.leases.iter().any(|(mac, l)| l.ip == req && *mac != m.chaddr);
-                if !in_pool || taken {
-                    ctx.log(Layer::App, format!("DHCPサーバ({ifname}): {req} は割当不可 → NAK"));
-                    let r = reply(self, dhcp::NAK, Ipv4Addr::UNSPECIFIED);
-                    self.dhcp_send_server(ctx, ifx, my.addr, r);
-                    return;
-                }
-                self.rt.leases.insert(
-                    m.chaddr,
-                    Lease { ip: req, expires: ctx.now + pool.lease_secs as u64 * SEC, iface: ifx },
-                );
-                ctx.log(Layer::App, format!("DHCPサーバ({ifname}): REQUEST {req} from {} → ACK (リース登録)", m.chaddr));
-                let r = reply(self, dhcp::ACK, req);
-                self.dhcp_send_server(ctx, ifx, my.addr, r);
-            }
-            dhcp::RELEASE => {
-                self.rt.leases.remove(&m.chaddr);
-            }
-            _ => {}
-        }
-    }
-
-    fn dhcp_allocate(&self, pool: &DhcpPool, mac: MacAddr, _ifx: usize) -> Option<Ipv4Addr> {
-        if let Some(l) = self.rt.leases.get(&mac) {
-            return Some(l.ip);
-        }
-        let (s, e) = (u32::from(pool.start), u32::from(pool.end));
-        (s..=e).map(Ipv4Addr::from).find(|ip| {
-            !self.rt.leases.values().any(|l| l.ip == *ip) && !self.is_my_ip(*ip) && Some(*ip) != pool.gateway
-        })
-    }
-
-    fn dhcp_send_server(&mut self, ctx: &mut Ctx, ifx: usize, src: Ipv4Addr, m: DhcpMessage) {
-        let mut p = Ipv4Packet::new(
-            src,
-            Ipv4Addr::BROADCAST,
-            IpPayload::Udp(UdpDatagram { src_port: 67, dst_port: 68, payload: m.encode() }),
-        );
-        p.id = self.next_ip_id();
-        self.emit(ctx, ifx, MacAddr::BROADCAST, EtherPayload::Ipv4(p));
-    }
-
-    // ------------------------------------------------------------------
     // timers
     // ------------------------------------------------------------------
 
     pub fn tick(&mut self, ctx: &mut Ctx) {
         let now = ctx.now;
         if std::mem::take(&mut self.rt.restarted) {
+            self.rt.manage.boot = now;
             for i in 0..self.ifaces.len() {
                 if self.ifaces[i].dhcp_client {
                     self.dhcp_start(ctx, i);
@@ -2201,23 +2063,7 @@ impl IpNode {
             ctx.log(Layer::Nat, format!("NATテーブル: {n} エントリがタイムアウト"));
         }
         self.rt.flows.retain(|_, t| now.saturating_sub(*t) < FLOW_TIMEOUT);
-        self.rt.leases.retain(|_, l| l.expires > now);
-
-        // DHCP client retries
-        let retry: Vec<usize> = self
-            .rt
-            .dhcp_clients
-            .iter()
-            .filter(|(i, c)| {
-                let cable = self.ifaces.get(**i).and_then(|x| x.port).is_none_or(|p| ctx.port_up.get(p).copied().unwrap_or(true));
-                c.state != DhcpClientState::Bound && now >= c.next_retry && cable
-            })
-            .map(|(i, _)| *i)
-            .collect();
-        for ifx in retry {
-            ctx.log(Layer::App, "DHCP: 応答なし → 再試行");
-            self.dhcp_start(ctx, ifx);
-        }
+        self.dhcp_tick(ctx);
 
         // TCP timers
         let keys: Vec<ConnKey> = self.rt.conns.keys().copied().collect();
@@ -2233,6 +2079,9 @@ impl IpNode {
         self.ipsec_tick(ctx);
         self.wg_tick(ctx);
         self.scan_tick(ctx);
+        self.manage_services_tick(ctx);
+        self.mcast_tick(ctx);
+        self.voice_tick(ctx);
         self.ospf_tick(ctx);
         self.rip_tick(ctx);
         self.bgp_tick(ctx);
@@ -2369,30 +2218,6 @@ impl IpNode {
             l.push("80/http");
         }
         let _ = writeln!(s, "LISTEN: {}", if l.is_empty() { "なし".into() } else { l.join(", ") });
-        s
-    }
-
-    pub fn show_dhcp(&self, now: SimTime) -> String {
-        let mut s = String::new();
-        for p in &self.dhcp_pools {
-            let _ = writeln!(s, "プール {}: {} - {} GW {}", p.iface, p.start, p.end, p.gateway.map(|g| g.to_string()).unwrap_or("(自IF)".into()));
-        }
-        let mut v: Vec<_> = self.rt.leases.iter().collect();
-        v.sort_by_key(|(_, l)| l.ip);
-        for (mac, l) in v {
-            let _ = writeln!(s, "  {} → {} (残り {}s)", mac, l.ip, l.expires.saturating_sub(now) / SEC);
-        }
-        for (ifx, c) in &self.rt.dhcp_clients {
-            let st = match &c.state {
-                DhcpClientState::Selecting => "SELECTING".to_string(),
-                DhcpClientState::Requesting { offered, .. } => format!("REQUESTING {offered}"),
-                DhcpClientState::Bound => "BOUND".to_string(),
-            };
-            let _ = writeln!(s, "クライアント {}: {st}", self.ifaces.get(*ifx).map(|i| i.name.as_str()).unwrap_or("?"));
-        }
-        if s.is_empty() {
-            s.push_str("DHCP設定なし\n");
-        }
         s
     }
 

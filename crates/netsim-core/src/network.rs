@@ -19,6 +19,26 @@ use std::time::{Duration, Instant};
 
 pub type LinkId = u32;
 
+const CLASSES: [&str; 4] = ["背景 (CS1)", "標準", "映像・制御 (CS3〜)", "音声 (EF)"];
+
+/// The queue of a frame, from its DSCP.
+fn importance(f: &EthernetFrame) -> usize {
+    let dscp = match &f.payload {
+        EtherPayload::Ipv4(p) => p.dscp,
+        EtherPayload::Ipv6(p) => p.dscp,
+        // (what keeps the network running)
+        EtherPayload::Bpdu(_) | EtherPayload::Raw { .. } | EtherPayload::Arp(_) => 48,
+        EtherPayload::Wifi(_) => 0,
+    };
+    match dscp {
+        40..=47 => 3,
+        24.. => 2,
+        8 => 0,
+        _ => 1,
+    }
+}
+
+
 const TICK: SimTime = 10 * MS;
 const MAX_TRACE: usize = 30_000;
 const MAX_LOG: usize = 30_000;
@@ -120,6 +140,9 @@ pub struct LogEntry {
     pub trace: Option<u64>,
 }
 
+/// Frames waiting for a busy cable, by importance (the last one is the most important).
+type Waiting = [VecDeque<(EthernetFrame, Option<u64>)>; 4];
+
 struct Arrival {
     trace_id: u64,
     to: (DeviceId, usize),
@@ -162,6 +185,14 @@ pub struct NetRuntime {
     pub now: SimTime,
     queue: BinaryHeap<Reverse<(SimTime, u64)>>,
     events: HashMap<u64, Arrival>,
+    /// Senders with priorities: (link, direction).
+    waiting: HashMap<(LinkId, usize), Waiting>,
+    /// When the frames lined up for a cable start to leave.
+    line: HashMap<(LinkId, usize), VecDeque<SimTime>>,
+    /// The moments when such a cable becomes free.
+    wakes: HashMap<u64, (LinkId, usize)>,
+    /// What they sent and dropped, by importance.
+    pub qos: BTreeMap<(LinkId, usize), [(u64, u64); 4]>,
     seq: u64,
     pub trace: VecDeque<TraceRecord>,
     pub logs: VecDeque<LogEntry>,
@@ -481,14 +512,63 @@ impl Network {
             return;
         }
         let dir = if link.a == (dev, port) { 0 } else { 1 };
-        let bits = frame.wire_len() as f64 * 8.0 + 160.0; // preamble + IFG
-        let tx = (bits / link.bandwidth_mbps.max(0.001)) as SimTime; // µs
-        let backlog = link.busy_until[dir].saturating_sub(now);
-        let (qf, loss) = (link.queue_frames, link.loss_percent);
-        if qf > 0 && backlog > tx.max(1) * qf as SimTime {
+        if d.qos {
+            let (limit, class) = (link.queue_frames as usize, importance(&frame));
+            let q = &mut self.rt.waiting.entry((lid, dir)).or_default()[class];
+            let count = &mut self.rt.qos.entry((lid, dir)).or_default()[class];
+            if limit > 0 && q.len() >= limit {
+                count.1 += 1;
+                self.rt.frames_dropped += 1;
+                self.push_log(Some(dev), Layer::Phy, format!("{pname}: {} のキューが満杯 → テールドロップ", CLASSES[class]), cause);
+                return;
+            }
+            count.0 += 1;
+            q.push_back((frame, cause));
+            return self.send_waiting(lid, dir);
+        }
+        let qf = link.queue_frames;
+        let line = self.rt.line.entry((lid, dir)).or_default();
+        while line.front().is_some_and(|t| *t <= now) {
+            line.pop_front();
+        }
+        if qf > 0 && line.len() >= qf as usize {
             self.rt.frames_dropped += 1;
             self.push_log(Some(dev), Layer::Phy, format!("{pname}: 送信キューが満杯 ({qf} フレーム) → テールドロップ (輻輳)"), cause);
             return;
+        }
+        self.put_on_wire(lid, dir, frame, cause);
+    }
+
+    /// The most important frame goes first, as soon as the cable is free.
+    fn send_waiting(&mut self, lid: LinkId, dir: usize) {
+        let Some(link) = self.links.get(&lid) else {
+            self.rt.waiting.remove(&(lid, dir));
+            return;
+        };
+        let free = link.busy_until[dir];
+        let Some(q) = self.rt.waiting.get_mut(&(lid, dir)) else { return };
+        if free <= self.rt.now {
+            let Some((frame, cause)) = q.iter_mut().rev().find_map(VecDeque::pop_front) else { return };
+            self.put_on_wire(lid, dir, frame, cause);
+        }
+        let left = self.rt.waiting[&(lid, dir)].iter().any(|q| !q.is_empty());
+        if left && !self.rt.wakes.values().any(|w| *w == (lid, dir)) {
+            let free = self.links[&lid].busy_until[dir];
+            self.rt.seq += 1;
+            self.rt.wakes.insert(self.rt.seq, (lid, dir));
+            self.rt.queue.push(Reverse((free, self.rt.seq)));
+        }
+    }
+
+    fn put_on_wire(&mut self, lid: LinkId, dir: usize, frame: EthernetFrame, cause: Option<u64>) {
+        let now = self.rt.now;
+        let Some(link) = self.links.get(&lid) else { return };
+        let ((dev, port), to) = if dir == 0 { (link.a, link.b) } else { (link.b, link.a) };
+        let bits = frame.wire_len() as f64 * 8.0 + 160.0; // preamble + IFG
+        let tx = (bits / link.bandwidth_mbps.max(0.001)) as SimTime;
+        let loss = link.loss_percent;
+        if let Some(p) = self.devices.get_mut(&dev).and_then(|d| d.ports.get_mut(port)) {
+            (p.count.tx, p.count.tx_bytes) = (p.count.tx + 1, p.count.tx_bytes + frame.wire_len() as u64);
         }
         let lost = loss > 0.0 && {
             (self.random() as f64 / (1u64 << 31) as f64) * 100.0 < loss
@@ -497,6 +577,9 @@ impl Network {
         let start = now.max(link.busy_until[dir]);
         link.busy_until[dir] = start + tx;
         let t_end = start + tx + link.delay_us;
+        if start > now {
+            self.rt.line.entry((lid, dir)).or_default().push_back(start);
+        }
         let id = self.record_trace(TraceRecord {
             id: 0,
             link: lid,
@@ -678,6 +761,7 @@ impl Network {
             .collect();
         ctx.port_up = dev.logical_up(&ctx.phys_up);
         let r = f(dev, &mut ctx);
+        dev.report(&mut ctx);
         dev.flush_ip(&mut ctx);
         dev.pump(&mut ctx);
         if let Some(m) = &dev.mirror {
@@ -735,6 +819,25 @@ impl Network {
         Some(r)
     }
 
+    /// Priorities of what a device sends, like `show policy-map interface`.
+    pub fn show_qos(&self, id: DeviceId) -> String {
+        use std::fmt::Write as _;
+        let Some(d) = self.devices.get(&id) else { return String::new() };
+        if !d.qos {
+            return "優先制御 (QoS) は無効です: 届いた順に送ります\n".into();
+        }
+        let mut s = String::new();
+        for (i, p) in d.ports.iter().enumerate() {
+            let Some(l) = p.link.and_then(|l| self.links.get(&l)) else { continue };
+            let Some(c) = self.rt.qos.get(&(l.id, usize::from(l.a != (id, i)))) else { continue };
+            let _ = writeln!(s, "{}", p.name);
+            for (k, (sent, lost)) in c.iter().enumerate().rev() {
+                let _ = writeln!(s, "  {:<22} 送信 {sent:>8}  破棄 {lost:>6}", CLASSES[k]);
+            }
+        }
+        if s.is_empty() { "まだ何も送っていません\n".into() } else { s }
+    }
+
     /// Is there light on the cable? (Both ends must be on.)
     pub fn carrier(&self, link: LinkId) -> bool {
         self.links.get(&link).is_some_and(|l| l.up && [l.a, l.b].iter().all(|(d, p)| {
@@ -765,6 +868,9 @@ impl Network {
     }
 
     fn deliver(&mut self, seq: u64) {
+        if let Some((link, dir)) = self.rt.wakes.remove(&seq) {
+            return self.send_waiting(link, dir);
+        }
         let Some(ev) = self.rt.events.remove(&seq) else { return };
         self.rt.in_flight.remove(&ev.trace_id);
         let (dev, port) = ev.to;
@@ -825,6 +931,9 @@ impl Network {
             t.status = TraceStatus::Delivered;
         }
         self.terminal_capture(dev, port, false, &ev.frame);
+        if let Some(p) = self.devices.get_mut(&dev).and_then(|d| d.ports.get_mut(port)) {
+            (p.count.rx, p.count.rx_bytes) = (p.count.rx + 1, p.count.rx_bytes + ev.frame.wire_len() as u64);
+        }
         let tid = Some(ev.trace_id);
         self.run_device(dev, tid, |d, ctx| d.receive(ctx, port, ev.frame));
     }
@@ -895,6 +1004,11 @@ impl Network {
         // no clock (and no bridge) in the browser
         let deadline = if cfg!(target_arch = "wasm32") { None } else { Some(Instant::now() + Duration::from_millis(1)) };
         self.poll_bridge(deadline);
+        while let Some(Reverse((te, seq))) = self.rt.queue.peek().copied().filter(|x| self.rt.wakes.contains_key(&x.0 .1)) {
+            self.rt.queue.pop();
+            self.rt.now = self.rt.now.max(te);
+            self.deliver(seq);
+        }
         let Some(Reverse((te, _))) = self.rt.queue.peek().copied() else {
             return false;
         };
@@ -991,6 +1105,10 @@ impl Network {
         let output = match words[..] {
             ["show", "etherchannel" | "lacp" | "lag", ..] => Some(d.show_lag()),
             ["show", "wifi" | "wlan" | "wireless" | "ap", ..] | ["iwconfig" | "iw", ..] => Some(d.show_wifi(self.rt.now)),
+            ["show", "dot1x" | "port-security" | "guard" | "errdisable", ..] | ["show", "ip", "dhcp", "snooping", ..] => Some(d.show_guard(self.rt.now)),
+            ["show", "lldp" | "cdp", ..] => Some(d.show_lldp()),
+            ["show", "ip", "igmp", "snooping", ..] => d.switch.as_ref().map(|s| s.show_snooping(&d.port_names())),
+            ["show", "qos", ..] => Some(self.show_qos(dev)),
             ["show", "radius" | "aaa", ..] => d.ip.as_ref().map(|ip| ip.show_radius(self.rt.now)),
             ["show", "spanning-tree", ..] => d.switch.as_ref().map(|s| s.show_stp(&d.port_names())),
             _ => None,

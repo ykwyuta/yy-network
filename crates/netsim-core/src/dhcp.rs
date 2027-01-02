@@ -31,6 +31,12 @@ pub struct DhcpMessage {
     pub router: Option<Ipv4Addr>,
     pub dns: Option<Ipv4Addr>,
     pub lease_secs: Option<u32>,
+    pub host_name: String,
+    pub domain: String,
+    pub ntp: Option<Ipv4Addr>,
+    /// SIP server (option 120).
+    pub sip: Option<Ipv4Addr>,
+    pub tftp: String,
 }
 
 impl DhcpMessage {
@@ -50,6 +56,11 @@ impl DhcpMessage {
             router: None,
             dns: None,
             lease_secs: None,
+            host_name: String::new(),
+            domain: String::new(),
+            ntp: None,
+            sip: None,
+            tftp: String::new(),
         }
     }
 
@@ -91,6 +102,17 @@ impl DhcpMessage {
         ip_opt(&mut b, 6, self.dns);
         ip_opt(&mut b, 50, self.requested_ip);
         ip_opt(&mut b, 54, self.server_id);
+        ip_opt(&mut b, 42, self.ntp);
+        for (code, s) in [(12, &self.host_name), (15, &self.domain), (66, &self.tftp)] {
+            if !s.is_empty() && s.len() < 256 {
+                b.extend([code, s.len() as u8]);
+                b.extend(s.as_bytes());
+            }
+        }
+        if let Some(a) = self.sip {
+            b.extend([120, 5, 1]);
+            b.extend(a.octets());
+        }
         if let Some(l) = self.lease_secs {
             b.extend_from_slice(&[51, 4]);
             b.extend_from_slice(&l.to_be_bytes());
@@ -136,6 +158,11 @@ impl DhcpMessage {
                 6 => m.dns = ipv(),
                 50 => m.requested_ip = ipv(),
                 54 => m.server_id = ipv(),
+                42 => m.ntp = ipv(),
+                12 => m.host_name = String::from_utf8_lossy(v).into(),
+                15 => m.domain = String::from_utf8_lossy(v).into(),
+                66 => m.tftp = String::from_utf8_lossy(v).into(),
+                120 if len == 5 && v[0] == 1 => m.sip = Some(Ipv4Addr::new(v[1], v[2], v[3], v[4])),
                 51 if len == 4 => m.lease_secs = Some(u32::from_be_bytes([v[0], v[1], v[2], v[3]])),
                 _ => {}
             }
@@ -170,6 +197,14 @@ impl DhcpMessage {
         }
         if let Some(x) = self.dns {
             v.push(format!("DNS: {x}"));
+        }
+        for (name, x) in [("中継元 (giaddr)", (!self.giaddr.is_unspecified()).then_some(self.giaddr)), ("時刻サーバ", self.ntp), ("SIPサーバ", self.sip)] {
+            v.extend(x.map(|x| format!("{name}: {x}")));
+        }
+        for (name, x) in [("ホスト名", &self.host_name), ("ドメイン名", &self.domain), ("TFTPサーバ", &self.tftp)] {
+            if !x.is_empty() {
+                v.push(format!("{name}: {x}"));
+            }
         }
         if let Some(x) = self.lease_secs {
             v.push(format!("リース時間: {x} 秒"));

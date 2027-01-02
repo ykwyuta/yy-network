@@ -25,6 +25,7 @@ pub const TYPE_AXFR: u16 = 252;
 pub const TYPE_ANY: u16 = 255;
 
 pub const OPCODE_QUERY: u8 = 0;
+pub const OPCODE_UPDATE: u8 = 5;
 pub const OPCODE_NOTIFY: u8 = 4;
 
 pub const RCODE_NOERROR: u8 = 0;

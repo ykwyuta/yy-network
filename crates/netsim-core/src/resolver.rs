@@ -134,7 +134,7 @@ pub enum AfterResolve {
 }
 
 impl AfterResolve {
-    fn notify(&self) -> Option<CommandSink> {
+    pub(crate) fn notify(&self) -> Option<CommandSink> {
         match self {
             AfterResolve::Ping { notify, .. } | AfterResolve::Trace { notify } | AfterResolve::Lookup { notify, .. } => *notify,
             AfterResolve::Web { notify, .. } | AfterResolve::Connect { notify, .. } | AfterResolve::Ftp { notify, .. } | AfterResolve::Tftp { notify, .. } => *notify,
@@ -259,6 +259,8 @@ pub struct DnsRuntime {
     /// (name, type) → records
     pub cache: HashMap<(String, u16), CacheEntry>,
     recursions: HashMap<u16, Recursion>,
+    /// Registered by DHCP servers.
+    pub dynamic: Vec<DnsRecord>,
 }
 
 /// Answer computed from a server's own zone data.
@@ -504,6 +506,14 @@ impl IpNode {
             self.finish_cli_later(then.notify());
             return "宛先が空です\n".into();
         }
+        if server.is_none() && qtype == TYPE_A && name.strip_suffix(".local").is_some_and(|n| !n.is_empty() && !n.contains('.')) {
+            return self.mdns_ask(ctx, &name, then);
+        }
+        // (a short name belongs to our own domain)
+        let name = match self.rt.manage.domain.as_str() {
+            d if !d.is_empty() && !name.contains('.') && qtype != TYPE_AXFR => format!("{name}.{}", norm(d)),
+            _ => name,
+        };
         let anchor = if qtype == TYPE_AXFR { None } else { self.dns_anchor(&name) };
         if let Some((rrs, rcode)) = (anchor.is_none() && server.is_none()).then(|| self.cache_lookup(ctx.now, &name, qtype)).flatten() {
             let (fin, chain, _) = chase(&rrs, &name, qtype);
@@ -565,7 +575,7 @@ impl IpNode {
         self.send_ip(ctx, p);
     }
 
-    fn execute(&mut self, ctx: &mut Ctx, ip: IpAddr, name: Option<&str>, then: AfterResolve) -> String {
+    pub(crate) fn execute(&mut self, ctx: &mut Ctx, ip: IpAddr, name: Option<&str>, then: AfterResolve) -> String {
         match then {
             AfterResolve::Ping { count, size, df, family, notify } => {
                 if family.is_some_and(|v6| v6 != ip.is_ipv6()) {
@@ -993,7 +1003,7 @@ impl IpNode {
     }
 
     fn zone_rrs(&self) -> Vec<Rr> {
-        self.dns_records.iter().filter_map(|r| r.to_rr().ok()).collect()
+        self.dns_records.iter().chain(&self.rt.dns.dynamic).filter_map(|r| r.to_rr().ok()).collect()
     }
 
     /// Zone apexes this server is authoritative for ("" = root).
@@ -1117,6 +1127,10 @@ impl IpNode {
         let qt = type_name(q.qtype);
         let mut r = DnsMessage::answer_to(&q);
         r.recursion_available = self.recursion_available();
+        if q.opcode == crate::dns::OPCODE_UPDATE {
+            r.rcode = self.dns_update(ctx, src, &q);
+            return vec![r];
+        }
         if q.opcode != OPCODE_QUERY {
             r.rcode = 4; // NOTIMP
             return vec![r];

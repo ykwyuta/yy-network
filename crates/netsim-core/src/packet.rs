@@ -178,6 +178,10 @@ pub enum ProtoClass {
     Tunnel,
     /// Wireless management.
     Wireless,
+    /// Phones and pictures: SIP, RTP.
+    Media,
+    /// Running the network: NTP, syslog, SNMP, LLDP, IGMP.
+    Manage,
     Other,
 }
 
@@ -185,6 +189,7 @@ pub enum ProtoClass {
 fn raw_ip(proto: u8, data: &[u8]) -> Option<(String, &'static str, Vec<String>)> {
     match proto {
         crate::vrrp::PROTO_VRRP => Some((crate::vrrp::summary(data)?, "L3 VRRPv3", crate::vrrp::describe(data)?)),
+        crate::mcast::PROTO_IGMP => crate::mcast::describe_igmp(data),
         _ => crate::ipsec::describe_ip(proto, data).or_else(|| crate::tunnel::describe_ip(proto, data)),
     }
 }
@@ -196,6 +201,17 @@ fn raw_ether(ethertype: u16, data: &[u8]) -> Option<(String, &'static str, Vec<S
 
 /// Tunnels in UDP: (summary, details).
 fn udp_tunnel(u: &UdpDatagram) -> Option<(String, Vec<String>)> {
+    udp_class(u).map(|x| x.1)
+}
+
+fn udp_class(u: &UdpDatagram) -> Option<(ProtoClass, (String, Vec<String>))> {
+    let class = |c| move |x| (c, x);
+    crate::voice::describe(u).map(class(ProtoClass::Media))
+        .or_else(|| crate::manage::describe(u).map(class(ProtoClass::Manage)))
+        .or_else(|| tunnel_of(u).map(class(ProtoClass::Tunnel)))
+}
+
+fn tunnel_of(u: &UdpDatagram) -> Option<(String, Vec<String>)> {
     crate::tunnel::describe_vxlan(u)
         .or_else(|| crate::wifi::describe_capwap(u))
         .or_else(|| crate::radius::describe(u))
@@ -224,8 +240,8 @@ impl EthernetFrame {
             EtherPayload::Bpdu(b) => !b.tc() && !b.proposal() && !b.agreement(),
             EtherPayload::Ipv4(p) => match &p.payload {
                 IpPayload::Ospf(o) => o.is_hello(),
-                IpPayload::Raw { proto, .. } => *proto == crate::vrrp::PROTO_VRRP,
-                IpPayload::Udp(u) => u.dst_port == crate::wifi::CAPWAP_CONTROL || crate::ipsec::keepalive(u) || u.payload.len() == 32 && crate::wg::summary(&u.payload).is_some(),
+                IpPayload::Raw { proto, .. } => matches!(*proto, crate::vrrp::PROTO_VRRP | crate::mcast::PROTO_IGMP),
+                IpPayload::Udp(u) => u.dst_port == crate::wifi::CAPWAP_CONTROL || crate::ipsec::keepalive(u) || crate::voice::is_stream(u) || crate::manage::is_routine(u) || u.payload.len() == 32 && crate::wg::summary(&u.payload).is_some(),
                 _ => false,
             },
             EtherPayload::Raw { ethertype, .. } => matches!(*ethertype, crate::lacp::ETHERTYPE_SLOW | crate::lldp::ETHERTYPE_LLDP | crate::guard::ETHERTYPE_LOOP),
@@ -248,18 +264,20 @@ impl EthernetFrame {
                         ProtoClass::Dhcp
                     } else if u.src_port == 53 || u.dst_port == 53 {
                         ProtoClass::Dns
-                    } else if udp_tunnel(u).is_some() {
-                        ProtoClass::Tunnel
+                    } else if let Some((c, _)) = udp_class(u) {
+                        c
                     } else {
                         ProtoClass::Udp
                     }
                 }
                 IpPayload::Raw { proto: crate::vrrp::PROTO_VRRP, .. } => ProtoClass::Redundancy,
+                IpPayload::Raw { proto: crate::mcast::PROTO_IGMP, .. } => ProtoClass::Manage,
                 IpPayload::Raw { proto: 4 | 41 | 47 | 50, .. } => ProtoClass::Tunnel,
                 IpPayload::Fragment(_) | IpPayload::Raw { .. } => ProtoClass::Other,
             },
             EtherPayload::Ipv6(ip) => ip.class(),
             EtherPayload::Raw { ethertype: crate::lacp::ETHERTYPE_SLOW, .. } => ProtoClass::Redundancy,
+            EtherPayload::Raw { ethertype: crate::lldp::ETHERTYPE_LLDP, .. } => ProtoClass::Manage,
             EtherPayload::Raw { .. } => ProtoClass::Other,
             EtherPayload::Wifi(w) => w.class(),
         }
@@ -474,7 +492,7 @@ impl EthernetFrame {
                         ));
                         if let Some((s, mut v)) = udp_tunnel(u) {
                             v.insert(0, s);
-                            out.push(("トンネル".into(), v));
+                            out.push((if tunnel_of(u).is_some() { "トンネル" } else { "L7" }.into(), v));
                         }
                         if let Some(d) = crate::dhcp::DhcpMessage::decode(&u.payload) {
                             out.push(("L7 DHCP".into(), d.describe()));

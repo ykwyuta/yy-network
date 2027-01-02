@@ -755,6 +755,8 @@ impl YyApp {
             netsim_core::packet::ProtoClass::Redundancy,
             netsim_core::packet::ProtoClass::Tunnel,
             netsim_core::packet::ProtoClass::Wireless,
+            netsim_core::packet::ProtoClass::Media,
+            netsim_core::packet::ProtoClass::Manage,
         ] {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());

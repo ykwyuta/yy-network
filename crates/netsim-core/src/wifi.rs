@@ -721,7 +721,7 @@ impl Device {
                 let free = (0..self.ports.len()).find(|i| ours(&self.ports[*i], *i) && !ssids.iter().any(|s| s.port == *i));
                 ssids[n].port = free.unwrap_or_else(|| {
                     let i = self.ports.len();
-                    self.ports.push(Port { name: String::new(), mac: MacAddr::generate(self.id, i as u32 + 1), enabled: true, kind: PortKind::Virtual, fault: None, link: None });
+                    self.ports.push(Port { name: String::new(), mac: MacAddr::generate(self.id, i as u32 + 1), enabled: true, kind: PortKind::Virtual, fault: None, count: Default::default(), link: None });
                     sw.modes.push(PortMode::default());
                     sw.stp.ports.push(Default::default());
                     i

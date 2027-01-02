@@ -68,6 +68,11 @@ pub struct Switch {
     /// What the ports check.
     #[serde(default)]
     pub guard: crate::guard::Guard,
+    /// Send multicast only where somebody listens.
+    #[serde(default)]
+    pub igmp_snooping: bool,
+    #[serde(skip)]
+    pub snooping: crate::mcast::Snooping,
 }
 
 fn default_stp() -> StpConfig {
@@ -84,6 +89,8 @@ impl Switch {
             stp: StpConfig::new(ports),
             stp_rt: StpRuntime::default(),
             guard: Default::default(),
+            igmp_snooping: false,
+            snooping: Default::default(),
         }
     }
 
@@ -326,6 +333,7 @@ impl Switch {
     }
 
     pub fn tick(&mut self, ctx: &mut Ctx, pv: &PortView) {
+        self.snooping_tick(ctx.now);
         let vlans = self.stp_vlans();
         self.stp_rt.instances.retain(|k, _| vlans.contains(k));
         let n = pv.up.len();
@@ -549,6 +557,7 @@ impl Switch {
             }
         }
 
+        self.snoop_igmp(ctx, in_port, vlan, &frame, &pname);
         let mut to_cpu = None;
         if svis.iter().any(|(v, _)| *v == vlan) {
             if svis.contains(&(vlan, frame.dst)) {
@@ -618,8 +627,10 @@ impl Switch {
             }
             None => {
                 let mut sent = Vec::new();
+                let only = self.multicast_ports(vlan, frame);
                 for p in 0..self.modes.len() {
                     if Some(p) == in_port
+                        || only.as_ref().is_some_and(|o| !o.contains(&p))
                         || apart(self, p)
                         || !port_up.get(p).copied().unwrap_or(false)
                         || self.port_state(p, vlan) != PortState::Forwarding
@@ -634,7 +645,7 @@ impl Switch {
                 let why = if frame.dst.is_broadcast() {
                     "ブロードキャスト"
                 } else if frame.dst.is_multicast() {
-                    "マルチキャスト"
+                    if only.is_some() { "マルチキャスト, 受信者のいるポートだけ" } else { "マルチキャスト" }
                 } else {
                     "未知ユニキャスト"
                 };

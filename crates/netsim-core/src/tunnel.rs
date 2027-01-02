@@ -312,7 +312,7 @@ impl Device {
             return None;
         }
         let port = self.ports.len();
-        self.ports.push(Port { name: format!("vxlan{vni}"), mac: MacAddr::generate(self.id, port as u32 + 1), enabled: true, kind: PortKind::Virtual, fault: None, link: None });
+        self.ports.push(Port { name: format!("vxlan{vni}"), mac: MacAddr::generate(self.id, port as u32 + 1), enabled: true, kind: PortKind::Virtual, fault: None, count: Default::default(), link: None });
         sw.modes.push(Default::default());
         sw.stp.ports.push(Default::default());
         ip.vxlans.push(Vxlan { port, vni, local: None, remotes, learned: HashMap::new() });
